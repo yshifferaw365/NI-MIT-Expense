@@ -81,7 +81,23 @@ export function summarizeShape(payload) {
 
 export async function probeMiddleware(env, fetchFn = fetch) {
   const { url, options } = buildMiddlewareRequest(env);
-  const response = await fetchFn(url, options);
+  let response;
+  try {
+    response = await fetchFn(url, options);
+  } catch (error) {
+    // Do not include raw network errors: they may include internal endpoints.
+    if (error?.name === 'TimeoutError' || error?.name === 'AbortError') {
+      throw new Error('NETWORK_TIMEOUT: GitHub runner received no middleware response within 15 seconds. Check private network/firewall/VPN routing and API responsiveness.');
+    }
+    const code = error?.cause?.code;
+    if (code === 'ENOTFOUND' || code === 'EAI_AGAIN') {
+      throw new Error('NETWORK_DNS: GitHub runner could not resolve the middleware host.');
+    }
+    if (code === 'ECONNREFUSED' || code === 'ETIMEDOUT' || code === 'UND_ERR_CONNECT_TIMEOUT') {
+      throw new Error('NETWORK_CONNECT: GitHub runner could not establish a middleware connection. Check private network/firewall/VPN routing.');
+    }
+    throw new Error('NETWORK_FAILURE: Middleware could not be reached from the GitHub runner. Check network reachability and TLS configuration.');
+  }
   if (!response.ok) {
     if (response.status === 401 || response.status === 403) {
       throw new Error('Middleware returned HTTP ' + response.status + '. Verify read-only transaction:read scope. No records returned.');
