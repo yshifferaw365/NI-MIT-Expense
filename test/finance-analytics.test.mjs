@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { isExpensePosting, filterLines, deriveSnapshot, formatAmount } from '../public/analytics.mjs';
+import { attachVendors, cadEquivalent, isExpensePosting, filterLines, deriveSnapshot, formatAmount } from '../public/analytics.mjs';
 
 const row = (overrides = {}) => ({
   lineKey: 'L1', tranDate: '2026-06-02', tranId: 'B1', accountNumber: '6100',
@@ -54,4 +54,54 @@ test('mixed signs remain signed within their currency', () => {
 test('number formatting is tolerant of unknown currency codes', () => {
   assert.match(formatAmount(12.5, 'CAD'), /CAD/);
   assert.equal(formatAmount(null, 'CAD'), '—');
+});
+
+test('expense lines inherit the vendor from their bill mainline for search and vendor totals', () => {
+  const data = [
+    row({ lineKey: 'M', transactionId: 'T1', isMainline: true, accountType: 'Accounts Payable', amount: -150, entity: 'Vendor A' }),
+    row({ lineKey: 'E', transactionId: 'T1', entity: null }),
+    row({ lineKey: 'X', transactionId: 'T2', entity: null, amount: 40 })
+  ];
+  assert.deepEqual(attachVendors(data).map(r => r.vendor), ['Vendor A', 'Vendor A', null]);
+  const stats = deriveSnapshot(data);
+  assert.deepEqual(stats.vendors.map(v => [v.name, v.amount]), [['Vendor A', 150], ['Vendor not in loaded lines', 40]]);
+  assert.equal(stats.bills, 2);
+  // Vendor search finds the expense line even though only the mainline carries the vendor.
+  assert.equal(deriveSnapshot(data, { search: 'vendor a' }).expenses.length, 1);
+  // Filtering by expense account keeps the vendor, which comes from the unfiltered loaded lines.
+  assert.deepEqual(deriveSnapshot(data, { account: '6100' }).vendors[0].name, 'Vendor A');
+});
+
+test('cross-subsidiary charts use only the middleware CAD equivalent, never an invented rate', () => {
+  assert.equal(cadEquivalent(row()), 150); // CAD base: amount is already CAD
+  assert.equal(cadEquivalent(row({ baseCurrency: 'INR', amount: 6600, cadAmount: 100 })), 100);
+  assert.equal(cadEquivalent(row({ baseCurrency: 'INR', amount: 6600, cadAmount: null })), null);
+  const stats = deriveSnapshot([
+    row(),
+    row({ lineKey: 'L2', subsidiary: 'Subsidiary B', baseCurrency: 'INR', amount: 6600, cadAmount: 100 }),
+    row({ lineKey: 'L3', subsidiary: 'Subsidiary C', baseCurrency: 'KES', amount: 900, cadAmount: null })
+  ]);
+  assert.equal(stats.cadTotal, 250);
+  assert.deepEqual(stats.cadCoverage, { withCad: 2, expenses: 3 });
+  assert.deepEqual(stats.subsidiaryTotals.map(s => [s.name, s.currency, s.amount, s.baseCurrency]),
+    [['Subsidiary A', 'CAD', 150, 'CAD'], ['Subsidiary B', 'CAD', 100, 'INR']]);
+  // Base-currency totals stay separate and unconverted.
+  assert.deepEqual(stats.totals, [{ currency: 'CAD', amount: 150 }, { currency: 'INR', amount: 6600 }, { currency: 'KES', amount: 900 }]);
+  assert.equal(deriveSnapshot([row({ baseCurrency: 'KES', cadAmount: null })]).cadTotal, null);
+});
+
+test('subsidiary filter keeps each subsidiary in its base currency', () => {
+  const data = [row(), row({ lineKey: 'L2', subsidiary: 'Subsidiary B', baseCurrency: 'INR', amount: 900 })];
+  const stats = deriveSnapshot(data);
+  assert.deepEqual(stats.subsidiaryOptions, ['Subsidiary A', 'Subsidiary B']);
+  assert.deepEqual(deriveSnapshot(data, { subsidiary: 'Subsidiary B' }).totals, [{ currency: 'INR', amount: 900 }]);
+});
+
+test('trend is daily for short spans and monthly for long spans', () => {
+  const short = deriveSnapshot([row({ tranDate: '2026-11-01' }), row({ lineKey: 'L2', tranDate: '2026-11-03' })]);
+  assert.equal(short.trendGranularity, 'day');
+  assert.deepEqual(short.periods.map(p => p.period), ['2026-11-01', '2026-11-03']);
+  const long = deriveSnapshot([row({ tranDate: '2026-01-15' }), row({ lineKey: 'L2', tranDate: '2026-11-03' })]);
+  assert.equal(long.trendGranularity, 'month');
+  assert.deepEqual(long.periods.map(p => p.period), ['2026-01', '2026-11']);
 });

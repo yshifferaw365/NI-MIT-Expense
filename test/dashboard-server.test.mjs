@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
-import { createDashboardHandler, toDashboardRow } from '../server/dashboard-server.mjs';
+import { createDashboardHandler, parseLinesQuery, toDashboardRow } from '../server/dashboard-server.mjs';
 
 // Synthetic only: the middleware is replaced by an in-test function; no real call is made.
 const TOKEN = 'synthetic-dashboard-token-0123456789abcdef';
@@ -59,7 +59,7 @@ test('only GET is served', async () => {
   });
 });
 
-test('fetches 10 vendor-bill lines with the key header and returns mapped fields only', async () => {
+test('fetches vendor-bill lines with the key header and returns mapped fields plus provenance', async () => {
   const calls = [];
   await withServer(ok(calls), async base => {
     const response = await fetch(base + '/api/lines?recordType=vendorbill', { headers: { Authorization: `Bearer ${TOKEN}` } });
@@ -68,13 +68,56 @@ test('fetches 10 vendor-bill lines with the key header and returns mapped fields
     const body = await response.json();
     assert.equal(body.total, 1);
     assert.deepEqual(body.rows, [toDashboardRow(syntheticLine)]);
-    assert.ok(!('transactionId' in body.rows[0]) && !('debit' in body.rows[0]));
+    assert.ok(!('debit' in body.rows[0]) && !('glAmount' in body.rows[0]));
+    assert.equal(body.rows[0].transactionId, 'T1');
+    assert.equal(body.hasMore, false);
+    assert.equal(body.nextCursor, null);
+    assert.equal(body.source.method, 'GET');
+    assert.equal(body.source.path, '/api/v1/transactions/lines');
+    assert.equal(body.source.httpStatus, 200);
+    assert.deepEqual(body.source.query, { limit: 100, recordType: 'vendorbill' });
+    assert.ok(Number.isInteger(body.source.middlewareMs) && !Number.isNaN(Date.parse(body.source.fetchedAt)));
     assert.ok(!JSON.stringify(body).includes(env.MIDDLEWARE_API_KEY));
   });
   assert.equal(calls.length, 1);
   assert.equal(calls[0].options.method, 'GET');
   assert.equal(calls[0].options.headers['ni-middleware-key'], env.MIDDLEWARE_API_KEY);
-  assert.equal(calls[0].url, 'https://middleware.example.invalid/api/v1/transactions/lines?limit=10&recordType=vendorbill');
+  assert.equal(calls[0].url, 'https://middleware.example.invalid/api/v1/transactions/lines?limit=100&recordType=vendorbill');
+});
+
+test('forwards only validated date range, page size and cursor to the middleware', async () => {
+  const calls = [];
+  const cursor = 'WyIyMDI2LTExLTAyIiwiMTIzIiwxXQ==';
+  await withServer(async (url, options) => {
+    calls.push({ url, options });
+    return Response.json({ data: [syntheticLine], meta: { total: 9, hasMore: true, nextCursor: cursor } });
+  }, async base => {
+    const query = `?recordType=vendorbill&fromDate=2026-11-01&toDate=2026-11-30&limit=50&cursor=${encodeURIComponent(cursor)}&ignored=1`;
+    const body = await (await fetch(base + '/api/lines' + query, { headers: { Authorization: `Bearer ${TOKEN}` } })).json();
+    assert.equal(body.hasMore, true);
+    assert.equal(body.nextCursor, cursor);
+    assert.equal(body.source.query.cursor, '(next page)');
+  });
+  const forwarded = new URL(calls[0].url);
+  assert.deepEqual(Object.fromEntries(forwarded.searchParams),
+    { limit: '50', recordType: 'vendorbill', fromDate: '2026-11-01', toDate: '2026-11-30', cursor });
+  assert.equal(calls[0].options.method, 'GET');
+});
+
+test('rejects invalid dates, ranges, page sizes and cursors before calling middleware', async () => {
+  const calls = [];
+  await withServer(ok(calls), async base => {
+    for (const query of ['fromDate=2026-02-30', 'toDate=26-11-01', 'fromDate=2026-12-01&toDate=2026-11-01',
+      'limit=1000', 'limit=7', 'cursor=' + encodeURIComponent('a b'), 'cursor=' + 'x'.repeat(600)]) {
+      const response = await fetch(base + '/api/lines?' + query, { headers: { Authorization: `Bearer ${TOKEN}` } });
+      assert.equal(response.status, 400, query);
+    }
+  });
+  assert.equal(calls.length, 0);
+});
+
+test('parseLinesQuery defaults to 100 lines and ignores unknown parameters', () => {
+  assert.deepEqual(parseLinesQuery(new URLSearchParams('foo=bar')), { params: { limit: 100 } });
 });
 
 test('rejects an unexpected recordType value before calling middleware', async () => {
@@ -103,9 +146,12 @@ test('serves the read-only page with a restrictive CSP', async () => {
     const page = await fetch(base + '/');
     assert.equal(page.status, 200);
     assert.match(page.headers.get('content-security-policy'), /script-src 'self'/);
-    assert.ok((await page.text()).includes('NI-MIT | Finance Explorer'));
-    assert.equal((await fetch(base + '/app.js')).status, 200);
-    assert.equal((await fetch(base + '/analytics.mjs')).status, 200);
+    assert.ok((await page.text()).includes('NI-MIT | Executive Finance Dashboard'));
+    for (const asset of ['/app.js', '/analytics.mjs', '/executive.mjs']) {
+      const response = await fetch(base + asset);
+      assert.equal(response.status, 200, asset);
+      assert.match(response.headers.get('content-type'), /text\/javascript/);
+    }
   });
 });
 
