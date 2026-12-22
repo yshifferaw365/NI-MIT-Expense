@@ -24,7 +24,7 @@ test('executive summary and management attention use loaded middleware summary',
   for (const id of ['executiveSummary', 'managementAttention']) assert.ok(html.includes('id="' + id + '"'));
   assert.match(js, /function updateExecutivePanels\(summary\)/);
   assert.match(js, /updateExecutivePanels\(summary\)/);
-  assert.match(html, /IM\/IT spending/);
+  assert.match(html, /IM\/IT-specific spending/);
 });
 
 test('sidebar links target existing sections and never invent unavailable pages', () => {
