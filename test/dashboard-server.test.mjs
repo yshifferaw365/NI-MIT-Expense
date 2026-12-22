@@ -103,7 +103,7 @@ test('serves the read-only page with a restrictive CSP', async () => {
     const page = await fetch(base + '/');
     assert.equal(page.status, 200);
     assert.match(page.headers.get('content-security-policy'), /script-src 'self'/);
-    assert.match(await page.text(), /NI-MIT \\| Finance Explorer/);
+    assert.ok((await page.text()).includes('NI-MIT | Finance Explorer'));
     assert.equal((await fetch(base + '/app.js')).status, 200);
     assert.equal((await fetch(base + '/analytics.mjs')).status, 200);
   });
