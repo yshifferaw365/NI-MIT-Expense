@@ -1,4 +1,4 @@
-import { cadEquivalent, isExpensePosting } from './analytics.mjs';
+import { cadEquivalent, cadSignCorrected, isExpensePosting } from './analytics.mjs';
 import {
   THRESHOLDS, buildExecutiveView, exploreLines, formatCad, formatRange, lineKind, monthChunks, monthName, presetRange
 } from './executive.mjs';
@@ -447,13 +447,14 @@ function renderCurrencies(view) {
 }
 
 // ---------- transaction explorer ----------
+const CAD_SIGN_NOTE = 'Sign taken from the ledger amount: the middleware CAD equivalent has the opposite sign on this line.';
 const COLUMNS = [
   { label: 'Date', sort: 'tranDate', cell: r => r.tranDate },
   { label: 'Bill', sort: 'tranId', cell: r => r.tranId },
   { label: 'Vendor', sort: 'vendor', cell: r => r.vendor ?? r.entity, clip: true },
   { label: 'Account', sort: 'account', cell: r => [r.accountNumber, r.accountName].filter(Boolean).join(' · '), clip: true },
   { label: 'Subsidiary', sort: 'subsidiary', cell: r => r.subsidiary },
-  { label: 'CAD equivalent', sort: 'cad', money: r => [cadEquivalent(r), 'CAD'] },
+  { label: 'CAD equivalent', sort: 'cad', money: r => [cadEquivalent(r), 'CAD'], note: r => (cadSignCorrected(r) ? CAD_SIGN_NOTE : null) },
   { label: 'Base amount', sort: 'amount', money: r => [r.amount, r.baseCurrency] },
   { label: 'Transaction amount', money: r => [r.foreignAmount, r.currency] },
   { label: 'Status', cell: r => String(r.status ?? '').replace(/^AP Invoice : /, '') },
@@ -492,7 +493,10 @@ function renderExplorer(view) {
     fragment.append(el('tr', {}, ...COLUMNS.map(col => {
       if (col.money) {
         const [amount, currency] = col.money(row);
-        return el('td', { class: 'num' + (amount < 0 ? ' negative' : ''), text: baseMoney(amount, currency, 2) });
+        const note = col.note?.(row);
+        const td = el('td', { class: 'num' + (amount < 0 ? ' negative' : ''), text: baseMoney(amount, currency, 2) + (note ? ' †' : '') });
+        if (note) td.title = note;
+        return td;
       }
       const text = String(col.cell(row) ?? '');
       return col.clip ? el('td', {}, el('span', { class: 'clip', text, title: text })) : el('td', { text });

@@ -70,6 +70,8 @@ Observations:
 - The earliest vendor-bill lines are mostly 2025-03-31 cutover entries (`Cutover AP`). Use a date range to see operational bills.
 - A bill's mainline is a negative Accounts Payable credit carrying the vendor (`entity`); its expense lines are positive debits without a vendor, so the dashboard links them to the vendor through `transactionId`.
 - `cadAmount` (CAD equivalent) was present on every sampled expense posting, with consistent implied exchange rates; it is absent on payable mainlines.
+- `cadAmount` does not follow the ledger sign on every line. It is positive where `amount` is negative on the credit lines of journal entries, intercompany journals and vendor credits; vendor-bill lines agree. The dashboard therefore takes the sign from `amount` (see the calculation rules).
+- Journal-entry and intercompany-journal lines are all flagged `isMainline: true`, so they are not counted as expense postings.
 - `costCentre`, `expenseCategory`, `fundCode`, `areaOfWork`, `activityCode` and `budgetLine` were null on every sampled line.
 
 ### Executive Finance Dashboard (`server/dashboard-server.mjs` + `public/`)
@@ -90,6 +92,7 @@ A read-only executive view of live vendor-bill lines. Every figure is a sum or c
     - Open bills older than 60 days and bills pending approval over 30 days (action).
     - Month-over-month change of 20% or more, single-vendor share of 20% or more, and lines without a CAD equivalent (review).
     - Postings of CAD 50,000 or more, rejected bills and credits (note).
+    - Lines whose CAD sign was taken from the ledger, with their effect on spend (note). They are marked † in the transaction explorer and listed by the line type *CAD sign corrected*.
     - Thresholds are listed in `THRESHOLDS` and stated in each item.
   - **Key indicators:** last full month with change and sparkline, posted bills and average bill, active vendors and top-5 concentration, expense lines and median line, open bills, and bills pending approval.
   - **Monthly spending trend:** by month, or by day for periods of up to 62 days. Partial months are shown lighter.
@@ -100,7 +103,10 @@ A read-only executive view of live vendor-bill lines. Every figure is a sum or c
 - **Calculation rules.**
   - *Expense postings* are posted, non-voided expense lines of vendor bills. Payable headers, tax and summary lines are excluded.
   - Pending-approval and rejected bills do not post, and are reported separately.
-  - Cross-subsidiary totals use only the middleware's `cadAmount`, or `amount` when the base currency is CAD. No exchange rate is applied in the dashboard.
+  - Cross-subsidiary totals use the CAD equivalent of each line (`cadEquivalent` in `public/analytics.mjs`, the same rule as the IT dashboard). No exchange rate is applied in the dashboard.
+    - A CAD-base line uses `amount`.
+    - Any other line uses `Math.sign(amount) * Math.abs(cadAmount)`: the middleware's magnitude, signed by the ledger.
+    - A line without a CAD equivalent stays out of CAD totals and is counted as missing.
   - Global filters (search, subsidiary, base currency, expense account) apply to every section.
 - **Not included:** no database, cache, background job or demo data. Only GET is served.
 

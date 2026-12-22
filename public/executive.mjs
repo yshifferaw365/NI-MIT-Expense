@@ -1,7 +1,7 @@
 // Executive Finance Dashboard: pure, in-memory analytics over middleware lines that are
 // already loaded in this tab. No data is invented: every figure is a sum or count of
 // loaded lines, cross-currency figures use only the middleware's own CAD equivalent.
-import { attachVendors, cadEquivalent, filterLines, isExpensePosting } from './analytics.mjs';
+import { attachVendors, cadEquivalent, cadSignCorrected, filterLines, isExpensePosting } from './analytics.mjs';
 
 // Management-attention thresholds (shown in the UI next to each finding).
 export const THRESHOLDS = Object.freeze({
@@ -130,6 +130,14 @@ export function buildExecutiveView(rows, filters = {}, context = {}) {
   let cadTotal = 0;
   let missingCad = 0;
   const credits = { lines: 0, cad: 0 };
+  // Lines whose middleware cadAmount has the opposite sign to the ledger amount (see cadEquivalent):
+  // every loaded line is counted, and the expense postings among them with their effect on spend.
+  const cadSign = { lines: 0, expenseLines: 0, expenseCad: 0, asSuppliedCad: 0, recordTypes: new Set() };
+  for (const row of visible) {
+    if (!cadSignCorrected(row)) continue;
+    cadSign.lines += 1;
+    cadSign.recordTypes.add(row.recordType ?? 'unknown');
+  }
   const largePostings = [];
   const spanDays = fromDate && toDate ? daysBetween(fromDate, toDate) : 0;
   const granularity = spanDays > 62 ? 'month' : 'day';
@@ -152,6 +160,7 @@ export function buildExecutiveView(rows, filters = {}, context = {}) {
     cadTotal += cad;
     cadValues.push(cad);
     if (cad < 0) { credits.lines += 1; credits.cad += cad; }
+    if (cadSignCorrected(row)) { cadSign.expenseLines += 1; cadSign.expenseCad += cad; cadSign.asSuppliedCad += row.cadAmount; }
     if (cad >= THRESHOLDS.largePostingCad) largePostings.push({ ...row, cad });
     add(byAccount, row.accountNumber ?? '', { key: row.accountNumber ?? '', name: [row.accountNumber, row.accountName].filter(Boolean).join(' · ') || 'Unassigned account' }, cad);
     add(byVendor, row.vendor ?? '', { key: row.vendor ?? '', name: row.vendor ?? 'Vendor not in loaded lines' }, cad);
@@ -249,6 +258,7 @@ export function buildExecutiveView(rows, filters = {}, context = {}) {
   const view = {
     visible, expenses, totals, periods, granularity, mom, accounts, vendors, subsidiaries, currencies,
     statusSummary, largePostings, bills: billList,
+    cadSign: { ...cadSign, recordTypes: [...cadSign.recordTypes].sort() },
     coverage: { loadedLines: rows.length, totalLines, complete: loadComplete }
   };
   view.attention = managementAttention(view);
@@ -287,11 +297,32 @@ export function managementAttention(view, fmt = defaultFmt) {
   }
   if (st.rejected.bills) items.push({ level: 'note', title: `${st.rejected.bills} rejected bill${st.rejected.bills === 1 ? '' : 's'}`, detail: `${fmt(st.rejected.cad)} excluded from spend.` });
   if (totals.credits.lines) items.push({ level: 'note', title: `${totals.credits.lines} credit or reversal line${totals.credits.lines === 1 ? '' : 's'}`, detail: `${fmt(totals.credits.cad)} reduces spend in the period.` });
+  if (view.cadSign?.lines) items.push(cadSignAttention(view.cadSign, fmt));
   if (totals.missingCad) items.push({ level: 'review', title: `${totals.missingCad} expense line${totals.missingCad === 1 ? '' : 's'} without a CAD equivalent`, detail: 'Shown in base-currency reporting only; excluded from CAD totals and charts.' });
   if (totals.expenseLines && !totals.classified) {
     items.push({ level: 'note', title: 'IM/IT spend cannot be isolated yet', detail: `None of the ${totals.expenseLines.toLocaleString()} expense lines carry a cost centre or expense category in the middleware.` });
   }
   return items.sort((a, b) => LEVEL_ORDER[a.level] - LEVEL_ORDER[b.level]);
+}
+
+const RECORD_TYPE_NAMES = {
+  journalentry: 'journal entries', advintercompanyjournalentry: 'intercompany journals',
+  vendorcredit: 'vendor credits', vendorbill: 'vendor bills'
+};
+const plural = (n, one, many) => `${n.toLocaleString()} ${n === 1 ? one : many}`;
+
+// Discloses lines whose CAD equivalent was signed by the ledger rather than taken as supplied.
+function cadSignAttention(cadSign, fmt) {
+  const types = cadSign.recordTypes.map(t => RECORD_TYPE_NAMES[t] ?? t).join(', ');
+  const effect = cadSign.expenseLines
+    ? `${plural(cadSign.expenseLines, 'is an expense posting', 'are expense postings')}: ${fmt(cadSign.expenseCad)} in spend signed by the ledger (as supplied: ${fmt(cadSign.asSuppliedCad)}).`
+    : 'None is an expense posting, so spend totals are unaffected.';
+  return {
+    level: 'note',
+    title: `CAD sign taken from the ledger on ${plural(cadSign.lines, 'line', 'lines')}`,
+    detail: `The middleware's CAD equivalent has the opposite sign to the ledger amount on these lines (${types}); the dashboard uses the ledger sign. ` +
+      `${effect} They are marked † in the transaction explorer; choose the line type “CAD sign corrected” to list them.`
+  };
 }
 
 // ---------- executive summary sentences ----------
@@ -346,7 +377,7 @@ const SORTERS = {
 };
 
 export function exploreLines(rows, { kind = 'all', sort = 'tranDate', dir = 'desc', page = 0, pageSize = 50 } = {}) {
-  const filtered = kind === 'all' ? rows : rows.filter(r => {
+  const filtered = kind === 'all' ? rows : rows.filter(kind === 'cadSign' ? cadSignCorrected : r => {
     const k = lineKind(r);
     return kind === 'expense' ? k === 'Expense' : kind === 'payable' ? k === 'Payable' : !['Expense', 'Payable'].includes(k);
   });
