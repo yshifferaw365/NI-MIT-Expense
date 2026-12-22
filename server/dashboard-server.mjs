@@ -7,8 +7,44 @@ import { readFile } from 'node:fs/promises';
 import { pathToFileURL } from 'node:url';
 import { LINES_PATH, MiddlewareError, middlewareGet, readMiddlewareConfig } from '../lib/middleware-client.mjs';
 
-const PAGE_SIZE = 10;
+const PAGE_LIMITS = new Set([10, 25, 50, 100]); // per middleware request; the browser pages with `cursor`
+const DEFAULT_PAGE_LIMIT = 100;
 const RECORD_TYPE_PATTERN = /^[a-z]{1,40}$/; // NetSuite record types, e.g. vendorbill
+const DATE_PATTERN = /^\d{4}-\d{2}-\d{2}$/;
+const CURSOR_PATTERN = /^[A-Za-z0-9+/_=-]{1,512}$/; // opaque meta.nextCursor from the middleware
+
+function isCalendarDate(value) {
+  if (!DATE_PATTERN.test(value)) return false;
+  const date = new Date(value + 'T00:00:00Z');
+  return !Number.isNaN(date.getTime()) && date.toISOString().startsWith(value);
+}
+
+// Only these query parameters are forwarded, after validation. Confirmed against the live API:
+// recordType, fromDate and toDate filter (meta.total changes); cursor pages; limit bounds the page.
+export function parseLinesQuery(searchParams) {
+  const params = {};
+  const limit = searchParams.get('limit');
+  params.limit = limit === null ? DEFAULT_PAGE_LIMIT : Number(limit);
+  if (!PAGE_LIMITS.has(params.limit)) return { error: 'limit must be one of ' + [...PAGE_LIMITS].join(', ') + '.' };
+  const recordType = searchParams.get('recordType');
+  if (recordType) {
+    if (!RECORD_TYPE_PATTERN.test(recordType)) return { error: 'Invalid recordType.' };
+    params.recordType = recordType;
+  }
+  for (const name of ['fromDate', 'toDate']) {
+    const value = searchParams.get(name);
+    if (!value) continue;
+    if (!isCalendarDate(value)) return { error: name + ' must be a date in YYYY-MM-DD format.' };
+    params[name] = value;
+  }
+  if (params.fromDate && params.toDate && params.fromDate > params.toDate) return { error: 'fromDate must not be after toDate.' };
+  const cursor = searchParams.get('cursor');
+  if (cursor) {
+    if (!CURSOR_PATTERN.test(cursor)) return { error: 'Invalid cursor.' };
+    params.cursor = cursor;
+  }
+  return { params };
+}
 
 const STATIC_FILES = {
   '/': { file: new URL('../public/index.html', import.meta.url), type: 'text/html; charset=utf-8' },
@@ -21,6 +57,7 @@ const STATIC_FILES = {
 export function toDashboardRow(line) {
   return {
     lineKey: line.lineKey ?? null,
+    transactionId: line.transactionId ?? null, // links expense lines to their bill's vendor (mainline)
     tranDate: line.tranDate ?? null,
     postingPeriod: line.postingPeriod?.name ?? null,
     tranId: line.tranId ?? null,
@@ -36,6 +73,7 @@ export function toDashboardRow(line) {
     foreignAmount: line.foreignAmount ?? null,
     baseCurrency: line.baseCurrency ?? null,
     amount: line.amount ?? null,
+    cadAmount: line.cadAmount ?? null, // middleware-supplied CAD equivalent (present on expense postings)
     isMainline: line.isMainline ?? null,
     isTaxLine: line.isTaxLine ?? null,
     isSummaryLine: line.isSummaryLine ?? null,
@@ -86,19 +124,32 @@ export function createDashboardHandler(env, { fetchFn = fetch, readStatic = file
       return send(res, 401, { error: 'Unauthorized.' }, { 'WWW-Authenticate': 'Bearer' });
     }
 
-    const params = { limit: PAGE_SIZE };
-    const recordType = url.searchParams.get('recordType');
-    if (recordType) {
-      if (!RECORD_TYPE_PATTERN.test(recordType)) return send(res, 400, { error: 'Invalid recordType.' });
-      params.recordType = recordType;
-    }
+    const parsed = parseLinesQuery(url.searchParams);
+    if (parsed.error) return send(res, 400, { error: parsed.error });
+    const { params } = parsed;
 
     try {
-      const { payload } = await middlewareGet(config, LINES_PATH, params, fetchFn);
+      const fetchedAt = new Date().toISOString();
+      const { httpStatus, payload, totalMs } = await middlewareGet(config, LINES_PATH, params, fetchFn);
       if (!Array.isArray(payload?.data)) return send(res, 502, { error: 'Unexpected middleware response shape.' });
+      const rows = payload.data.slice(0, params.limit).map(toDashboardRow);
+      const nextCursor = typeof payload.meta?.nextCursor === 'string' && CURSOR_PATTERN.test(payload.meta.nextCursor)
+        ? payload.meta.nextCursor : null;
+      // Counts and timings only: never financial values.
+      console.log(`GET ${LINES_PATH} -> HTTP ${httpStatus}, ${rows.length} lines, ${totalMs} ms`);
       return send(res, 200, {
         total: Number.isFinite(payload.meta?.total) ? payload.meta.total : null,
-        rows: payload.data.slice(0, PAGE_SIZE).map(toDashboardRow)
+        hasMore: payload.meta?.hasMore === true && nextCursor !== null,
+        nextCursor,
+        rows,
+        source: {
+          method: 'GET',
+          path: LINES_PATH,
+          query: { ...params, cursor: params.cursor ? '(next page)' : undefined },
+          httpStatus,
+          fetchedAt,
+          middlewareMs: totalMs
+        }
       });
     } catch (error) {
       const message = error instanceof MiddlewareError ? error.message : 'Middleware request failed.';
@@ -118,7 +169,13 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
         if (!res.headersSent) send(res, 500, { error: 'Internal error.' });
         else res.destroy();
       });
-    }).listen(port, host, () => console.log(`Read-only dashboard listening on http://${host}:${port}`));
+    }).listen(port, host, () => {
+      console.log(`Read-only dashboard listening on http://${host}:${port}`);
+      const { CODESPACE_NAME: codespace, GITHUB_CODESPACES_PORT_FORWARDING_DOMAIN: domain } = process.env;
+      if (codespace && domain) {
+        console.log(`Private preview: https://${codespace}-${port}.${domain}  (GitHub sign-in required; keep port visibility Private)`);
+      }
+    });
   } catch (error) {
     console.error('Dashboard not started: ' + error.message);
     process.exitCode = 1;
