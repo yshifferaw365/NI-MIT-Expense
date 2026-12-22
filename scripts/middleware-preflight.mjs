@@ -1,62 +1,34 @@
 import { pathToFileURL } from 'node:url';
+import { LINES_PATH, MAX_PAGE_LIMIT, MiddlewareError, buildGetRequest, middlewareGet, readMiddlewareConfig } from '../lib/middleware-client.mjs';
 
-const MAX_RESPONSE_BYTES = 1024 * 1024;
-const DEFAULT_LINES_PATH = '/api/v1/transactions/lines';
+// MIDDLEWARE_PAGE_QUERY must be a bounded page query such as "?limit=10"
+// (optionally with a documented filter, e.g. "?limit=10&recordType=vendorbill").
+export function parsePageQuery(pageQuery) {
+  const query = pageQuery?.trim();
+  if (!query || !query.startsWith('?') || query.length < 3) {
+    throw new MiddlewareError('CONFIG', 'MIDDLEWARE_PAGE_QUERY must be a bounded page query starting with ?, for example ?limit=10. No request was sent.');
+  }
+  const params = Object.fromEntries(new URLSearchParams(query.slice(1)));
+  const limit = Number(params.limit);
+  if (!Number.isInteger(limit) || limit < 1 || limit > MAX_PAGE_LIMIT) {
+    throw new MiddlewareError('CONFIG', `MIDDLEWARE_PAGE_QUERY must include limit between 1 and ${MAX_PAGE_LIMIT}. No request was sent.`);
+  }
+  return params;
+}
 
 export function buildMiddlewareRequest(env) {
-  const { MIDDLEWARE_BASE_URL: baseUrl, MIDDLEWARE_API_KEY: key, MIDDLEWARE_PAGE_QUERY: pageQuery } = env;
-  if (!baseUrl || !key || !pageQuery) {
-    throw new Error('Missing MIDDLEWARE_BASE_URL, MIDDLEWARE_API_KEY, or MIDDLEWARE_PAGE_QUERY. No request was sent.');
-  }
-  const base = new URL(baseUrl);
-  if (base.protocol !== 'https:' || base.username || base.password) {
-    throw new Error('Middleware URL must use HTTPS without embedded credentials.');
-  }
-  if (!pageQuery.startsWith('?') || pageQuery.length < 3) {
-    throw new Error('MIDDLEWARE_PAGE_QUERY must be an API-documented, bounded page query starting with ?.');
-  }
-  const url = new URL(DEFAULT_LINES_PATH, base);
-  url.search = pageQuery;
-  return {
-    url: url.toString(),
-    options: {
-      method: 'GET',
-      headers: { Accept: 'application/json', 'ni-middleware-key': key },
-      redirect: 'error',
-      cache: 'no-store',
-      signal: AbortSignal.timeout(15000)
-    }
-  };
+  const config = readMiddlewareConfig(env);
+  return buildGetRequest(config, LINES_PATH, parsePageQuery(env.MIDDLEWARE_PAGE_QUERY));
 }
 
-async function readJsonLimited(response) {
-  const contentLength = Number(response.headers.get('content-length'));
-  if (Number.isFinite(contentLength) && contentLength > MAX_RESPONSE_BYTES) {
-    throw new Error('Response exceeds 1 MiB safety limit; verify paging before retrying.');
-  }
-  if (!response.body) throw new Error('Middleware returned an empty response body.');
-  const reader = response.body.getReader();
-  const parts = [];
-  let bytes = 0;
-  for (;;) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    bytes += value.byteLength;
-    if (bytes > MAX_RESPONSE_BYTES) {
-      await reader.cancel();
-      throw new Error('Response exceeds 1 MiB safety limit; verify paging before retrying.');
-    }
-    parts.push(value);
-  }
-  const buffer = new Uint8Array(bytes);
-  let offset = 0;
-  for (const part of parts) {
-    buffer.set(part, offset);
-    offset += part.byteLength;
-  }
-  return JSON.parse(new TextDecoder().decode(buffer));
+function fieldPaths(record, prefix = '') {
+  return Object.entries(record).flatMap(([key, value]) =>
+    value && typeof value === 'object' && !Array.isArray(value)
+      ? fieldPaths(value, prefix + key + '.')
+      : [prefix + key]);
 }
 
+// Field names and counts only: never financial values.
 export function summarizeShape(payload) {
   const candidates = [
     payload,
@@ -73,39 +45,24 @@ export function summarizeShape(payload) {
   const rows = candidates.find(Array.isArray);
   return {
     recordsInReturnedPage: rows ? rows.length : null,
-    firstRecordFields: rows?.[0] && typeof rows[0] === 'object' ? Object.keys(rows[0]).sort() : [],
+    firstRecordFields: rows?.[0] && typeof rows[0] === 'object' ? fieldPaths(rows[0]).sort() : [],
     topLevelFields: payload && !Array.isArray(payload) && typeof payload === 'object'
       ? Object.keys(payload).sort() : []
   };
 }
 
 export async function probeMiddleware(env, fetchFn = fetch) {
-  const { url, options } = buildMiddlewareRequest(env);
-  let response;
-  try {
-    response = await fetchFn(url, options);
-  } catch (error) {
-    // Do not include raw network errors: they may include internal endpoints.
-    if (error?.name === 'TimeoutError' || error?.name === 'AbortError') {
-      throw new Error('NETWORK_TIMEOUT: GitHub runner received no middleware response within 15 seconds. Check private network/firewall/VPN routing and API responsiveness.');
-    }
-    const code = error?.cause?.code;
-    if (code === 'ENOTFOUND' || code === 'EAI_AGAIN') {
-      throw new Error('NETWORK_DNS: GitHub runner could not resolve the middleware host.');
-    }
-    if (code === 'ECONNREFUSED' || code === 'ETIMEDOUT' || code === 'UND_ERR_CONNECT_TIMEOUT') {
-      throw new Error('NETWORK_CONNECT: GitHub runner could not establish a middleware connection. Check private network/firewall/VPN routing.');
-    }
-    throw new Error('NETWORK_FAILURE: Middleware could not be reached from the GitHub runner. Check network reachability and TLS configuration.');
-  }
-  if (!response.ok) {
-    if (response.status === 401 || response.status === 403) {
-      throw new Error('Middleware returned HTTP ' + response.status + '. Verify read-only transaction:read scope. No records returned.');
-    }
-    throw new Error('Middleware returned HTTP ' + response.status + '. No records returned.');
-  }
-  const payload = await readJsonLimited(response);
-  return { httpStatus: response.status, ...summarizeShape(payload) };
+  const config = readMiddlewareConfig(env);
+  const params = parsePageQuery(env.MIDDLEWARE_PAGE_QUERY);
+  const { httpStatus, payload, headersMs, totalMs } = await middlewareGet(config, LINES_PATH, params, fetchFn);
+  return {
+    httpStatus,
+    requestPath: LINES_PATH, // host deliberately omitted
+    timeoutMs: config.timeoutMs,
+    responseHeadersMs: headersMs,
+    totalMs,
+    ...summarizeShape(payload)
+  };
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
@@ -118,7 +75,8 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
       }
     })
     .catch(error => {
-      console.error('Preflight failed: ' + error.message);
+      const elapsed = Number.isFinite(error?.elapsedMs) ? ` (after ${error.elapsedMs} ms)` : '';
+      console.error('Preflight failed' + elapsed + ': ' + (error instanceof MiddlewareError ? error.message : 'unexpected ' + (error?.name ?? 'error') + '.'));
       process.exitCode = 1;
     });
 }

@@ -5,6 +5,7 @@
   "engines": { "node": ">=20" },
   "scripts": {
     "test": "node --test",
-    "middleware:preflight": "node scripts/middleware-preflight.mjs"
+    "middleware:preflight": "node scripts/middleware-preflight.mjs",
+    "dashboard": "node server/dashboard-server.mjs"
   }
 }
