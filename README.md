@@ -77,7 +77,7 @@ Observations:
 A read-only executive view of live vendor-bill lines. Every figure is a sum or count of lines returned by the middleware in this browser tab; nothing is estimated, stored or invented.
 
 - **Backend.** `GET /api/lines` requires `Authorization: Bearer <DASHBOARD_ACCESS_TOKEN>`.
-  - It forwards only validated `recordType`, `fromDate`, `toDate`, `limit` (10/25/50/100) and `cursor` to one middleware GET.
+  - It forwards only validated `recordType`, `fromDate`, `toDate`, `accountNumber` (GL account list), `limit` (10/25/50/100/250/500) and `cursor` to one middleware GET.
   - It returns whitelisted fields plus a `source` block (method, path, time, latency), so each response shows where it came from.
   - The middleware key never reaches the browser. The server logs only status, line counts and timings.
 - **Loading.** The reporting period (month to date, last full month, last 3 or 6 months, or custom) is split into calendar months.
@@ -104,6 +104,40 @@ A read-only executive view of live vendor-bill lines. Every figure is a sum or c
   - Global filters (search, subsidiary, base currency, expense account) apply to every section.
 - **Not included:** no database, cache, background job or demo data. Only GET is served.
 
+### IT Budget & Transaction Dashboard (`/it`, `public/it/`)
+
+A read-only IT view on the same server and token, at `/it`. The Corporate Finance Explorer at `/` is unchanged and links to it.
+
+- **Modules** (one tab each, with global filters for fiscal year, period, subsidiary, IT category, GL account, project, region, source document and search):
+  - **Executive Overview:** Executive Summary, Management Attention, seven KPI cards, Budget vs Actual by month, spend by IT category, top 10 vendors (Pareto), cumulative burn, heatmap, alerts, latest transactions, plus forecast, utilization and data-health side panels.
+  - **Budget Monitoring:** one line per IT account, the commitments waterfall, the account × month heatmap, open IT purchase-order lines, and the budget records found in the transaction feed.
+  - **Transaction Explorer:** searchable, sortable and paged ledger. Each line opens its details and mapping provenance, with a copyable mapping-issue report holding identifiers only.
+  - **Spending Analytics:** category treemap, vendors, vendor concentration year over year, and spend by project, subsidiary, region (with map), source document and currency.
+  - **Trends & Forecast:** monthly versus prior year, a run-rate projection labelled as arithmetic, cumulative spend, seasonality and anomaly markers.
+  - **Alerts & Exceptions:** severity filter, drill-down to the records behind each alert, and the rule catalogue with triggered, clear or unavailable status.
+  - **Data Health:** mapping coverage, field population, source availability, reconciliation against the middleware's reported totals, ledger integrity and freshness.
+- **Panel controls are functional:**
+  - Chart, Table, Trend and Map switch the view. An unsupported view is disabled and says why when selected.
+  - Export downloads the panel's table as CSV, with spreadsheet-formula protection. Fullscreen enlarges the panel.
+  - Details opens the formula, scope and filters, included and excluded records, completeness, supporting transactions, prior-period comparison and related exceptions.
+  - Saved views keep only the module, fiscal year, period and filters in the browser, never records.
+- **Data (all GET, held in the tab's memory):**
+  - IT lines: `/api/lines?accountNumber=5151,…,5156`, in 500-line cursor pages, newest month first, two requests at a time. The 502 and 504 responses the middleware sometimes returns are retried with backoff. The current fiscal year loads first, then open IT purchase orders since the data start (2025-03-31), then the prior fiscal year for comparisons.
+  - Vendor names come from transaction headers (`/api/transactions?transactionId=…`, 100 ids per request), never from memo text.
+  - `/api/sources` checks whether the middleware budget endpoint is readable with the key and returns status only. `/api/meta` returns the environment and user labels.
+- **IT mapping** (`public/it/mapping.mjs`, versioned): GL accounts 5151–5156 under *Expense : Information Technology*. Each line's account name is re-checked against that parent at run time, and mismatches raise a critical alert. Vendor names never identify IT spend. The mapping awaits Finance sign-off.
+- **Calculation rules** (`public/it/model.mjs`, unit-tested with synthetic fixtures):
+  - *Actual expenditure* is posted, non-voided GL lines on the mapped IT expense accounts, across all source documents. Purchase orders, unapproved documents and budget records do not post, so nothing is counted twice.
+  - *CAD equivalent* takes its magnitude from the middleware's `cadAmount` and its sign from the ledger `amount` (debit − credit, checked server-side). CAD-base lines use `amount` itself. The middleware's `cadAmount` is unsigned on journal-entry credit lines. Data Health lists every line where the sign came from the ledger, and lines without a CAD equivalent are reported, never converted.
+  - *Commitments* are open IT purchase-order lines pending receipt. Partially received lines are listed but not quantified, because received and billed quantities are not in the middleware.
+  - *Budget records* in the transaction feed (record types containing "budget") are never spend. They are listed per transaction and never summed, and are not used as the approved budget while pending approval.
+  - The *fiscal year* is assumed to run April–March. Comparisons are with the same period last year, and show N/A (not zero) for periods before the data start.
+- **N/A — Data Required** (shown with the reason, never as zero):
+  - Approved budget, remaining budget, utilization, variance and budget alerts: the middleware budget endpoint answers 403 for this key (missing `budget:read`). Grant that scope, or confirm an approved budget source.
+  - Year-end forecast: no approved forecast source. The run-rate projection is arithmetic only.
+  - Cost centre and expense category: empty on every middleware line.
+  - Reconciliation to a Finance control total: none is available.
+
 ## Private cloud preview (GitHub Codespaces)
 
 The dashboard runs inside a codespace. The codespace's forwarded port is **private**: only you, signed in to GitHub, can open its URL. Nothing is deployed publicly.
@@ -116,12 +150,12 @@ The dashboard runs inside a codespace. The codespace's forwarded port is **priva
 
    Actions secrets cannot be read or copied, so they must be entered once here, or added under **Settings → Secrets and variables → Codespaces**.
 3. When the codespace opens, the `dashboard` terminal runs `npm run dashboard`. Port 8080 opens in a new browser tab; if a pop-up blocker stops it, use the **Ports** tab → *Executive Finance Dashboard (private)* → globe icon. The terminal also prints the private preview URL.
-4. Enter your `DASHBOARD_ACCESS_TOKEN`, choose the reporting period and select **Load live data**.
+4. Enter your `DASHBOARD_ACCESS_TOKEN`, choose the reporting period and select **Load live data**. For the IT Budget & Transaction Dashboard, add `/it` to the same private URL and connect with the same token.
 
 Keep the port visibility **Private**: never switch it to Public or Organization. Stop the codespace when you are done; it also stops automatically when idle.
 
 To run elsewhere, configure `MIDDLEWARE_BASE_URL`, `MIDDLEWARE_API_KEY` and `DASHBOARD_ACCESS_TOKEN` as hosted secrets and run `npm run dashboard` (`HOST`/`PORT` optional; default `127.0.0.1:8080`) behind the organization's SSO.
 
-IM/IT-specific totals need the middleware owner to confirm which accounts, departments or cost centres represent IM/IT spending. The dashboard already reads `costCentre` and `expenseCategory`, and reports in *Management attention* while they are empty.
+IT totals use the GL-account mapping in `public/it/mapping.mjs`; Finance should confirm it. Cost centre and expense category are read on every line and reported as not populated while they are empty.
 
 **No**: POST/PUT/PATCH/DELETE to middleware, credential exposure, production tests without approval, financial raw-data logging, database, background job, ETL, fake data in dashboard, deployment or merge without review.

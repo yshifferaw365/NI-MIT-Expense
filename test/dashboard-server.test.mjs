@@ -120,6 +120,12 @@ test('parseLinesQuery defaults to 100 lines and ignores unknown parameters', () 
   assert.deepEqual(parseLinesQuery(new URLSearchParams('foo=bar')), { params: { limit: 100 } });
 });
 
+test('parseLinesQuery accepts the larger 250 and 500 line pages used by the IT dashboard', () => {
+  assert.deepEqual(parseLinesQuery(new URLSearchParams('limit=500')), { params: { limit: 500 } });
+  assert.deepEqual(parseLinesQuery(new URLSearchParams('limit=250')), { params: { limit: 250 } });
+  assert.ok(parseLinesQuery(new URLSearchParams('limit=1000')).error);
+});
+
 test('rejects an unexpected recordType value before calling middleware', async () => {
   const calls = [];
   await withServer(ok(calls), async base => {
@@ -157,4 +163,98 @@ test('serves the read-only page with a restrictive CSP', async () => {
 
 test('expense posting guards are mapped from confirmed middleware line flags', () => {
   assert.deepEqual({ isTaxLine: toDashboardRow(syntheticLine).isTaxLine, isSummaryLine: toDashboardRow(syntheticLine).isSummaryLine, voided: toDashboardRow(syntheticLine).voided }, { isTaxLine: false, isSummaryLine: false, voided: false });
+});
+
+// ---------- IT Budget & Transaction Dashboard routes ----------
+const auth = { headers: { Authorization: `Bearer ${TOKEN}` } };
+
+test('forwards a validated GL account list and rejects anything else', async () => {
+  const calls = [];
+  await withServer(ok(calls), async base => {
+    assert.equal((await fetch(base + '/api/lines?accountNumber=5151,5154&fromDate=2026-04-01&toDate=2026-04-30', auth)).status, 200);
+    for (const bad of ['51;54', 'abc', '5151,', '1,2']) {
+      assert.equal((await fetch(base + '/api/lines?accountNumber=' + encodeURIComponent(bad), auth)).status, 400, bad);
+    }
+  });
+  assert.equal(calls.length, 1);
+  const forwarded = new URL(calls[0].url);
+  assert.equal(forwarded.searchParams.get('accountNumber'), '5151,5154');
+  assert.equal(calls[0].options.method, 'GET');
+});
+
+test('IT row fields: empty segments are null and ledger integrity is computed server-side', () => {
+  const row = toDashboardRow({ ...syntheticLine, project: { id: '1', name: '----' }, region: { id: '2', name: 'SYN - Synthetic' }, lastModifiedDate: '2000-01-02 03:04:05' });
+  assert.equal(row.project, null);
+  assert.equal(row.region, 'SYN - Synthetic');
+  assert.equal(row.ledgerCheck, true);
+  assert.equal(toDashboardRow({ ...syntheticLine, glAmount: 2 }).ledgerCheck, false);
+  assert.equal(toDashboardRow({ ...syntheticLine, glPosting: false }).ledgerCheck, null);
+  assert.ok(!('debit' in row) && !('credit' in row) && !('glAmount' in row));
+});
+
+test('vendor lookup forwards only validated transaction ids and returns whitelisted header fields', async () => {
+  const calls = [];
+  const header = { transactionId: '101', tranId: 'SYN-1', recordType: 'vendorbill', tranDate: '2000-01-01', status: { name: 'Synthetic' },
+    approvalStatus: { name: 'Approved' }, entity: { id: '9', name: 'Synthetic vendor' }, isReversal: false,
+    createdBy: { name: 'Synthetic person' }, lastModifiedBy: { name: 'Synthetic person' }, memo: 'synthetic' };
+  const fake = async (url, options) => { calls.push({ url, options }); return Response.json({ data: [header], meta: { total: 1 } }); };
+  await withServer(fake, async base => {
+    assert.equal((await fetch(base + '/api/transactions?transactionId=101')).status, 401);
+    for (const bad of ['', 'x', '1;2', Array.from({ length: 101 }, (_, i) => i + 1).join(',')]) {
+      assert.equal((await fetch(base + '/api/transactions?transactionId=' + encodeURIComponent(bad), auth)).status, 400);
+    }
+    const response = await fetch(base + '/api/transactions?transactionId=101,102', auth);
+    assert.equal(response.status, 200);
+    const body = await response.json();
+    assert.deepEqual(body.rows, [{ transactionId: '101', tranId: 'SYN-1', recordType: 'vendorbill', tranDate: '2000-01-01', status: 'Synthetic', approvalStatus: 'Approved', entity: 'Synthetic vendor', isReversal: false }]);
+    assert.ok(!JSON.stringify(body).includes('Synthetic person'));
+    assert.equal(body.source.path, '/api/v1/transactions');
+  });
+  assert.equal(calls.length, 1);
+  const forwarded = new URL(calls[0].url);
+  assert.equal(forwarded.pathname, '/api/v1/transactions');
+  assert.equal(forwarded.searchParams.get('transactionId'), '101,102');
+  assert.equal(forwarded.searchParams.get('limit'), '100');
+});
+
+test('budget source check reports authorization status without returning data', async () => {
+  const forbidden = async () => new Response(JSON.stringify({ message: 'secret detail' }), { status: 403 });
+  await withServer(forbidden, async base => {
+    const body = await (await fetch(base + '/api/sources', auth)).json();
+    assert.equal(body.budget.available, false);
+    assert.equal(body.budget.httpStatus, 403);
+    assert.match(body.budget.reason, /budget:read/);
+    assert.ok(!JSON.stringify(body).includes('secret detail'));
+  });
+  await withServer(async () => Response.json({ data: [{ amount: 123456 }] }), async base => {
+    const body = await (await fetch(base + '/api/sources', auth)).json();
+    assert.equal(body.budget.available, true);
+    assert.ok(!JSON.stringify(body).includes('123456'));
+  });
+});
+
+test('meta reports environment and user only to an authorized caller', async () => {
+  await withServer(ok([]), async base => {
+    assert.equal((await fetch(base + '/api/meta')).status, 401);
+    const body = await (await fetch(base + '/api/meta', auth)).json();
+    assert.equal(body.readOnly, true);
+    assert.equal(body.environment, 'Local server');
+  });
+});
+
+test('serves the IT dashboard and its modules with the same restrictive CSP', async () => {
+  await withServer(ok([]), async base => {
+    for (const path of ['/it', '/it/']) {
+      const page = await fetch(base + path);
+      assert.equal(page.status, 200);
+      assert.match(page.headers.get('content-security-policy'), /script-src 'self'/);
+      assert.ok((await page.text()).includes('NI-MIT | IT Budget & Transaction Dashboard'));
+    }
+    for (const asset of ['app', 'model', 'mapping', 'charts', 'ui', 'views']) {
+      const response = await fetch(`${base}/it/${asset}.mjs`);
+      assert.equal(response.status, 200, asset);
+      assert.match(response.headers.get('content-type'), /text\/javascript/);
+    }
+    assert.equal((await fetch(base + '/it/../server/dashboard-server.mjs')).status, 404);
+  });
 });
