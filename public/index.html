@@ -6,58 +6,220 @@
 <meta name="referrer" content="no-referrer">
 <title>NI-MIT | Finance Explorer</title>
 <style>
-:root{color-scheme:dark;--bg:#101a26;--surface:#182638;--surface2:#203247;--border:#344357;--muted:#b5c1d2;--text:#f5f8fc;--red:#c13b50;--reddeep:#9d2130;--blue:#6badd7;--green:#7dd3b0;--radius:14px}
-*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--text);font:14px/1.5 system-ui,-apple-system,"Segoe UI",sans-serif}button,input,select{font:inherit}button{cursor:pointer}.shell{display:grid;grid-template-columns:230px minmax(0,1fr);min-height:100vh}
-aside{background:#121f2e;border-right:1px solid var(--border);padding:24px 15px}.brand{display:flex;align-items:center;gap:10px;padding:0 12px 28px;font-weight:800;font-size:17px}.brandmark{background:var(--reddeep);width:36px;height:36px;display:grid;place-items:center;border-radius:10px;font-size:13px}.navtag{color:var(--muted);font-size:11px;text-transform:uppercase;letter-spacing:.1em;margin:20px 12px 12px}.navitem{border-left:3px solid var(--red);background:rgba(157,33,48,.18);padding:12px;border-radius:6px;font-weight:650}.side-note{font-size:12px;color:var(--muted);line-height:1.65;padding:14px 12px;margin-top:30px;border-top:1px solid var(--border)}
-main{min-width:0;padding:24px clamp(16px,3vw,44px) 54px;max-width:1800px;width:100%;margin:auto}.top{display:flex;gap:16px;justify-content:space-between;align-items:start;flex-wrap:wrap;margin-bottom:23px}.eyebrow{text-transform:uppercase;letter-spacing:.11em;color:var(--red);font-size:11px;font-weight:800}.top h1{margin:4px 0;font-size:clamp(23px,2.2vw,32px);line-height:1.2}.sub{color:var(--muted);margin:6px 0 0}.liveflag{display:inline-flex;gap:7px;align-items:center;padding:7px 12px;background:#193f37;color:#b1ead1;border:1px solid #3c7265;border-radius:30px;font-weight:650;font-size:12px}
-.panel{background:var(--surface);border:1px solid var(--border);border-radius:var(--radius);padding:19px}.section-title{font-size:16px;margin:0;font-weight:720}.section-sub{font-size:12px;color:var(--muted);margin:5px 0 0}.toolbar{display:flex;flex-wrap:wrap;gap:11px;align-items:end;margin-bottom:22px}.toolbar label{display:grid;gap:5px;font-size:12px;color:var(--muted);font-weight:650}.toolbar input,.toolbar select{padding:10px 12px;color:var(--text);background:#101d2a;border:1px solid #46546a;border-radius:8px;min-height:41px;min-width:0}.toolbar .search{flex:1;min-width:190px}.toolbar .search input{width:100%}.toolbar button{padding:10px 18px;min-height:41px;background:var(--reddeep);border:1px solid var(--red);border-radius:8px;color:#fff;font-weight:730}.toolbar button:disabled{opacity:.6;cursor:wait}
-#status{min-height:21px;color:var(--muted);margin-bottom:16px}#status.error{color:#ffb4ad}.privacy{font-size:12px;color:var(--muted);margin:10px 0 0}
-.kpis{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:13px;margin:18px 0}.kpi{padding:18px;min-width:0}.kpi-label{font-size:12px;color:var(--muted);font-weight:650}.kpi-value{font-size:clamp(21px,2vw,29px);font-weight:800;margin:9px 0 3px;overflow-wrap:anywhere;font-variant-numeric:tabular-nums}.kpi-note{color:var(--muted);font-size:11px}.grid{display:grid;grid-template-columns:1fr 1fr;gap:15px;margin:17px 0}.chart-empty{color:var(--muted);font-size:13px;margin:18px 0}.barline{display:grid;grid-template-columns:minmax(0,135px) minmax(0,1fr) auto;align-items:center;gap:10px;margin:14px 0;font-size:12px}.barname{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:#dbe5f1}.track{height:10px;border-radius:8px;background:#344456;overflow:hidden}.bar{height:100%;border-radius:8px;background:linear-gradient(90deg,var(--reddeep),#e36f7d);min-width:2px}.bar.secondary{background:linear-gradient(90deg,#467da8,#77b8df)}.barvalue{font-variant-numeric:tabular-nums;color:#e5edf7;text-align:right;white-space:nowrap}.chart-caption{font-size:11px;color:var(--muted);margin-top:13px}
-.table-top{display:flex;justify-content:space-between;gap:10px;align-items:start;flex-wrap:wrap;margin-bottom:14px}.count{font-size:12px;color:var(--muted)}.table-scroll{overflow:auto;max-height:530px;border:1px solid var(--border);border-radius:10px}table{width:100%;border-collapse:collapse;min-width:1100px;font-size:12px}th,td{padding:12px;white-space:nowrap;text-align:left;border-bottom:1px solid var(--border)}th{position:sticky;top:0;background:var(--surface2);color:#d4e2f2;font-size:11px;z-index:1}tr:hover td{background:#25374a}.amount{text-align:right;font-variant-numeric:tabular-nums}.negative{color:#ffb0b0}.memo{white-space:normal;min-width:210px;max-width:320px}.label{display:inline-flex;align-items:center;border:1px solid #49576c;padding:3px 8px;border-radius:20px;font-size:11px;color:#cbd6e2}.foot{margin-top:18px;font-size:12px;color:var(--muted)}.controls-secondary{display:flex;gap:9px;flex-wrap:wrap;align-items:end;margin-bottom:12px}.controls-secondary label{display:grid;gap:5px;font-size:12px;color:var(--muted)}.controls-secondary input,.controls-secondary select{padding:9px;color:var(--text);background:#101d2a;border:1px solid #46546a;border-radius:8px}.controls-secondary input[type="date"]{max-width:160px}
-.kpi-value.money{font-size:clamp(17px,1.45vw,22px);overflow-wrap:normal}.kpi.featured{border-color:var(--red);background:linear-gradient(180deg,rgba(157,33,48,.22),var(--surface))}.toolbar .secondary-btn{background:transparent;border-color:#46546a;color:var(--text)}.controls-secondary .search{flex:1;min-width:200px}.controls-secondary .search input{width:100%}.controls-secondary label.check{display:flex;align-items:center;gap:7px;padding-bottom:9px}.controls-secondary label.check input{accent-color:var(--red)}
-@media(max-width:1050px){.shell{grid-template-columns:1fr}aside{padding:10px 20px;display:flex;align-items:center;gap:20px}.brand{padding:0}.navtag,.side-note{display:none}.navitem{padding:8px 14px}.kpis{grid-template-columns:repeat(2,minmax(0,1fr))}}
-@media(max-width:700px){main{padding:20px 14px}.grid{grid-template-columns:1fr}.kpis{grid-template-columns:repeat(2,minmax(0,1fr))}.kpi{padding:13px}.kpi-value{font-size:21px}.toolbar{display:grid;grid-template-columns:1fr 1fr}.toolbar .search{grid-column:span 2}.toolbar label:first-child{grid-column:span 2}.toolbar button{grid-column:span 1}}
-@media(max-width:400px){.kpis{grid-template-columns:1fr}}
+:root{
+  color-scheme:dark;
+  --bg:#0e1825;--sidebar:#132131;--surface:#192838;--surface2:#1e3044;
+  --line:#35485e;--text:#f1f5fb;--muted:#a9b8cc;--soft:#8499b1;
+  --carmine:#a52c41;--carmine-bright:#db5269;--blue:#6baad3;
+  --good:#7bd5b3;--radius:13px;--shadow:0 14px 30px rgba(0,0,0,.13)
+}
+*{box-sizing:border-box}
+html{scroll-behavior:smooth}
+body{margin:0;background:var(--bg);color:var(--text);font:14px/1.5 system-ui,-apple-system,"Segoe UI",sans-serif}
+button,input,select{font:inherit}
+button{cursor:pointer}
+a{color:inherit}
+button:focus-visible,a:focus-visible,input:focus-visible,select:focus-visible{outline:2px solid #9ecdf0;outline-offset:3px}
+.layout{display:grid;grid-template-columns:232px minmax(0,1fr);min-height:100vh}
+.sidebar{background:var(--sidebar);border-right:1px solid var(--line);padding:23px 15px;display:flex;flex-direction:column;min-width:0;position:sticky;top:0;height:100vh}
+.brand{display:flex;align-items:center;gap:10px;padding:2px 10px 31px;font-weight:800;font-size:18px;letter-spacing:-.4px}
+.brandmark{width:37px;height:37px;flex:none;display:grid;place-items:center;border-radius:10px;background:var(--carmine);font-size:12px;color:#fff}
+.nav-title{color:var(--soft);font-size:10px;letter-spacing:.12em;text-transform:uppercase;font-weight:750;margin:16px 10px 9px}
+.nav-list{display:grid;gap:4px}
+.nav-item{padding:11px 13px;border-radius:8px;text-decoration:none;display:flex;align-items:center;gap:10px;color:#aebdd0;font-size:13px;font-weight:600}
+.nav-item:hover{background:#22354a;color:#fff}
+.nav-item.current{background:linear-gradient(90deg,rgba(165,44,65,.27),rgba(165,44,65,.08));border-left:3px solid #dc5669;color:#fff;padding-left:10px}
+.nav-icon{font-size:16px;width:21px;flex:none;text-align:center;opacity:.85}
+.sidebar-foot{margin-top:auto;border-top:1px solid var(--line);padding:18px 10px;color:var(--soft);font-size:11px;line-height:1.7}
+.sidebar-foot strong{color:#c2d3e4;display:block}
+.content-frame{min-width:0}
+.top-strip{border-bottom:1px solid #25394e;background:#101c2b;min-height:57px;display:flex;align-items:center;justify-content:space-between;padding:10px clamp(16px,2.6vw,38px);gap:12px;flex-wrap:wrap}
+.crumb{color:#9cb0c7;font-size:11px;letter-spacing:.075em;text-transform:uppercase;font-weight:750}
+.crumb span{color:var(--carmine-bright)}
+.top-state{font-size:11px;color:#b0e3d0;background:#173931;border:1px solid #2d6356;border-radius:30px;padding:7px 12px;font-weight:730}
+main{max-width:1700px;margin:0 auto;padding:25px clamp(16px,2.6vw,38px) 62px;min-width:0}
+.hero{display:flex;align-items:flex-start;justify-content:space-between;gap:16px;margin-bottom:23px;flex-wrap:wrap}
+.eyebrow{font-size:10px;letter-spacing:.14em;text-transform:uppercase;color:#ef687e;font-weight:800}
+.hero h1{font-size:clamp(26px,2.3vw,35px);line-height:1.13;letter-spacing:-.8px;margin:7px 0}
+.hero .description{font-size:13px;color:var(--muted);margin:6px 0 0}
+.hero-chip{color:#c8d8e9;border:1px solid var(--line);background:var(--surface);padding:8px 12px;border-radius:30px;font-size:11px;font-weight:700;white-space:nowrap}
+.panel{border:1px solid var(--line);background:var(--surface);border-radius:var(--radius);box-shadow:var(--shadow);min-width:0}
+.section-title{font-size:17px;line-height:1.3;letter-spacing:-.25px;font-weight:770;margin:0}
+.section-sub{font-size:12px;line-height:1.6;color:var(--muted);margin:6px 0 0}
+.section-heading{display:flex;align-items:flex-start;gap:12px;justify-content:space-between;flex-wrap:wrap;margin-bottom:16px}
+.section-tag{color:#e5bcc5;background:#522c3b;border:1px solid #70404c;border-radius:20px;padding:5px 9px;font-size:10px;font-weight:740}
+.section{margin-top:23px;scroll-margin-top:24px}
+.insights{display:grid;grid-template-columns:minmax(0,1.45fr) minmax(280px,1fr);gap:14px;margin-bottom:18px}
+.insights .panel{padding:20px 22px;min-height:150px}
+.insight-heading{font-size:12px;font-weight:820;letter-spacing:.07em;text-transform:uppercase;color:#e0e8f3;display:flex;align-items:center;gap:9px}
+.insight-heading:before{content:"";width:6px;height:16px;background:var(--carmine-bright);border-radius:3px}
+.insight-text{font-size:13px;line-height:1.8;color:#c1d0e0;margin:12px 0 0;max-width:90ch}
+.insight-meta{display:flex;gap:9px;flex-wrap:wrap;margin-top:15px}
+.micro-pill{font-size:10px;color:#adc0d5;border:1px solid #43576f;padding:5px 8px;border-radius:25px}
+.attention{background:linear-gradient(135deg,#252537,#1b2b3b);border-color:#604352}
+.attention .insight-heading:before{background:#e49b66}
+.attention .insight-text{color:#dfc7cd}
+.attention .micro-pill{border-color:#7b525b;color:#eacbd0}
+.connection{padding:18px 20px;margin-bottom:19px;scroll-margin-top:24px}
+.connection-head{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;margin-bottom:12px}
+.connection-head .section-title{font-size:15px}
+.connection-title-note{font-size:11px;color:var(--muted)}
+.toolbar{display:grid;grid-template-columns:minmax(180px,1.25fr) minmax(130px,1fr) repeat(2,minmax(130px,.8fr)) minmax(100px,.62fr) auto;gap:10px;align-items:end}
+.toolbar label,.controls-secondary label{display:grid;gap:6px;color:#bbcadb;font-size:11px;font-weight:700}
+.toolbar input,.toolbar select,.controls-secondary input,.controls-secondary select{
+  min-height:41px;padding:10px 11px;border:1px solid #4b5e74;color:var(--text);background:#102033;border-radius:8px;width:100%;min-width:0
+}
+.toolbar input:focus,.toolbar select:focus,.controls-secondary input:focus,.controls-secondary select:focus{border-color:#9ecdf0}
+.toolbar .action-group{display:flex;gap:8px;align-self:end}
+.toolbar button{white-space:nowrap;min-height:41px;padding:10px 15px;border-radius:8px;color:#fff;font-size:12px;font-weight:770;background:var(--carmine);border:1px solid #ce4961}
+.toolbar button:hover:not(:disabled){filter:brightness(1.13)}
+.toolbar button.secondary-btn{background:#203249;border:1px solid #50637b;color:#dfe9f4}
+.toolbar button:disabled{opacity:.52;cursor:not-allowed}
+#status{color:#b9cbdf;font-size:12px;margin:13px 0 4px;min-height:19px}
+#status.error{color:#ffb2b2}
+.privacy{font-size:11px;color:var(--soft);line-height:1.6;margin:0}
+.kpis{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:13px}
+.kpi{padding:19px 20px;position:relative;min-width:0}
+.kpi::before{content:"";position:absolute;top:0;left:17px;right:17px;height:2px;background:linear-gradient(90deg,#b64456,transparent);opacity:.65}
+.kpi-label{font-size:11px;color:#b0bfd1;font-weight:690}
+.kpi-value{font-size:clamp(24px,2vw,32px);font-weight:810;letter-spacing:-.7px;line-height:1.16;margin:11px 0 9px;font-variant-numeric:tabular-nums;overflow-wrap:anywhere}
+.kpi-note{color:#90a6be;font-size:11px;line-height:1.5}
+.metric-section{margin-top:20px}
+.kpi-value.money{font-size:clamp(17px,1.45vw,23px);overflow-wrap:normal;word-break:normal;white-space:normal}
+.kpi.featured{background:linear-gradient(135deg,#34253a,var(--surface));border-color:#aa4658}
+.kpi.featured::before{opacity:1;background:linear-gradient(90deg,#e06979,transparent)}
+.currency-block{padding:20px 22px}
+#currencyTotals.kpis{grid-template-columns:repeat(4,minmax(0,1fr));gap:10px;margin:12px 0 0}
+#currencyTotals .panel{box-shadow:none;background:#152438}
+#currencyTotals .kpi{padding:14px 16px;min-height:105px}
+#currencyTotals .featured{grid-column:span 2}
+#currencyTotals .kpi-label{font-size:11px}
+#currencyTotals .kpi-value{margin:9px 0 6px}
+.chart-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:14px}
+.chart-panel{padding:20px 22px;min-height:255px}
+.chart-head{margin-bottom:17px}
+.chart-empty{font-size:12px;color:var(--soft);margin:20px 0}
+.barline{display:grid;grid-template-columns:minmax(0,148px) minmax(44px,1fr) auto;align-items:center;gap:9px;margin:11px 0;font-size:11px;min-width:0}
+.barname{color:#d4e0ed;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.track{height:10px;border-radius:8px;background:#33495e;overflow:hidden}
+.bar{height:100%;border-radius:8px;background:linear-gradient(90deg,#ab3549,#e47584);min-width:2px}
+.bar.secondary{background:linear-gradient(90deg,#417eae,#7dbadd)}
+.barvalue{color:#e4edf7;font-size:11px;text-align:right;white-space:nowrap;font-variant-numeric:tabular-nums}
+.chart-caption{font-size:10px;color:var(--soft);margin-top:16px}
+.table-panel{padding:20px 22px}
+.table-top{display:flex;gap:12px;justify-content:space-between;align-items:start;flex-wrap:wrap;margin-bottom:17px}
+.count{font-size:11px;color:#b1c3d6;border:1px solid #40546a;padding:6px 9px;border-radius:20px}
+.controls-secondary{display:flex;align-items:end;flex-wrap:wrap;gap:10px;margin-bottom:15px}
+.controls-secondary label{min-width:130px;flex:1}
+.controls-secondary .search{flex:2;min-width:210px}
+.controls-secondary label.check{display:flex;gap:8px;flex-direction:row;align-items:center;min-height:41px;padding:9px 10px;border:1px solid #43566b;border-radius:8px;white-space:nowrap;width:auto;flex:none;background:#112235}
+.controls-secondary label.check input{min-height:0;width:15px;height:15px;accent-color:var(--carmine);margin:0}
+.table-scroll{max-height:540px;overflow:auto;border:1px solid var(--line);border-radius:9px}
+table{border-collapse:collapse;width:100%;min-width:1190px;font-size:11px}
+th,td{padding:12px 13px;border-bottom:1px solid #304358;text-align:left;white-space:nowrap}
+th{font-size:10px;color:#c5d6e7;background:#23374a;position:sticky;top:0;z-index:1;text-transform:uppercase;letter-spacing:.035em}
+tbody tr:nth-child(even){background:rgba(255,255,255,.019)}
+tbody tr:hover{background:#294058}
+.amount{text-align:right;font-variant-numeric:tabular-nums}
+.negative{color:#ffb5af}
+.memo{white-space:normal;min-width:230px;max-width:350px}
+.foot{margin:17px 0 0;color:#98adc4;font-size:11px;line-height:1.65}
+.footer{color:#8095ad;font-size:11px;border-top:1px solid #2b3e52;margin-top:29px;padding-top:16px}
+@media(max-width:1400px){.toolbar{grid-template-columns:repeat(4,minmax(0,1fr))}.toolbar .action-group{grid-column:span 2}.toolbar label:first-child{grid-column:span 1}#currencyTotals.kpis{grid-template-columns:repeat(3,minmax(0,1fr))}}
+@media(max-width:1100px){.layout{grid-template-columns:1fr}.sidebar{position:static;height:auto;padding:12px 16px;gap:12px;flex-direction:row;align-items:center;flex-wrap:wrap;border-right:0;border-bottom:1px solid var(--line)}.brand{padding:0}.nav-list{display:flex;gap:4px;flex-wrap:wrap}.nav-title,.sidebar-foot{display:none}.nav-item{padding:8px 11px}.nav-item.current{padding-left:8px}.insights{grid-template-columns:1fr 1fr}}
+@media(max-width:760px){main{padding:20px 14px 45px}.top-strip{padding:10px 14px}.insights,.chart-grid{grid-template-columns:1fr}.toolbar{grid-template-columns:repeat(2,minmax(0,1fr))}.toolbar label:first-child{grid-column:span 2}.toolbar .action-group{grid-column:span 2}.kpis{grid-template-columns:repeat(2,minmax(0,1fr))}#currencyTotals.kpis{grid-template-columns:repeat(2,minmax(0,1fr))}.chart-panel{min-height:180px}.barline{grid-template-columns:minmax(0,110px) minmax(28px,1fr) auto}.sidebar{padding:9px 12px}.nav-item{font-size:11px}.section-title{font-size:15px}}
+@media(max-width:440px){.toolbar{grid-template-columns:1fr}.toolbar label:first-child,.toolbar .action-group{grid-column:span 1}.toolbar .action-group{flex-wrap:wrap}.toolbar .action-group button{flex:1}.kpis{grid-template-columns:repeat(2,minmax(0,1fr))}.kpi{padding:13px}.kpi-value{font-size:23px}.kpi-value.money{font-size:17px}#currencyTotals.kpis{grid-template-columns:1fr}#currencyTotals .featured{grid-column:span 1}.insights .panel,.table-panel,.chart-panel,.currency-block{padding:14px}.hero h1{font-size:26px}}
+@media(prefers-reduced-motion:reduce){html{scroll-behavior:auto}}
 </style>
 </head>
 <body>
-<div class="shell">
-<aside aria-label="Dashboard navigation"><div class="brand"><span class="brandmark">NI</span><span>NI-MIT</span></div><div><div class="navtag">Finance workspace</div><div class="navitem" aria-current="page">▦ &nbsp; Finance Explorer</div></div><p class="side-note">Read-only financial analysis. Information comes from the existing NI middleware. No records are stored.</p></aside>
-<main>
-  <header class="top"><div><span class="eyebrow">Financial intelligence</span><h1>Finance Explorer</h1><p class="sub">Actual middleware transactions · live read-only view</p></div><span class="liveflag">● Live API · no demo data</span></header>
-  <section class="panel" aria-label="Data connection and source">
-    <form class="toolbar" id="controls">
-      <label>Dashboard access token<input type="password" autocomplete="off" id="token" required placeholder="Private access token"></label>
-      <label>Source records<select id="recordType"><option selected value="vendorbill">Vendor bills</option><option value="">All transaction lines</option></select></label>
-      <label>Transaction date from<input id="fromDate" type="date" required></label>
-      <label>to<input id="toDate" type="date" required></label>
-      <label>Lines to load<select id="loadSize"><option value="100">100</option><option value="250">250</option><option value="500" selected>500</option><option value="1000">1,000</option></select></label>
-      <button id="load" type="submit">↻ Load live records</button>
-      <button id="more" type="button" class="secondary-btn" disabled>+ Load more</button>
-    </form>
-    <div id="status" role="status" aria-live="polite">Enter your dashboard access token and select “Load live records”.</div>
-    <p class="privacy" id="source">Source: not loaded yet. Every record is fetched live from the NI middleware with read-only GET requests of up to 100 lines, earliest transaction date first, and is held in this browser tab only.</p>
-  </section>
-  <section class="kpis" aria-label="Current page summary">
-    <article class="panel kpi"><div class="kpi-label">Loaded transaction lines</div><div class="kpi-value" id="kpiLines">—</div><div class="kpi-note">Loaded lines · after filters</div></article>
-    <article class="panel kpi"><div class="kpi-label">Expense posting lines</div><div class="kpi-value" id="kpiExpenses">—</div><div class="kpi-note">Excludes payable headers and tax lines</div></article>
-    <article class="panel kpi"><div class="kpi-label">Vendor bills</div><div class="kpi-value" id="kpiBills">—</div><div class="kpi-note">Distinct bills · <span id="kpiAccounts">—</span> accounts</div></article>
-    <article class="panel kpi"><div class="kpi-label">Subsidiaries</div><div class="kpi-value" id="kpiSubsidiaries">—</div><div class="kpi-note">Among visible lines</div></article>
-  </section>
-  <section class="panel" aria-labelledby="totalsTitle"><h2 id="totalsTitle" class="section-title">Expense amount</h2><p class="section-sub">Signed amounts from confirmed expense posting lines among the loaded lines only: CAD equivalent as supplied by the middleware, then each subsidiary's base currency. Not a company-wide total.</p><div id="currencyTotals" class="kpis" aria-live="polite"><p class="chart-empty">Load records to calculate.</p></div></section>
-  <section class="grid">
-    <article class="panel"><h2 class="section-title">Expense by account</h2><p class="section-sub">Loaded lines · CAD equivalent from the middleware</p><div id="accountsChart" aria-label="Account expense chart"><p class="chart-empty">Load records to visualize.</p></div></article>
-    <article class="panel"><h2 class="section-title">Expense trend</h2><p class="section-sub" id="trendSub">Loaded lines · CAD equivalent by transaction date</p><div id="trendChart" aria-label="Expense trend chart"><p class="chart-empty">Load records to visualize.</p></div></article>
-    <article class="panel"><h2 class="section-title">Expense by vendor</h2><p class="section-sub">Loaded lines · CAD equivalent · vendor from the bill's payable line</p><div id="vendorsChart" aria-label="Vendor expense chart"><p class="chart-empty">Load records to visualize.</p></div></article>
-    <article class="panel"><h2 class="section-title">Expense by subsidiary</h2><p class="section-sub">Loaded lines · CAD equivalent from the middleware</p><div id="subsidiariesChart" aria-label="Subsidiary expense chart"><p class="chart-empty">Load records to visualize.</p></div></article>
-  </section>
-  <section class="panel" aria-labelledby="detailsTitle">
-    <div class="table-top"><div><h2 id="detailsTitle" class="section-title">Financial transaction explorer</h2><p class="section-sub">Read-only detail from the loaded middleware responses.</p></div><span id="recordCount" class="count">No records loaded</span></div>
-    <div class="controls-secondary"><label class="search">Search loaded records<input id="search" type="search" placeholder="Vendor, bill, account, memo"></label><label>Account<select id="account"><option value="">All loaded accounts</option></select></label><label>Subsidiary<select id="subsidiary"><option value="">All subsidiaries</option></select></label><label>Base currency<select id="currency"><option value="">All currencies</option></select></label><label class="check"><input id="expensesOnly" type="checkbox"> Expense postings only</label></div>
-    <div class="table-scroll"><table><thead><tr><th>Date</th><th>Period</th><th>Transaction</th><th>Type</th><th>Status</th><th>Subsidiary</th><th>Account</th><th>Account type</th><th>Vendor / entity</th><th>Memo</th><th>Txn amount</th><th>Base amount</th></tr></thead><tbody id="rows"></tbody></table></div>
-    <p class="foot">IM/IT-specific totals cannot be established from these records until verified account or cost-centre mapping is available. Base-currency amounts are never added across currencies; cross-subsidiary figures use only the CAD equivalent (cadAmount) supplied by the middleware. The loaded lines are not a full-ledger report.</p>
-  </section>
-</main>
+<div class="layout">
+  <aside class="sidebar" aria-label="Finance dashboard navigation">
+    <div class="brand"><span class="brandmark">NI</span><span>NI-MIT</span></div>
+    <nav class="nav-list" aria-label="Dashboard sections">
+      <a class="nav-item current" href="#overview" aria-current="page"><span class="nav-icon" aria-hidden="true">▦</span> Executive Overview</a>
+      <a class="nav-item" href="#report-settings"><span class="nav-icon" aria-hidden="true">⚙</span> Data Selection</a>
+      <a class="nav-item" href="#expense-summary"><span class="nav-icon" aria-hidden="true">◫</span> Expense Analysis</a>
+      <a class="nav-item" href="#trends"><span class="nav-icon" aria-hidden="true">▥</span> Trends &amp; Vendors</a>
+      <a class="nav-item" href="#transactions"><span class="nav-icon" aria-hidden="true">☷</span> Transaction Explorer</a>
+    </nav>
+    <div class="sidebar-foot"><strong>NI Financial Intelligence</strong> Authorized middleware connection<br>Read-only · In-memory</div>
+  </aside>
+  <div class="content-frame">
+    <div class="top-strip"><div class="crumb">Financial Intelligence <span>/ Executive Overview</span></div><div class="top-state">● Middleware · Read-only</div></div>
+    <main>
+      <header id="overview" class="hero">
+        <div><div class="eyebrow">Executive financial overview</div><h1>Finance Explorer</h1><p class="description">Live financial analysis · actual middleware records · no demo data</p></div>
+        <span class="hero-chip">NI-MIT · Financial workspace</span>
+      </header>
+
+      <section class="insights" aria-label="Executive financial interpretation">
+        <article class="panel" aria-labelledby="executiveTitle">
+          <div class="insight-heading" id="executiveTitle">Executive Summary</div>
+          <p class="insight-text" id="executiveSummary">Load authorized financial records to see the reporting period, transaction coverage, expense posting lines and vendor-bill counts. Summary figures are limited to the loaded records.</p>
+          <div class="insight-meta"><span class="micro-pill">Actual middleware data</span><span class="micro-pill">No stored financial dataset</span></div>
+        </article>
+        <article class="panel attention" aria-labelledby="attentionTitle">
+          <div class="insight-heading" id="attentionTitle">Management Attention</div>
+          <p class="insight-text" id="managementAttention">Full reporting coverage and IM/IT-specific expense classification must be verified before these figures are used as an official financial report.</p>
+          <div class="insight-meta"><span class="micro-pill">Reporting scope disclosed</span><span class="micro-pill">Currencies reconciled by source</span></div>
+        </article>
+      </section>
+
+      <section id="report-settings" class="panel connection" aria-label="Data connection and source">
+        <div class="connection-head"><h2 class="section-title">Data Selection</h2><span class="connection-title-note">Authorized GET only · Records never saved</span></div>
+        <form class="toolbar" id="controls">
+          <label>Dashboard access token<input type="password" autocomplete="off" id="token" required placeholder="Private access token"></label>
+          <label>Source records<select id="recordType"><option selected value="vendorbill">Vendor bills</option><option value="">All transaction lines</option></select></label>
+          <label>Transaction date from<input id="fromDate" type="date" required></label>
+          <label>To date<input id="toDate" type="date" required></label>
+          <label>Lines to load<select id="loadSize"><option value="100">100</option><option value="250">250</option><option value="500" selected>500</option><option value="1000">1,000</option></select></label>
+          <div class="action-group"><button id="load" type="submit">↻ Load live records</button><button id="more" type="button" class="secondary-btn" disabled>+ Load more</button></div>
+        </form>
+        <div id="status" role="status" aria-live="polite">Enter your access token and load financial records.</div>
+        <p id="source" class="privacy">Source: not loaded yet. Each request is read-only and bounded; records remain in browser memory only.</p>
+      </section>
+
+      <section class="metric-section" aria-labelledby="keyMetricsTitle">
+        <div class="section-heading"><div><h2 class="section-title" id="keyMetricsTitle">Financial Performance Snapshot</h2><p class="section-sub">Counts reflect the currently loaded and filtered transactions.</p></div><span class="section-tag">Loaded lines only</span></div>
+        <div class="kpis" aria-label="Financial KPI cards">
+          <article class="panel kpi"><div class="kpi-label">Loaded transaction lines</div><div id="kpiLines" class="kpi-value">—</div><div class="kpi-note">Displayed lines · after filters</div></article>
+          <article class="panel kpi"><div class="kpi-label">Expense posting lines</div><div id="kpiExpenses" class="kpi-value">—</div><div class="kpi-note">Excludes payable headers and tax</div></article>
+          <article class="panel kpi"><div class="kpi-label">Vendor bills</div><div id="kpiBills" class="kpi-value">—</div><div class="kpi-note">Distinct bills · <span id="kpiAccounts">—</span> accounts</div></article>
+          <article class="panel kpi"><div class="kpi-label">Subsidiaries</div><div id="kpiSubsidiaries" class="kpi-value">—</div><div class="kpi-note">Represented in visible lines</div></article>
+        </div>
+      </section>
+
+      <section class="section panel currency-block" id="expense-summary" aria-labelledby="totalsTitle">
+        <div class="section-heading"><div><h2 id="totalsTitle" class="section-title">Expenditure Overview</h2><p class="section-sub">Source-provided CAD equivalent and separate subsidiary base currencies. Signed amounts from verified expense posting lines; not a company-wide total.</p></div><span class="section-tag">Currency aware</span></div>
+        <div id="currencyTotals" class="kpis" aria-live="polite"><p class="chart-empty">Load live records to calculate amounts.</p></div>
+      </section>
+
+      <section class="section" id="trends" aria-label="Expense analytics">
+        <div class="section-heading"><div><h2 class="section-title">Spending Trends &amp; Comparisons</h2><p class="section-sub">Amounts compared using CAD equivalents returned directly by middleware.</p></div><span class="section-tag">No estimated FX conversion</span></div>
+        <div class="chart-grid">
+          <article class="panel chart-panel"><div class="chart-head"><h3 class="section-title">Expense by Account</h3><p class="section-sub">Top accounts · loaded lines · CAD equivalent</p></div><div id="accountsChart" aria-label="Expense by account chart"><p class="chart-empty">Load records to visualize.</p></div></article>
+          <article class="panel chart-panel"><div class="chart-head"><h3 class="section-title">Expenditure Trend</h3><p class="section-sub" id="trendSub">CAD equivalent by transaction date</p></div><div id="trendChart" aria-label="Expenditure trend chart"><p class="chart-empty">Load records to visualize.</p></div></article>
+          <article class="panel chart-panel"><div class="chart-head"><h3 class="section-title">Vendor Spending</h3><p class="section-sub">Vendor from the bill payable line · CAD equivalent</p></div><div id="vendorsChart" aria-label="Vendor expense chart"><p class="chart-empty">Load records to visualize.</p></div></article>
+          <article class="panel chart-panel"><div class="chart-head"><h3 class="section-title">Expense by Subsidiary</h3><p class="section-sub">Subsidiary comparisons · CAD equivalent</p></div><div id="subsidiariesChart" aria-label="Subsidiary expense chart"><p class="chart-empty">Load records to visualize.</p></div></article>
+        </div>
+      </section>
+
+      <section class="section panel table-panel" id="transactions" aria-labelledby="detailsTitle">
+        <div class="table-top"><div><h2 class="section-title" id="detailsTitle">Transaction Explorer</h2><p class="section-sub">Filter, inspect and reconcile live financial transaction lines.</p></div><span id="recordCount" class="count">No records loaded</span></div>
+        <div class="controls-secondary">
+          <label class="search">Search loaded records<input id="search" type="search" placeholder="Vendor, bill, account, memo"></label>
+          <label>Account<select id="account"><option value="">All loaded accounts</option></select></label>
+          <label>Subsidiary<select id="subsidiary"><option value="">All subsidiaries</option></select></label>
+          <label>Base currency<select id="currency"><option value="">All currencies</option></select></label>
+          <label class="check"><input id="expensesOnly" type="checkbox"> Expense postings only</label>
+        </div>
+        <div class="table-scroll"><table><thead><tr><th>Date</th><th>Period</th><th>Transaction</th><th>Type</th><th>Status</th><th>Subsidiary</th><th>Account</th><th>Account type</th><th>Vendor / entity</th><th>Memo</th><th>Txn amount</th><th>Base amount</th></tr></thead><tbody id="rows"></tbody></table></div>
+        <p class="foot">IM/IT-specific spending requires verified account or cost-centre mapping. Mixed base currencies are never added together; cross-subsidiary amounts use only middleware-supplied CAD equivalents. Current calculations are limited to the loaded response set.</p>
+      </section>
+      <footer class="footer">NI-MIT Financial Intelligence · Read-only middleware access · No demo records · No persistent financial data storage</footer>
+    </main>
+  </div>
 </div>
 <script type="module" src="/app.js"></script>
 </body>
