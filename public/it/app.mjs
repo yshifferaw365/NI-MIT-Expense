@@ -5,10 +5,12 @@
 import { DATA_START, IT_MAPPING } from './mapping.mjs';
 import {
   BUDGET_NA, FORECAST_NA, NA_LABEL, STAGES, buildItView, itCad, fiscalYearOf, fyLabel, isItActual, isNA, itAccount,
-  itAccountNumbers, cadSignCorrected, loadPlan, periodOptions, stageOf, underItParent, vendorOf, formatDate
+  itAccountNumbers, loadPlan, periodOptions, stageOf, vendorOf, formatDate
 } from './model.mjs';
 import { RENDERERS } from './views.mjs';
-import { chip, dataTable, dateTime, downloadCsv, el, hideTip, icon, money, num } from './ui.mjs';
+import { indexTransactions, readableLines, recordLabel } from './drill.mjs';
+import { closeReport, isReportOpen, openReport } from './report.mjs';
+import { dateTime, downloadCsv, el, hideTip, icon, num } from './ui.mjs';
 
 const $ = id => document.getElementById(id);
 const TODAY = new Date().toLocaleDateString('en-CA'); // YYYY-MM-DD, local date
@@ -19,6 +21,7 @@ const PAGE_SIZE = '500';          // lines per request: the middleware answers 5
 const RETRIES = 3;                // for 502/503/504 and network errors
 const ACCOUNTS = itAccountNumbers().join(',');
 const TABS = ['overview', 'budget', 'transactions', 'analytics', 'trends', 'alerts', 'health'];
+const TAB_LABEL = { overview: 'Executive Overview', budget: 'Budget Monitoring', transactions: 'Transaction Explorer', analytics: 'Spending Analytics', trends: 'Trends & Forecast', alerts: 'Alerts & Exceptions', health: 'Data Health' };
 const VIEWS_KEY = 'ni-mit-it-saved-views'; // filters and tab only, never records
 
 const blankFilters = () => ({ subsidiary: '', category: '', account: '', project: '', region: '', source: '', search: '' });
@@ -30,8 +33,12 @@ const state = {
   requests: 0, retries: 0, failures: 0, firstFetchedAt: null, lastFetchedAt: null,
   generation: 0, loading: false, error: null,
   explorer: { search: '', stage: 'all', sort: 'tranDate', dir: 'desc', page: 0, pageSize: 50, lineKeys: null, lineKeysLabel: '' },
-  alertFilter: 'all', panelModes: new Map()
+  alertFilter: 'all', panelModes: new Map(),
+  // Planning workbook loaded for this session only: parsed in memory, never uploaded, stored or committed.
+  workbook: null, workbookDraft: null
 };
+const transactionCache = new Map();
+let drillCache = null;
 let view = null;
 let layoutFns = [];
 
@@ -74,16 +81,20 @@ function resetData() {
   state.vendors = new Map(); state.pendingIds = new Set(); state.vendorLoad = { requested: 0, resolved: 0, done: false };
   state.requests = 0; state.retries = 0; state.failures = 0; state.firstFetchedAt = null; state.lastFetchedAt = null;
   state.explorer.page = 0;
+  transactionCache.clear();
+  drillCache = null;
 }
 // Newest months of the selected year first, then open purchase orders, then the prior year for comparison.
 const chainOrder = () => [...state.chunks.current, state.po, ...state.chunks.prior];
 const loadedLines = () => state.rows.length + state.priorRows.length + state.poRows.length;
 const VENDOR_TYPES = /^(vendorbill|vendorcredit|purchaseorder)$/;
+// Journal headers carry the stated purpose (memo) and the reversal flag used by the drill-down reports.
+const HEADER_TYPES = /^(vendorbill|vendorcredit|purchaseorder|journalentry|advintercompanyjournalentry)$/;
 
 function queueVendorIds(rows) {
   for (const row of rows) {
     const id = String(row.transactionId ?? '');
-    if (!VENDOR_TYPES.test(row.recordType ?? '') || row.entity || !/^\d{1,12}$/.test(id) || state.vendors.has(id)) continue;
+    if (!HEADER_TYPES.test(row.recordType ?? '') || (row.entity && VENDOR_TYPES.test(row.recordType ?? '')) || !/^\d{1,12}$/.test(id) || state.vendors.has(id)) continue;
     state.pendingIds.add(id);
   }
 }
@@ -101,6 +112,7 @@ async function pageJob(c) {
     if (c.cursor) params.cursor = c.cursor;
     const page = await getJson('/api/lines', params);
     if (!Array.isArray(page.rows)) throw new HttpError('Invalid response: no financial rows returned.', 502);
+    page.rows = readableLines(page.rows);
     return page;
   } finally { c.busy = false; }
 }
@@ -112,6 +124,7 @@ async function vendorJob(ids) {
   for (const id of ids) {
     const header = byId.get(id) ?? { entity: null };
     state.vendors.set(id, header);
+    if (header.recordType && !VENDOR_TYPES.test(header.recordType)) continue; // journal headers: purpose only
     state.vendorLoad.requested += 1;
     if (header.entity) state.vendorLoad.resolved += 1;
   }
@@ -209,17 +222,56 @@ function scheduleRender() {
   renderTimer = setTimeout(() => { renderTimer = null; lastRender = performance.now(); render(); }, Math.max(0, 900 - (performance.now() - lastRender)));
 }
 
+/** All GL lines of one transaction (every account, paged) and its header. Cached for the session. */
+async function fetchTransaction(id) {
+  if (!/^\d{1,12}$/.test(String(id))) throw new Error('Not a NetSuite internal id.');
+  if (transactionCache.has(id)) return transactionCache.get(id);
+  const job = (async () => {
+    const lines = [];
+    let cursor = null, pages = 0, total = null;
+    do {
+      const params = { limit: PAGE_SIZE, transactionId: String(id) };
+      if (cursor) params.cursor = cursor;
+      const page = await getJson('/api/lines', params);
+      noteRequest(page.source);
+      if (!Array.isArray(page.rows)) throw new Error('Invalid response: no lines returned.');
+      lines.push(...readableLines(page.rows));
+      if (Number.isFinite(page.total)) total = page.total;
+      cursor = page.hasMore ? page.nextCursor : null;
+      pages += 1;
+    } while (cursor && pages < 40);
+    const headers = await getJson('/api/transactions', { transactionId: String(id) });
+    noteRequest(headers.source);
+    const header = (headers.rows ?? []).find(h => String(h.transactionId) === String(id)) ?? null;
+    if (header && !state.vendors.get(String(id))) { state.vendors.set(String(id), header); drillCache = null; }
+    return { lines: [...new Map(lines.map(l => [l.lineKey, l])).values()], header, total, truncated: Boolean(cursor) };
+  })();
+  transactionCache.set(id, job);
+  job.catch(() => transactionCache.delete(id));
+  return job;
+}
+
 const ctx = {
   get view() { return view; },
   state,
   panelModes: state.panelModes,
   onLayout: fn => layoutFns.push(fn),
-  openDetails: spec => openDrawer(spec.title, detailsBody(spec)),
-  openTransaction: row => openDrawer(row.tranId ? `Transaction ${row.tranId}` : 'Transaction line', transactionBody(row)),
+  openReport: spec => openReport(ctx, { module: TAB_LABEL[state.tab], ...spec }),
+  openDetails: spec => ctx.openReport(spec),
+  openTransaction: row => ctx.openReport({ kind: 'transaction', transactionId: String(row.transactionId), label: `${row.tranId ?? 'Transaction'} · ${recordLabel(row.recordType)}` }),
+  fetchTransaction,
+  /** Shared context for drill dimensions: headers, transaction index (all loaded lines), planning workbook. */
+  drillContext: () => {
+    const sig = `${state.rows.length}|${state.priorRows.length}|${state.vendors.size}|${state.workbook?.reference?.importedAt ?? ''}`;
+    if (drillCache?.sig !== sig) {
+      drillCache = { sig, headers: state.vendors, index: indexTransactions([...state.rows, ...state.priorRows]), reference: state.workbook?.reference ?? null, mapping: IT_MAPPING, productCache: new WeakMap() };
+    }
+    return drillCache;
+  },
   setTab: tab => { location.hash = tab; },
   goExplorer: (lineKeys, label) => {
     state.explorer = { ...state.explorer, lineKeys: new Set(lineKeys), lineKeysLabel: label, page: 0, stage: 'all', search: '' };
-    closeDrawer();
+    closeReport();
     if (location.hash === '#transactions') render(); else location.hash = 'transactions';
   },
   rerender: (opts = {}) => render(opts),
@@ -333,108 +385,6 @@ function setTabFromHash() {
   $('main').focus({ preventScroll: true });
 }
 
-// ---------- drawer ----------
-let drawerOpener = null;
-function openDrawer(title, body) {
-  drawerOpener = document.activeElement;
-  $('drawer-title').textContent = title;
-  $('drawer-body').replaceChildren(body);
-  $('drawer').hidden = false;
-  $('scrim').hidden = false;
-  $('drawer-close').focus();
-}
-function closeDrawer() {
-  if ($('drawer').hidden) return;
-  $('drawer').hidden = true;
-  $('scrim').hidden = true;
-  drawerOpener?.focus?.();
-}
-
-function detailsBody(spec) {
-  const out = el('div', { class: 'details' });
-  for (const section of spec.sections) {
-    const block = el('section', { class: 'details-section' }, el('h3', { text: section.heading }));
-    if (section.list) block.append(el('ul', { class: 'bullets' }, ...section.list.map(text => el('li', { text }))));
-    if (section.table) block.append(dataTable(section.table));
-    if (section.supporting) {
-      const rows = [...section.supporting].sort((a, b) => Math.abs(itCad(b) ?? 0) - Math.abs(itCad(a) ?? 0));
-      block.append(el('p', { class: 'caption', text: rows.length ? `${num(rows.length)} supporting line${rows.length === 1 ? '' : 's'}; the 25 largest by CAD equivalent:` : 'No supporting lines in the current scope.' }));
-      if (rows.length) {
-        block.append(dataTable({
-          headers: ['Txn ID', 'Date', 'Vendor', 'IT account', 'CAD equivalent'], numeric: [4],
-          rows: rows.slice(0, 25).map(r => Object.assign([r.tranId ?? '—', r.tranDate ?? '—', vendorOf(r, state.vendors).name ?? '—', r.accountNumber ?? '—', money(itCad(r), 'CAD')], { row: r })),
-          onRow: cells => ctx.openTransaction(cells.row)
-        }));
-        block.append(el('button', { type: 'button', class: 'btn ghost small', text: `Open all ${num(rows.length)} in Transaction Explorer`, onclick: () => ctx.goExplorer(rows.map(r => r.lineKey), spec.title) }));
-      }
-    }
-    if (section.alerts) {
-      block.append(section.alerts.length
-        ? el('ul', { class: 'alert-mini' }, ...section.alerts.map(a => el('li', {}, chip(a.severity), el('div', {}, el('strong', { text: a.title }), el('span', { text: a.detail })))))
-        : el('p', { class: 'muted', text: 'No related exceptions in the current scope.' }));
-    }
-    out.append(block);
-  }
-  return out;
-}
-
-function inclusionReason(row) {
-  if (isItActual(row)) return 'Included in actual expenditure: a posted, non-voided GL line on a mapped IT expense account.';
-  if (row.recordType === 'purchaseorder') return 'Excluded from actuals: purchase orders do not post to the GL. Open lines pending receipt count as commitments.';
-  if (row.voided) return 'Excluded: the transaction is voided.';
-  if (row.glPosting !== true) return `Excluded: not posted to the GL (${STAGES[stageOf(row)].toLowerCase()}).`;
-  if (row.isSummaryLine) return 'Excluded: summary line.';
-  return `Excluded: account type “${row.accountType ?? 'unknown'}” is not an expense type.`;
-}
-function transactionBody(row) {
-  const account = itAccount(row);
-  const vendor = vendorOf(row, state.vendors);
-  const value = itCad(row);
-  const verified = underItParent(row);
-  const facts = [
-    ['Transaction', `${row.tranId ?? '—'} · ${row.recordType ?? '—'}`],
-    ['Transaction date', formatDate(row.tranDate)], ['Posting period', row.postingPeriod ?? '—'],
-    ['Status', row.status ?? '—'], ['Stage', STAGES[stageOf(row)]],
-    ['Vendor', vendor.name ?? (vendor.source === 'journal' ? 'None (journal entry)' : 'Not resolved')],
-    ['Vendor source', vendor.name ? vendor.source : '—'],
-    ['Description (memo)', row.memo ?? '—'],
-    ['Amount (base currency)', money(row.amount, row.baseCurrency)],
-    ['Transaction currency', row.currency && row.foreignAmount !== null ? money(row.foreignAmount, row.currency) : (row.currency ?? '—')],
-    ['CAD equivalent', value === null ? `${NA_LABEL} (no CAD equivalent from the middleware)` : money(value, 'CAD') + (cadSignCorrected(row) ? ' (sign taken from the ledger amount: the middleware CAD figure is unsigned on this credit line)' : '')],
-    ['Subsidiary', row.subsidiary ?? '—'], ['Project', row.project ?? '—'], ['Region', row.region ?? '—'], ['Location', row.location ?? '—'],
-    ['Cost centre', row.costCentre ?? `${NA_LABEL} (not populated in the source)`],
-    ['Ledger integrity', row.ledgerCheck === null || row.ledgerCheck === undefined ? 'Not applicable (not a posting line)' : row.ledgerCheck ? 'Passed (amount = GL amount = debit − credit)' : 'Failed'],
-    ['Last modified', row.lastModifiedDate ?? '—']
-  ];
-  const provenance = [
-    ['GL account', `${row.accountNumber ?? '—'} · ${row.accountName ?? '—'}`],
-    ['IT category', account ? account.category : 'Not an IT account'],
-    ['Mapping basis', `${IT_MAPPING.basis}, version ${IT_MAPPING.version}`],
-    ['Parent account check', verified ? `Verified: under “${IT_MAPPING.parent}”` : 'Not verified: account name is not under the IT parent'],
-    ['Mapping status', IT_MAPPING.status],
-    ['Treatment', inclusionReason(row)]
-  ];
-  const dl = pairs => el('dl', { class: 'facts' }, ...pairs.flatMap(([k, v]) => [el('dt', { text: k }), el('dd', { text: v })]));
-  const report = [
-    'NI-MIT IT mapping issue',
-    `Transaction: ${row.tranId ?? '—'} (internal id ${row.transactionId ?? '—'}, line ${row.lineKey ?? '—'})`,
-    `Record type: ${row.recordType ?? '—'} · Date: ${row.tranDate ?? '—'}`,
-    `GL account: ${row.accountNumber ?? '—'} ${row.accountName ?? ''}`,
-    `Mapped IT category: ${account?.category ?? 'none'} · Parent check: ${verified ? 'verified' : 'not verified'}`,
-    `Mapping version: ${IT_MAPPING.version}`,
-    'Issue: '
-  ].join('\n');
-  const copy = el('button', { type: 'button', class: 'btn ghost small' }, icon('list', 14), el('span', { text: 'Copy mapping issue report' }));
-  const copied = el('span', { class: 'muted', role: 'status' });
-  copy.addEventListener('click', async () => {
-    try { await navigator.clipboard.writeText(report); copied.textContent = ' Copied (identifiers only, no amounts).'; }
-    catch { copied.textContent = ' Clipboard unavailable in this browser.'; }
-  });
-  return el('div', { class: 'details' },
-    el('section', { class: 'details-section' }, el('h3', { text: 'Line details' }), dl(facts)),
-    el('section', { class: 'details-section' }, el('h3', { text: 'Mapping provenance' }), dl(provenance), el('div', {}, copy, copied)));
-}
-
 // ---------- exports ----------
 const LEDGER_HEADERS = ['Txn ID', 'Internal ID', 'Line key', 'Txn date', 'Posting period', 'Record type', 'Status', 'Stage', 'Vendor', 'Vendor source', 'Description',
   'IT category', 'GL account', 'GL account name', 'Cost centre', 'Project', 'Subsidiary', 'Region', 'Base currency', 'Amount (base)', 'CAD equivalent', 'Included in actuals'];
@@ -541,9 +491,11 @@ $('connect').addEventListener('submit', connect);
 $('more').addEventListener('click', () => { void load({ resume: true }); });
 $('refresh').addEventListener('click', () => { void load({ resume: false }); });
 $('fullscreen').addEventListener('click', () => { if (document.fullscreenElement) document.exitFullscreen(); else document.documentElement.requestFullscreen?.().catch(() => {}); });
-$('drawer-close').addEventListener('click', closeDrawer);
-$('scrim').addEventListener('click', closeDrawer);
-addEventListener('keydown', event => { if (event.key === 'Escape') { closeDrawer(); closeMenus(); } });
+addEventListener('keydown', event => {
+  if (event.key !== 'Escape') return;
+  if (isReportOpen() && !document.fullscreenElement) closeReport();
+  closeMenus();
+});
 addEventListener('click', event => { if (!event.target.closest('.menu-wrap')) closeMenus(); });
 addEventListener('hashchange', setTabFromHash);
 document.querySelector('.tabs').addEventListener('click', event => {

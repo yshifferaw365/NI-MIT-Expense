@@ -23,14 +23,17 @@ export function svg(tag, attrs = {}, text) {
 }
 
 // ---------- formatting ----------
-export const cad = (value, compact = false) => formatCad(value, { compact });
+// An amount that rounds to zero at the displayed precision (including −0) shows as 0, never “−CAD 0”.
+const zeroed = (value, digits) => (typeof value === 'number' && Math.abs(value) < 0.5 * 10 ** -digits ? 0 : value);
+export const cad = (value, compact = false) => formatCad(zeroed(value, 0), { compact });
 export const pct = (share, digits = 0) => (typeof share === 'number' && Number.isFinite(share) ? (share * 100).toFixed(digits) + '%' : '—');
 export const num = n => (typeof n === 'number' && Number.isFinite(n) ? n.toLocaleString('en-CA') : '—');
 export const signedPct = share => (typeof share === 'number' && Number.isFinite(share) ? `${share >= 0 ? '▲' : '▼'} ${Math.abs(share * 100).toFixed(1)}%` : '—');
 export function money(amount, currency, digits = 2) {
   if (typeof amount !== 'number' || !Number.isFinite(amount)) return '—';
+  amount = zeroed(amount, digits);
   try {
-    return new Intl.NumberFormat('en-CA', { style: 'currency', currency, currencyDisplay: 'code', minimumFractionDigits: 0, maximumFractionDigits: digits }).format(amount).replace(/\u00a0/g, ' ');
+    return new Intl.NumberFormat('en-CA', { style: 'currency', currency, currencyDisplay: 'code', minimumFractionDigits: Number.isInteger(amount) ? 0 : digits, maximumFractionDigits: digits }).format(amount).replace(/\u00a0/g, ' ');
   } catch {
     return amount.toLocaleString('en-CA', { maximumFractionDigits: digits }) + ' ' + (currency ?? '');
   }

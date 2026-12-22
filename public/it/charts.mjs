@@ -22,6 +22,17 @@ export function legend(items) {
 }
 
 const empty = text => el('p', { class: 'empty', text });
+export const DRILL_HINT = 'Select for the detailed breakdown';
+/** Makes a chart mark open a drill-down (click, Enter or Space). No callback: the mark stays informational. */
+function selectable(node, fn) {
+  if (!fn) return node;
+  node.classList.add('drill');
+  node.setAttribute('role', 'button');
+  node.addEventListener('click', event => { event.stopPropagation(); fn(); });
+  node.addEventListener('keydown', event => { if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); fn(); } });
+  return node;
+}
+const hinted = (lines, on) => (on ? [...lines, DRILL_HINT] : lines);
 const fit = (text, px, charPx = 6.4) => { const max = Math.max(4, Math.floor(px / charPx)); return text.length > max ? text.slice(0, max - 1) + '…' : text; };
 
 function yAxis(root, { ticks, y, left, right, format = compact }) {
@@ -45,7 +56,7 @@ function columnPath(x0, x1, base, top, radius = 3) {
  * series: [{ name, color, values: (number|null)[], partial?: bool[] }], overlays: [{ name, color, values, dashed }]
  * dim: bool[] (categories outside the selected period), marks: bool[] (anomaly markers)
  */
-export function columnChart({ width, height = 250, labels, series, overlays = [], format, tickFormat = compact, dim = [], marks = [], naSeries = [] }) {
+export function columnChart({ width, height = 250, labels, series, overlays = [], format, tickFormat = compact, dim = [], marks = [], naSeries = [], onSelect = null }) {
   const all = [...series, ...overlays].flatMap(s => s.values).filter(v => typeof v === 'number');
   if (!all.length) return empty('No values in the current scope.');
   const W = Math.max(280, width), H = height, L = 50, R = 8, T = 16, B = 28;
@@ -71,9 +82,9 @@ export function columnChart({ width, height = 250, labels, series, overlays = []
     root.append(g);
     if (i % every === 0) root.append(svg('text', { x: cx, y: H - 8, 'text-anchor': 'middle', class: 'tick' }, label));
     const hit = svg('rect', { x: L + band * i, y: T, width: band, height: H - T - B, class: 'hit', tabindex: 0, 'aria-label': label });
-    bindTip(hit, () => [label, ...series.map(s => `${s.name}: ${typeof s.values[i] === 'number' ? format(s.values[i]) : 'N/A'}${s.partial?.[i] ? ' (partial)' : ''}`),
-      ...overlays.map(o => (typeof o.values[i] === 'number' ? `${o.name}: ${format(o.values[i])}` : null)), marks[i] ? 'Anomaly against trailing 3-month average' : null]);
-    root.append(hit);
+    bindTip(hit, () => hinted([label, ...series.map(s => `${s.name}: ${typeof s.values[i] === 'number' ? format(s.values[i]) : 'N/A'}${s.partial?.[i] ? ' (partial)' : ''}`),
+      ...overlays.map(o => (typeof o.values[i] === 'number' ? `${o.name}: ${format(o.values[i])}` : null)), marks[i] ? 'Anomaly against trailing 3-month average' : null], onSelect));
+    root.append(selectable(hit, onSelect && (() => onSelect(i))));
   });
   for (const o of overlays) {
     const pts = o.values.map((v, i) => (typeof v === 'number' ? [L + band * i + band / 2, y(v)] : null));
@@ -87,7 +98,7 @@ export function columnChart({ width, height = 250, labels, series, overlays = []
 }
 
 /** Lines on one axis. series: [{ name, color, values, dashed }] */
-export function lineChart({ width, height = 230, labels, series, format, tickFormat = compact, naSeries = [] }) {
+export function lineChart({ width, height = 230, labels, series, format, tickFormat = compact, naSeries = [], onSelect = null }) {
   const all = series.flatMap(s => s.values).filter(v => typeof v === 'number');
   if (!all.length) return empty('No values in the current scope.');
   const W = Math.max(280, width), H = height, L = 50, R = 12, T = 14, B = 26;
@@ -110,15 +121,15 @@ export function lineChart({ width, height = 230, labels, series, format, tickFor
   const step = labels.length > 1 ? (W - L - R) / (labels.length - 1) : W - L - R;
   labels.forEach((label, i) => {
     const hit = svg('rect', { x: x(i) - step / 2, y: T, width: step, height: H - T - B, class: 'hit', tabindex: 0, 'aria-label': label });
-    bindTip(hit, () => { cross.setAttribute('x1', x(i)); cross.setAttribute('x2', x(i)); cross.setAttribute('visibility', 'visible'); return [label, ...series.map(s => `${s.name}: ${typeof s.values[i] === 'number' ? format(s.values[i]) : 'N/A'}`)]; });
+    bindTip(hit, () => { cross.setAttribute('x1', x(i)); cross.setAttribute('x2', x(i)); cross.setAttribute('visibility', 'visible'); return hinted([label, ...series.map(s => `${s.name}: ${typeof s.values[i] === 'number' ? format(s.values[i]) : 'N/A'}`)], onSelect); });
     hit.addEventListener('pointerleave', () => cross.setAttribute('visibility', 'hidden'));
-    root.append(hit);
+    root.append(selectable(hit, onSelect && (() => onSelect(i))));
   });
   return el('div', { class: 'chart' }, legend([...series.map(s => ({ label: s.name, color: s.color, dashed: s.dashed, line: true })), ...naSeries.map(n => ({ label: n, color: '#c9d1d8', na: true }))]), root);
 }
 
 /** Donut for part-to-whole with fixed category order (colour follows the category). */
-export function donut({ items, format, centerTop, centerBottom, size = 168 }) {
+export function donut({ items, format, centerTop, centerBottom, size = 168, onSelect = null }) {
   const positive = items.filter(i => i.value > 0);
   const total = positive.reduce((s, i) => s + i.value, 0);
   if (!total) return empty('No positive spend to show as shares.');
@@ -136,19 +147,19 @@ export function donut({ items, format, centerTop, centerBottom, size = 168 }) {
       ? `M${r},1 A${r - 1},${r - 1} 0 1 1 ${r - 0.01},1 Z M${r},${r - inner} A${inner},${inner} 0 1 0 ${r + 0.01},${r - inner} Z`
       : `M${x0},${y0} A${r - 1},${r - 1} 0 ${large} 1 ${x1},${y1} L${x2},${y2} A${inner},${inner} 0 ${large} 0 ${x3},${y3} Z`;
     const slice = svg('path', { d, fill: item.color, stroke: '#fff', 'stroke-width': 2, tabindex: 0, class: 'slice', 'aria-label': `${item.label}: ${format(item.value)}, ${pct(item.value / total)}` });
-    bindTip(slice, () => [item.label, format(item.value), `${pct(item.value / total, 1)} of IT spend`]);
-    root.append(slice);
+    bindTip(slice, () => hinted([item.label, format(item.value), `${pct(item.value / total, 1)} of IT spend`], onSelect));
+    root.append(selectable(slice, onSelect && (() => onSelect(item))));
   }
   root.append(svg('text', { x: r, y: r - 2, 'text-anchor': 'middle', class: 'donut-value' }, centerTop));
   root.append(svg('text', { x: r, y: r + 15, 'text-anchor': 'middle', class: 'donut-label' }, centerBottom));
-  const list = el('ul', { class: 'donut-legend' }, ...items.map(i => el('li', {},
+  const list = el('ul', { class: 'donut-legend' }, ...items.map(i => selectable(el('li', onSelect ? { tabindex: 0, title: DRILL_HINT } : {},
     el('i', { class: 'swatch', style: `--c:${i.color}` }), el('span', { class: 'dl-label', text: i.label }),
-    el('span', { class: 'dl-value', text: format(i.value) }), el('span', { class: 'dl-share', text: total ? pct(i.value / total, 1) : '—' }))));
+    el('span', { class: 'dl-value', text: format(i.value) }), el('span', { class: 'dl-share', text: total ? pct(i.value / total, 1) : '—' })), onSelect && (() => onSelect(i)))));
   return el('div', { class: 'donut' }, root, list);
 }
 
 /** Pareto on one percentage axis: bars are each vendor's share, the line is the running share. */
-export function paretoChart({ width, items, format }) {
+export function paretoChart({ width, items, format, onSelect = null }) {
   if (!items.length) return empty('No vendor-attributed spend in the current scope.');
   const W = Math.max(300, width), rowH = 24, T = 8, B = 26;
   const labelW = Math.min(190, Math.max(110, W * 0.34)), L = labelW + 8, R = 78;
@@ -169,8 +180,8 @@ export function paretoChart({ width, items, format }) {
     root.append(svg('text', { x: W - 2, y: cy + 4, 'text-anchor': 'end', class: 'bar-value' }, format(item.cad)));
     pts.push([x(item.cumulative), cy]);
     const hit = svg('rect', { x: 0, y: cy - rowH / 2, width: W, height: rowH, class: 'hit', tabindex: 0, 'aria-label': `${item.label}: ${format(item.cad)}, ${pct(item.share, 1)}, cumulative ${pct(item.cumulative, 1)}` });
-    bindTip(hit, () => [item.label, format(item.cad), `${pct(item.share, 1)} of vendor-attributed spend`, `Cumulative: ${pct(item.cumulative, 1)}`]);
-    root.append(hit);
+    bindTip(hit, () => hinted([item.label, format(item.cad), `${pct(item.share, 1)} of vendor-attributed spend`, `Cumulative: ${pct(item.cumulative, 1)}`], onSelect));
+    root.append(selectable(hit, onSelect && (() => onSelect(item))));
   });
   root.append(svg('polyline', { points: pts.map(p => p.join(',')).join(' '), fill: 'none', stroke: '#c47f00', 'stroke-width': 2, 'pointer-events': 'none' }));
   for (const p of pts) root.append(svg('circle', { cx: p[0], cy: p[1], r: 4, fill: '#fff', stroke: '#c47f00', 'stroke-width': 2, 'pointer-events': 'none' }));
@@ -180,7 +191,7 @@ export function paretoChart({ width, items, format }) {
 // Sequential single-hue ramp (carmine), light to dark. Zero is the lightest tint; "not loaded" is hatched.
 const RAMP = ['#f8ecec', '#efcbcd', '#e0a1a5', '#cc7076', '#b5474e', '#8e2a30'];
 export const rampColor = f => RAMP[Math.min(RAMP.length - 1, Math.max(0, Math.round(f * (RAMP.length - 1))))];
-export function heatmapChart({ width, rows, columns, max, format, rowLabel = r => r.key }) {
+export function heatmapChart({ width, rows, columns, max, format, rowLabel = r => r.key, onSelect = null }) {
   if (!rows.length) return empty('No spend in the current scope.');
   const W = Math.max(300, width), labelW = Math.min(170, W * 0.3), cellH = 24, T = 20, B = 4;
   const cellW = (W - labelW - 4) / columns.length;
@@ -200,8 +211,8 @@ export function heatmapChart({ width, rows, columns, max, format, rowLabel = r =
     row.values.forEach((v, j) => {
       const fill = v === null ? 'url(#hatch)' : rampColor(max ? Math.max(0, v) / max : 0);
       const cell = svg('rect', { x: labelW + j * cellW + 1, y: yy + 1, width: Math.max(1, cellW - 2), height: cellH - 2, rx: 2, fill, tabindex: 0, class: 'cell', 'aria-label': `${label}, ${columns[j]}: ${v === null ? 'not loaded' : format(v)}` });
-      bindTip(cell, () => [label, columns[j], v === null ? 'Not loaded (N/A)' : format(v)]);
-      root.append(cell);
+      bindTip(cell, () => hinted([label, columns[j], v === null ? 'Not loaded (N/A)' : format(v)], onSelect && v !== null));
+      root.append(selectable(cell, onSelect && v !== null ? () => onSelect(row, j) : null));
     });
   });
   const scale = el('div', { class: 'heat-legend' }, el('span', { text: 'Lower' }), ...RAMP.map(c => el('i', { style: `--c:${c}` })), el('span', { text: 'Higher spend' }),
@@ -210,7 +221,7 @@ export function heatmapChart({ width, rows, columns, max, format, rowLabel = r =
 }
 
 /** Ranked horizontal bars (HTML). items: [{ label, cad, share, color? }] */
-export function hbarList({ items, format, limit = 10, caption }) {
+export function hbarList({ items, format, limit = 10, caption, onSelect = null }) {
   if (!items.length) return empty('No spend in the current scope.');
   const shown = items.slice(0, limit);
   const max = Math.max(...shown.map(i => Math.abs(i.cad))) || 1;
@@ -218,8 +229,8 @@ export function hbarList({ items, format, limit = 10, caption }) {
     const bar = el('i', { style: `width:calc((100% - 86px) * ${(Math.abs(item.cad) / max).toFixed(4)});--c:${item.color ?? CARMINE}`, class: item.cad < 0 ? 'neg' : '' });
     const row = el('div', { class: 'hbar', role: 'listitem', tabindex: 0, 'aria-label': `${item.label}: ${format(item.cad)}, ${pct(item.share)}` },
       el('div', { class: 'hbar-label', text: item.label }), el('div', { class: 'hbar-track' }, bar, el('span', { text: format(item.cad) })));
-    bindTip(row, () => [item.label, format(item.cad), item.share !== undefined ? `${pct(item.share, 1)} of spend` : null, item.lines ? `${item.lines.toLocaleString('en-CA')} lines` : null]);
-    return row;
+    bindTip(row, () => hinted([item.label, format(item.cad), item.share !== undefined && item.share !== null ? `${pct(item.share, 1)} of spend` : null, item.lines ? `${item.lines.toLocaleString('en-CA')} lines` : null], onSelect && !item.noSelect));
+    return selectable(row, onSelect && !item.noSelect ? () => onSelect(item) : null);
   }));
   const rest = items.slice(limit);
   return el('div', {}, list, el('p', { class: 'caption', text: caption ?? (rest.length ? `Top ${limit} of ${items.length}; the other ${rest.length} total ${format(rest.reduce((s, i) => s + i.cad, 0))}.` : `All ${items.length} shown.`) }));
@@ -239,7 +250,7 @@ export function sparkline(values, { width = 120, height = 30, color = CARMINE } 
 }
 
 /** Small multiples (Trend view): one mini line per item on a shared scale. */
-export function smallMultiples({ width, items, labels, format }) {
+export function smallMultiples({ width, items, labels, format, onSelect = null }) {
   if (!items.length) return empty('No spend in the current scope.');
   const cols = width > 700 ? 3 : width > 440 ? 2 : 1;
   const w = Math.floor((width - (cols - 1) * 12) / cols), h = 70;
@@ -256,8 +267,8 @@ export function smallMultiples({ width, items, labels, format }) {
     item.values.forEach((v, i) => {
       if (typeof v !== 'number') return;
       const dot = svg('circle', { cx: x(i), cy: y(v), r: 4, fill: item.color ?? CARMINE, stroke: '#fff', 'stroke-width': 1.5, tabindex: 0 });
-      bindTip(dot, () => [item.label, labels[i], format(v)]);
-      s.append(dot);
+      bindTip(dot, () => hinted([item.label, labels[i], format(v)], onSelect));
+      s.append(selectable(dot, onSelect && (() => onSelect(item, i))));
     });
     return el('div', { class: 'multiple' }, el('div', { class: 'multiple-head' }, el('span', { text: item.label }), el('strong', { text: format(item.total) })), s);
   }), el('p', { class: 'caption', style: 'grid-column:1/-1', text: `Shared scale · ${labels[0]} – ${labels.at(-1)}` }));
@@ -275,7 +286,7 @@ const CENTROIDS = {
   BDI: [-3.4, 29.9], NIC: [12.9, -85.2], HND: [15.2, -86.2], PER: [-9.2, -75.0], EGY: [26.8, 30.8], MAR: [31.8, -7.1], JOR: [30.6, 36.2]
 };
 /** Dot map on an equirectangular grid (no basemap): bubble area is proportional to spend. */
-export function dotMap({ width, items, format }) {
+export function dotMap({ width, items, format, onSelect = null }) {
   const placed = items.filter(i => i.code && CENTROIDS[i.code] && i.cad > 0);
   const unplaced = items.filter(i => !(i.code && CENTROIDS[i.code] && i.cad > 0));
   if (!placed.length) return empty('No spend with a mappable country region in the current scope.');
@@ -292,8 +303,8 @@ export function dotMap({ width, items, format }) {
     const [lat, lon] = CENTROIDS[item.code];
     const r = Math.max(4, Math.sqrt(item.cad / max) * rMax);
     const dot = svg('circle', { cx: x(lon), cy: y(lat), r, fill: CARMINE, 'fill-opacity': 0.72, stroke: '#fff', 'stroke-width': 2, tabindex: 0, 'aria-label': `${item.label}: ${format(item.cad)}` });
-    bindTip(dot, () => [item.label, format(item.cad), item.share !== undefined ? `${pct(item.share, 1)} of IT spend` : null]);
-    root.append(dot);
+    bindTip(dot, () => hinted([item.label, format(item.cad), item.share !== undefined ? `${pct(item.share, 1)} of IT spend` : null], onSelect));
+    root.append(selectable(dot, onSelect && (() => onSelect(item))));
   }
   for (const item of [...placed].sort((a, b) => b.cad - a.cad).slice(0, 6)) {
     const [lat, lon] = CENTROIDS[item.code];
@@ -303,7 +314,7 @@ export function dotMap({ width, items, format }) {
 }
 
 // Squarified treemap. items: [{ label, value, color }]
-export function treemap({ width, height = 240, items, format }) {
+export function treemap({ width, height = 240, items, format, onSelect = null }) {
   const data = items.filter(i => i.value > 0).sort((a, b) => b.value - a.value);
   if (!data.length) return empty('No positive spend in the current scope.');
   const W = Math.max(280, width), H = height;
@@ -345,8 +356,8 @@ export function treemap({ width, height = 240, items, format }) {
       g.append(svg('text', { x: r.x + 8, y: r.y + 18, class: 'tile-label', fill: dark ? '#0b0b0b' : '#fff' }, r.label.length > r.w / 7 ? r.label.slice(0, Math.floor(r.w / 7) - 1) + '…' : r.label));
       g.append(svg('text', { x: r.x + 8, y: r.y + 34, class: 'tile-value', fill: dark ? '#0b0b0b' : '#fff' }, `${format(r.value)} · ${pct(r.value / total)}`));
     }
-    bindTip(g, () => [r.label, format(r.value), `${pct(r.value / total, 1)} of IT spend`]);
-    root.append(g);
+    bindTip(g, () => hinted([r.label, format(r.value), `${pct(r.value / total, 1)} of IT spend`], onSelect));
+    root.append(selectable(g, onSelect && (() => onSelect(r))));
   }
   return el('div', { class: 'chart' }, root);
 }
