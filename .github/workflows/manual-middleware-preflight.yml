@@ -1,0 +1,39 @@
+name: Authorized Middleware Read-Only Preflight
+
+# Manual only: no production request on push, pull request or schedule.
+on:
+  workflow_dispatch:
+    inputs:
+      page_query:
+        description: 'API-documented bounded page query (example: ?limit=10 ONLY if the API supports it)'
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  one-read-only-get:
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+      - name: Check preflight inputs
+        env:
+          MIDDLEWARE_BASE_URL: ${{ secrets.MIDDLEWARE_BASE_URL }}
+          MIDDLEWARE_API_KEY: ${{ secrets.MIDDLEWARE_API_KEY }}
+          MIDDLEWARE_PAGE_QUERY: ${{ inputs.page_query }}
+        run: |
+          if [ -z "$MIDDLEWARE_BASE_URL" ] || [ -z "$MIDDLEWARE_API_KEY" ] || [ -z "$MIDDLEWARE_PAGE_QUERY" ]; then
+            echo "Missing private middleware secrets or bounded page query. No API request sent."
+            exit 1
+          fi
+      - name: Fetch one authorized bounded page (never log financial values)
+        env:
+          MIDDLEWARE_BASE_URL: ${{ secrets.MIDDLEWARE_BASE_URL }}
+          MIDDLEWARE_API_KEY: ${{ secrets.MIDDLEWARE_API_KEY }}
+          MIDDLEWARE_PAGE_QUERY: ${{ inputs.page_query }}
+        run: npm run middleware:preflight
