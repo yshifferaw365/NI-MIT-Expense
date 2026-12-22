@@ -1,0 +1,554 @@
+// NI-MIT IT Budget & Transaction Dashboard: controller.
+// Every figure comes from read-only GET requests to this server (/api/lines, /api/transactions,
+// /api/sources, /api/meta), which forwards them to the NI middleware with the server-side key.
+// Records are held in this tab's memory only. The access token is never stored.
+import { DATA_START, IT_MAPPING } from './mapping.mjs';
+import {
+  BUDGET_NA, FORECAST_NA, NA_LABEL, STAGES, buildItView, itCad, fiscalYearOf, fyLabel, isItActual, isNA, itAccount,
+  itAccountNumbers, cadSignCorrected, loadPlan, periodOptions, stageOf, underItParent, vendorOf, formatDate
+} from './model.mjs';
+import { RENDERERS } from './views.mjs';
+import { chip, dataTable, dateTime, downloadCsv, el, hideTip, icon, money, num } from './ui.mjs';
+
+const $ = id => document.getElementById(id);
+const TODAY = new Date().toLocaleDateString('en-CA'); // YYYY-MM-DD, local date
+const CURRENT_FY = fiscalYearOf(TODAY);
+const CONCURRENCY = 2;            // the middleware returns intermittent 502s under heavier load
+const MAX_LINES = 150_000;        // per load (both fiscal years); “Load more” resumes
+const PAGE_SIZE = '500';          // lines per request: the middleware answers 500-line pages as fast as 100-line ones
+const RETRIES = 3;                // for 502/503/504 and network errors
+const ACCOUNTS = itAccountNumbers().join(',');
+const TABS = ['overview', 'budget', 'transactions', 'analytics', 'trends', 'alerts', 'health'];
+const VIEWS_KEY = 'ni-mit-it-saved-views'; // filters and tab only, never records
+
+const blankFilters = () => ({ subsidiary: '', category: '', account: '', project: '', region: '', source: '', search: '' });
+const state = {
+  token: '', connected: false, meta: null, sources: {},
+  fy: CURRENT_FY, period: 'ytd', filters: blankFilters(), tab: 'overview',
+  rows: [], priorRows: [], poRows: [], vendors: new Map(),
+  chunks: { current: [], prior: [] }, po: null, pendingIds: new Set(), vendorLoad: { requested: 0, resolved: 0, done: false },
+  requests: 0, retries: 0, failures: 0, firstFetchedAt: null, lastFetchedAt: null,
+  generation: 0, loading: false, error: null,
+  explorer: { search: '', stage: 'all', sort: 'tranDate', dir: 'desc', page: 0, pageSize: 50, lineKeys: null, lineKeysLabel: '' },
+  alertFilter: 'all', panelModes: new Map()
+};
+let view = null;
+let layoutFns = [];
+
+// ---------- requests ----------
+class HttpError extends Error { constructor(message, status) { super(message); this.status = status; } }
+const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
+async function getJson(path, params = {}) {
+  const url = path + (Object.keys(params).length ? '?' + new URLSearchParams(params) : '');
+  for (let attempt = 0; ; attempt++) {
+    let status = 0;
+    try {
+      const response = await fetch(url, { method: 'GET', headers: { Authorization: 'Bearer ' + state.token, Accept: 'application/json' }, cache: 'no-store' });
+      status = response.status;
+      const body = await response.json().catch(() => ({}));
+      if (response.ok) return body;
+      if (![502, 503, 504].includes(status) || attempt >= RETRIES) {
+        throw new HttpError(status === 401 ? 'The access token was not accepted.' : (body.error || `Request failed (HTTP ${status}).`), status);
+      }
+    } catch (error) {
+      if (error instanceof HttpError) throw error;
+      if (attempt >= RETRIES) throw new HttpError('The dashboard server could not be reached.', 0);
+    }
+    state.retries += 1;
+    await sleep(1500 * (attempt + 1));
+  }
+}
+function noteRequest(source) {
+  state.requests += 1;
+  state.firstFetchedAt ??= source?.fetchedAt ?? new Date().toISOString();
+  state.lastFetchedAt = source?.fetchedAt ?? new Date().toISOString();
+}
+
+// ---------- loading ----------
+const chain = (set, c, extra = {}) => ({ ...c, set, cursor: null, done: false, total: null, loaded: 0, busy: false, ...extra });
+function resetData() {
+  const plan = loadPlan(state.fy, TODAY);
+  state.chunks = { current: plan.current.map(c => chain('current', c)), prior: plan.prior.map(c => chain('prior', c)) };
+  state.po = chain('po', { month: null, from: DATA_START, to: TODAY }, { recordType: 'purchaseorder' });
+  state.rows = []; state.priorRows = []; state.poRows = [];
+  state.vendors = new Map(); state.pendingIds = new Set(); state.vendorLoad = { requested: 0, resolved: 0, done: false };
+  state.requests = 0; state.retries = 0; state.failures = 0; state.firstFetchedAt = null; state.lastFetchedAt = null;
+  state.explorer.page = 0;
+}
+// Newest months of the selected year first, then open purchase orders, then the prior year for comparison.
+const chainOrder = () => [...state.chunks.current, state.po, ...state.chunks.prior];
+const loadedLines = () => state.rows.length + state.priorRows.length + state.poRows.length;
+const VENDOR_TYPES = /^(vendorbill|vendorcredit|purchaseorder)$/;
+
+function queueVendorIds(rows) {
+  for (const row of rows) {
+    const id = String(row.transactionId ?? '');
+    if (!VENDOR_TYPES.test(row.recordType ?? '') || row.entity || !/^\d{1,12}$/.test(id) || state.vendors.has(id)) continue;
+    state.pendingIds.add(id);
+  }
+}
+function takeIds() {
+  const ids = [...state.pendingIds].slice(0, 100);
+  for (const id of ids) { state.pendingIds.delete(id); state.vendors.set(id, null); } // null = requested, not yet answered
+  return ids;
+}
+
+async function pageJob(c) {
+  c.busy = true;
+  try {
+    const params = { limit: PAGE_SIZE, accountNumber: ACCOUNTS, fromDate: c.from, toDate: c.to };
+    if (c.recordType) params.recordType = c.recordType;
+    if (c.cursor) params.cursor = c.cursor;
+    const page = await getJson('/api/lines', params);
+    if (!Array.isArray(page.rows)) throw new HttpError('Invalid response: no financial rows returned.', 502);
+    return page;
+  } finally { c.busy = false; }
+}
+
+async function vendorJob(ids) {
+  const result = await getJson('/api/transactions', { transactionId: ids.join(',') });
+  noteRequest(result.source);
+  const byId = new Map((result.rows ?? []).map(h => [String(h.transactionId), h]));
+  for (const id of ids) {
+    const header = byId.get(id) ?? { entity: null };
+    state.vendors.set(id, header);
+    state.vendorLoad.requested += 1;
+    if (header.entity) state.vendorLoad.resolved += 1;
+  }
+}
+
+async function load({ resume }) {
+  if (!state.connected) return;
+  if (!resume) resetData();
+  const generation = ++state.generation;
+  const cap = loadedLines() + MAX_LINES;
+  state.loading = true;
+  state.error = null;
+  document.body.classList.add('is-loading');
+  $('more').hidden = true;
+  $('refresh').disabled = true;
+  // Requested ids that never got an answer (an interrupted load) are asked again.
+  for (const [id, header] of state.vendors) if (header === null) { state.vendors.delete(id); state.pendingIds.add(id); }
+  updateProgress();
+
+  const nextJob = () => {
+    if (state.pendingIds.size >= 100) return { type: 'vendors', ids: takeIds() };
+    const c = loadedLines() < cap ? chainOrder().find(x => !x.done && !x.busy) : null;
+    if (c) return { type: 'page', chain: c };
+    if (state.pendingIds.size && !chainOrder().some(x => x.busy)) return { type: 'vendors', ids: takeIds() };
+    return null;
+  };
+  async function worker() {
+    while (generation === state.generation && !state.error) {
+      const job = nextJob();
+      if (!job) return;
+      try {
+        if (job.type === 'vendors') await vendorJob(job.ids);
+        else {
+          const c = job.chain;
+          const page = await pageJob(c);
+          if (generation !== state.generation) return;
+          noteRequest(page.source);
+          const target = c.set === 'current' ? state.rows : c.set === 'prior' ? state.priorRows : state.poRows;
+          target.push(...page.rows);
+          queueVendorIds(page.rows);
+          if (Number.isFinite(page.total)) c.total = page.total;
+          c.loaded += page.rows.length;
+          c.cursor = page.nextCursor;
+          c.done = !page.hasMore;
+        }
+      } catch (error) {
+        if (generation !== state.generation) return;
+        state.failures += 1;
+        state.error = error;
+        if (job.type === 'vendors') for (const id of job.ids) if (state.vendors.get(id) === null) { state.vendors.delete(id); state.pendingIds.add(id); }
+        return;
+      }
+      updateProgress();
+      scheduleRender();
+    }
+  }
+  await Promise.all(Array.from({ length: CONCURRENCY }, worker));
+  if (generation !== state.generation) return;
+
+  state.loading = false;
+  document.body.classList.remove('is-loading');
+  $('refresh').disabled = false;
+  const incomplete = chainOrder().some(c => !c.done) || state.pendingIds.size > 0;
+  state.vendorLoad.done = !incomplete;
+  $('more').hidden = !incomplete;
+  updateProgress();
+  render();
+  if (state.error) setStatus(state.error.message + (loadedLines() ? ' Lines already loaded are shown; “Load more” retries the rest.' : ''), true);
+  else if (incomplete) setStatus(`Loaded ${num(loadedLines())} lines (up to ${num(MAX_LINES)} per load). Figures are partial: use “Load more”.`, true);
+  else setStatus(`Live middleware data loaded: ${num(state.rows.length)} IT account lines for ${fyLabel(state.fy)}, ${num(state.priorRows.length)} for the prior year and ${num(state.poRows.length)} purchase-order lines.`);
+}
+
+function updateProgress() {
+  const chains = chainOrder();
+  const done = chains.filter(c => c.done).length;
+  $('progressBar').style.width = (chains.length ? Math.max(2, Math.round(done / chains.length * 100)) : 0) + '%';
+  $('progress').hidden = !state.loading && done === chains.length;
+  if (state.loading) setStatus(`Loading live middleware data… ${num(loadedLines())} lines · ${done} of ${chains.length} month chains complete · ${num(state.vendorLoad.requested)} vendor headers. Figures update as lines arrive.`);
+  renderSource();
+}
+function renderSource() {
+  $('source').textContent = state.requests
+    ? `Source: ${num(state.requests)} read-only GET requests via this server (${num(state.retries)} retried) · last response ${dateTime(state.lastFetchedAt)} · held in this browser tab only, nothing stored.`
+    : '';
+}
+function setStatus(text, warn = false) {
+  $('status').textContent = text;
+  $('status').classList.toggle('warn', warn);
+}
+
+// ---------- rendering ----------
+let renderTimer = null, lastRender = 0;
+function scheduleRender() {
+  if (renderTimer) return;
+  renderTimer = setTimeout(() => { renderTimer = null; lastRender = performance.now(); render(); }, Math.max(0, 900 - (performance.now() - lastRender)));
+}
+
+const ctx = {
+  get view() { return view; },
+  state,
+  panelModes: state.panelModes,
+  onLayout: fn => layoutFns.push(fn),
+  openDetails: spec => openDrawer(spec.title, detailsBody(spec)),
+  openTransaction: row => openDrawer(row.tranId ? `Transaction ${row.tranId}` : 'Transaction line', transactionBody(row)),
+  setTab: tab => { location.hash = tab; },
+  goExplorer: (lineKeys, label) => {
+    state.explorer = { ...state.explorer, lineKeys: new Set(lineKeys), lineKeysLabel: label, page: 0, stage: 'all', search: '' };
+    closeDrawer();
+    if (location.hash === '#transactions') render(); else location.hash = 'transactions';
+  },
+  rerender: (opts = {}) => render(opts),
+  exportLedger: rows => downloadCsv(`ni-mit-it-ledger-${TODAY}.csv`, LEDGER_HEADERS, rows.map(ledgerCsvRow))
+};
+
+function render({ keepFocus } = {}) {
+  if (!state.connected) return;
+  view = buildItView({
+    rows: state.rows, priorRows: state.priorRows, poRows: state.poRows, vendors: state.vendors, filters: state.filters,
+    fy: state.fy, period: state.period, today: TODAY,
+    load: {
+      current: state.chunks.current, prior: state.chunks.prior,
+      po: { done: state.po.done, total: state.po.total, loaded: state.po.loaded },
+      vendors: { ...state.vendorLoad, done: state.vendorLoad.done || (!state.loading && !state.pendingIds.size && chainOrder().every(c => c.done)) },
+      requests: state.requests, retries: state.retries, failures: state.failures, firstFetchedAt: state.firstFetchedAt, lastFetchedAt: state.lastFetchedAt
+    },
+    sources: state.sources
+  });
+  renderHeader();
+  populateOptions();
+  const section = $('tab-' + state.tab);
+  hideTip();
+  layoutFns = [];
+  const y = scrollY;
+  try { RENDERERS[state.tab](section, ctx); } catch (error) {
+    section.replaceChildren(el('p', { class: 'card empty', text: 'This module could not be drawn: ' + error.message }));
+    console.error(error);
+  }
+  scrollTo(0, y);
+  requestAnimationFrame(() => {
+    for (const fn of layoutFns) fn();
+    if (keepFocus) { const input = $(keepFocus); if (input) { input.focus(); input.setSelectionRange?.(input.value.length, input.value.length); } }
+  });
+}
+let resizeTimer = null;
+addEventListener('resize', () => { clearTimeout(resizeTimer); resizeTimer = setTimeout(() => { for (const fn of layoutFns) fn(); }, 150); });
+addEventListener('scroll', hideTip, { passive: true });
+
+function renderHeader() {
+  $('period-label').textContent = `${fyLabel(state.fy)} · ${view.range.label} · ${formatDate(view.range.from)} – ${formatDate(view.range.to)}`;
+  $('asof').textContent = state.lastFetchedAt ? dateTime(state.lastFetchedAt) : '—';
+  $('asof').title = view.health.freshness.newestModified ? `Newest record modification: ${view.health.freshness.newestModified}` : '';
+  const alerts = view.alerts.filter(a => a.severity === 'critical' || a.severity === 'warning').length;
+  $('alert-count').textContent = alerts ? String(alerts) : '';
+  $('alert-count').hidden = !alerts;
+}
+
+// ---------- filters ----------
+function fillSelect(select, options, value, allLabel) {
+  const key = JSON.stringify(options);
+  if (select.dataset.key !== key) {
+    select.replaceChildren(el('option', { value: '', text: allLabel }), ...options.map(([v, label]) => el('option', { value: v, text: label })));
+    select.dataset.key = key;
+  }
+  select.value = options.some(([v]) => v === value) ? value : '';
+}
+const distinct = (rows, fn) => [...new Set(rows.map(fn))].sort((a, b) => String(a).localeCompare(String(b)));
+function populateOptions() {
+  const rows = [...state.rows, ...state.priorRows];
+  $('f-fy').value = String(state.fy);
+  fillFixed($('f-period'), periodOptions(state.fy), state.period);
+  fillSelect($('f-subsidiary'), distinct(rows, r => r.subsidiary ?? 'Unassigned').map(v => [v, v]), state.filters.subsidiary, 'All subsidiaries');
+  fillSelect($('f-category'), IT_MAPPING.accounts.map(a => [a.category, a.category]), state.filters.category, 'All IT categories');
+  fillSelect($('f-account'), IT_MAPPING.accounts.map(a => [a.number, `${a.number} · ${a.category}`]), state.filters.account, 'All IT GL accounts');
+  fillSelect($('f-project'), distinct(rows, r => r.project ?? '(none)').map(v => [v, v === '(none)' ? 'No project' : v]), state.filters.project, 'All projects');
+  fillSelect($('f-region'), distinct(rows, r => r.region ?? '(none)').map(v => [v, v === '(none)' ? 'No region' : v]), state.filters.region, 'All regions');
+  fillSelect($('f-source'), distinct(rows, r => r.recordType ?? 'other').map(v => [v, v]), state.filters.source, 'All source documents');
+  $('f-search').value = state.filters.search;
+  const active = Object.values(state.filters).filter(Boolean).length;
+  $('filter-count').textContent = active ? `${active} active` : '';
+}
+// Fiscal year and period selects have no “all” option.
+function fillFixed(select, options, value) {
+  const key = JSON.stringify(options);
+  if (select.dataset.key !== key) {
+    select.replaceChildren(...options.map(([v, label]) => el('option', { value: v, text: label })));
+    select.dataset.key = key;
+  }
+  select.value = value;
+}
+const fillFy = () => fillFixed($('f-fy'), [CURRENT_FY, CURRENT_FY - 1].map(fy => [String(fy), fyLabel(fy)]), String(state.fy));
+
+function bindFilters() {
+  $('f-fy').addEventListener('change', () => { state.fy = Number($('f-fy').value); state.period = 'ytd'; void load({ resume: false }); render(); });
+  $('f-period').addEventListener('change', () => { state.period = $('f-period').value; state.explorer.page = 0; render(); });
+  for (const key of ['subsidiary', 'category', 'account', 'project', 'region', 'source']) {
+    $('f-' + key).addEventListener('change', () => { state.filters[key] = $('f-' + key).value; state.explorer.page = 0; render(); });
+  }
+  let timer = null;
+  $('f-search').addEventListener('input', () => { clearTimeout(timer); timer = setTimeout(() => { state.filters.search = $('f-search').value; state.explorer.page = 0; render({ keepFocus: 'f-search' }); }, 250); });
+  $('f-reset').addEventListener('click', () => { state.filters = blankFilters(); state.period = 'ytd'; state.explorer.lineKeys = null; render(); });
+  $('filters-toggle').addEventListener('click', () => {
+    const open = $('filters').classList.toggle('open');
+    $('filters-toggle').setAttribute('aria-expanded', String(open));
+    $('filters-toggle').textContent = open ? 'Hide filters' : 'Show filters';
+  });
+}
+
+// ---------- tabs ----------
+function setTabFromHash() {
+  const tab = location.hash.slice(1);
+  state.tab = TABS.includes(tab) ? tab : 'overview';
+  for (const t of TABS) {
+    $('tab-' + t).hidden = t !== state.tab;
+    const link = document.querySelector(`[data-tab="${t}"]`);
+    if (t === state.tab) link.setAttribute('aria-current', 'page'); else link.removeAttribute('aria-current');
+  }
+  if (state.tab !== 'transactions') state.explorer.lineKeys = null;
+  render();
+  $('main').focus({ preventScroll: true });
+}
+
+// ---------- drawer ----------
+let drawerOpener = null;
+function openDrawer(title, body) {
+  drawerOpener = document.activeElement;
+  $('drawer-title').textContent = title;
+  $('drawer-body').replaceChildren(body);
+  $('drawer').hidden = false;
+  $('scrim').hidden = false;
+  $('drawer-close').focus();
+}
+function closeDrawer() {
+  if ($('drawer').hidden) return;
+  $('drawer').hidden = true;
+  $('scrim').hidden = true;
+  drawerOpener?.focus?.();
+}
+
+function detailsBody(spec) {
+  const out = el('div', { class: 'details' });
+  for (const section of spec.sections) {
+    const block = el('section', { class: 'details-section' }, el('h3', { text: section.heading }));
+    if (section.list) block.append(el('ul', { class: 'bullets' }, ...section.list.map(text => el('li', { text }))));
+    if (section.table) block.append(dataTable(section.table));
+    if (section.supporting) {
+      const rows = [...section.supporting].sort((a, b) => Math.abs(itCad(b) ?? 0) - Math.abs(itCad(a) ?? 0));
+      block.append(el('p', { class: 'caption', text: rows.length ? `${num(rows.length)} supporting line${rows.length === 1 ? '' : 's'}; the 25 largest by CAD equivalent:` : 'No supporting lines in the current scope.' }));
+      if (rows.length) {
+        block.append(dataTable({
+          headers: ['Txn ID', 'Date', 'Vendor', 'IT account', 'CAD equivalent'], numeric: [4],
+          rows: rows.slice(0, 25).map(r => Object.assign([r.tranId ?? '—', r.tranDate ?? '—', vendorOf(r, state.vendors).name ?? '—', r.accountNumber ?? '—', money(itCad(r), 'CAD')], { row: r })),
+          onRow: cells => ctx.openTransaction(cells.row)
+        }));
+        block.append(el('button', { type: 'button', class: 'btn ghost small', text: `Open all ${num(rows.length)} in Transaction Explorer`, onclick: () => ctx.goExplorer(rows.map(r => r.lineKey), spec.title) }));
+      }
+    }
+    if (section.alerts) {
+      block.append(section.alerts.length
+        ? el('ul', { class: 'alert-mini' }, ...section.alerts.map(a => el('li', {}, chip(a.severity), el('div', {}, el('strong', { text: a.title }), el('span', { text: a.detail })))))
+        : el('p', { class: 'muted', text: 'No related exceptions in the current scope.' }));
+    }
+    out.append(block);
+  }
+  return out;
+}
+
+function inclusionReason(row) {
+  if (isItActual(row)) return 'Included in actual expenditure: a posted, non-voided GL line on a mapped IT expense account.';
+  if (row.recordType === 'purchaseorder') return 'Excluded from actuals: purchase orders do not post to the GL. Open lines pending receipt count as commitments.';
+  if (row.voided) return 'Excluded: the transaction is voided.';
+  if (row.glPosting !== true) return `Excluded: not posted to the GL (${STAGES[stageOf(row)].toLowerCase()}).`;
+  if (row.isSummaryLine) return 'Excluded: summary line.';
+  return `Excluded: account type “${row.accountType ?? 'unknown'}” is not an expense type.`;
+}
+function transactionBody(row) {
+  const account = itAccount(row);
+  const vendor = vendorOf(row, state.vendors);
+  const value = itCad(row);
+  const verified = underItParent(row);
+  const facts = [
+    ['Transaction', `${row.tranId ?? '—'} · ${row.recordType ?? '—'}`],
+    ['Transaction date', formatDate(row.tranDate)], ['Posting period', row.postingPeriod ?? '—'],
+    ['Status', row.status ?? '—'], ['Stage', STAGES[stageOf(row)]],
+    ['Vendor', vendor.name ?? (vendor.source === 'journal' ? 'None (journal entry)' : 'Not resolved')],
+    ['Vendor source', vendor.name ? vendor.source : '—'],
+    ['Description (memo)', row.memo ?? '—'],
+    ['Amount (base currency)', money(row.amount, row.baseCurrency)],
+    ['Transaction currency', row.currency && row.foreignAmount !== null ? money(row.foreignAmount, row.currency) : (row.currency ?? '—')],
+    ['CAD equivalent', value === null ? `${NA_LABEL} (no CAD equivalent from the middleware)` : money(value, 'CAD') + (cadSignCorrected(row) ? ' (sign taken from the ledger amount: the middleware CAD figure is unsigned on this credit line)' : '')],
+    ['Subsidiary', row.subsidiary ?? '—'], ['Project', row.project ?? '—'], ['Region', row.region ?? '—'], ['Location', row.location ?? '—'],
+    ['Cost centre', row.costCentre ?? `${NA_LABEL} (not populated in the source)`],
+    ['Ledger integrity', row.ledgerCheck === null || row.ledgerCheck === undefined ? 'Not applicable (not a posting line)' : row.ledgerCheck ? 'Passed (amount = GL amount = debit − credit)' : 'Failed'],
+    ['Last modified', row.lastModifiedDate ?? '—']
+  ];
+  const provenance = [
+    ['GL account', `${row.accountNumber ?? '—'} · ${row.accountName ?? '—'}`],
+    ['IT category', account ? account.category : 'Not an IT account'],
+    ['Mapping basis', `${IT_MAPPING.basis}, version ${IT_MAPPING.version}`],
+    ['Parent account check', verified ? `Verified: under “${IT_MAPPING.parent}”` : 'Not verified: account name is not under the IT parent'],
+    ['Mapping status', IT_MAPPING.status],
+    ['Treatment', inclusionReason(row)]
+  ];
+  const dl = pairs => el('dl', { class: 'facts' }, ...pairs.flatMap(([k, v]) => [el('dt', { text: k }), el('dd', { text: v })]));
+  const report = [
+    'NI-MIT IT mapping issue',
+    `Transaction: ${row.tranId ?? '—'} (internal id ${row.transactionId ?? '—'}, line ${row.lineKey ?? '—'})`,
+    `Record type: ${row.recordType ?? '—'} · Date: ${row.tranDate ?? '—'}`,
+    `GL account: ${row.accountNumber ?? '—'} ${row.accountName ?? ''}`,
+    `Mapped IT category: ${account?.category ?? 'none'} · Parent check: ${verified ? 'verified' : 'not verified'}`,
+    `Mapping version: ${IT_MAPPING.version}`,
+    'Issue: '
+  ].join('\n');
+  const copy = el('button', { type: 'button', class: 'btn ghost small' }, icon('list', 14), el('span', { text: 'Copy mapping issue report' }));
+  const copied = el('span', { class: 'muted', role: 'status' });
+  copy.addEventListener('click', async () => {
+    try { await navigator.clipboard.writeText(report); copied.textContent = ' Copied (identifiers only, no amounts).'; }
+    catch { copied.textContent = ' Clipboard unavailable in this browser.'; }
+  });
+  return el('div', { class: 'details' },
+    el('section', { class: 'details-section' }, el('h3', { text: 'Line details' }), dl(facts)),
+    el('section', { class: 'details-section' }, el('h3', { text: 'Mapping provenance' }), dl(provenance), el('div', {}, copy, copied)));
+}
+
+// ---------- exports ----------
+const LEDGER_HEADERS = ['Txn ID', 'Internal ID', 'Line key', 'Txn date', 'Posting period', 'Record type', 'Status', 'Stage', 'Vendor', 'Vendor source', 'Description',
+  'IT category', 'GL account', 'GL account name', 'Cost centre', 'Project', 'Subsidiary', 'Region', 'Base currency', 'Amount (base)', 'CAD equivalent', 'Included in actuals'];
+function ledgerCsvRow(r) {
+  const v = vendorOf(r, state.vendors);
+  return [r.tranId, r.transactionId, r.lineKey, r.tranDate, r.postingPeriod, r.recordType, r.status, STAGES[stageOf(r)], v.name ?? '', v.name ? v.source : '', r.memo,
+    itAccount(r)?.category ?? '', r.accountNumber, r.accountName, r.costCentre ?? 'N/A', r.project ?? '', r.subsidiary, r.region ?? '', r.baseCurrency, r.amount,
+    itCad(r), isItActual(r) ? 'Yes' : 'No'];
+}
+function bindExport() {
+  const menu = $('export-menu');
+  $('export').addEventListener('click', () => toggleMenu(menu, $('export')));
+  menu.addEventListener('click', event => {
+    const action = event.target.closest('button')?.dataset.action;
+    if (!action || !view) return;
+    closeMenus();
+    if (action === 'ledger') ctx.exportLedger(view.inPeriod);
+    if (action === 'kpis') {
+      downloadCsv(`ni-mit-it-kpis-${TODAY}.csv`, ['KPI', 'Value (CAD)', 'Status', 'Formula'],
+        view.kpis.map(k => [k.label, isNA(k.value) ? '' : k.value, isNA(k.value) ? `${NA_LABEL}: ${k.value.reason}` : 'Live', k.formula]));
+    }
+    if (action === 'alerts') downloadCsv(`ni-mit-it-alerts-${TODAY}.csv`, ['Severity', 'Alert', 'Detail', 'Records'], view.alerts.map(a => [a.severity, a.title, a.detail, a.lineKeys.length]));
+    if (action === 'print') print();
+  });
+}
+
+// ---------- saved views (filters and tab only) ----------
+const savedViews = () => { try { return JSON.parse(localStorage.getItem(VIEWS_KEY) ?? '[]'); } catch { return []; } };
+function renderSavedViews() {
+  const list = $('views-list');
+  const views = savedViews();
+  list.replaceChildren(...(views.length ? views.map((v, i) => el('li', {},
+    el('button', { type: 'button', class: 'menu-item', text: v.name, onclick: () => applyView(v) }),
+    el('button', { type: 'button', class: 'tool', title: 'Delete saved view', 'aria-label': 'Delete saved view ' + v.name, onclick: () => { const all = savedViews(); all.splice(i, 1); localStorage.setItem(VIEWS_KEY, JSON.stringify(all)); renderSavedViews(); } }, icon('close', 12))))
+    : [el('li', { class: 'muted', text: 'No saved views yet.' })]));
+}
+function applyView(v) {
+  closeMenus();
+  state.filters = { ...blankFilters(), ...v.filters };
+  state.period = v.period ?? 'ytd';
+  const fyChanged = v.fy && v.fy !== state.fy && [CURRENT_FY, CURRENT_FY - 1].includes(v.fy);
+  if (fyChanged) { state.fy = v.fy; void load({ resume: false }); }
+  if (location.hash.slice(1) !== v.tab) location.hash = v.tab; else render();
+}
+function bindSavedViews() {
+  const menu = $('views-menu');
+  $('views').addEventListener('click', () => { renderSavedViews(); toggleMenu(menu, $('views')); });
+  $('views-form').addEventListener('submit', event => {
+    event.preventDefault();
+    const name = $('view-name').value.trim().slice(0, 60);
+    if (!name) return;
+    const all = savedViews().filter(v => v.name !== name);
+    all.push({ name, tab: state.tab, fy: state.fy, period: state.period, filters: state.filters });
+    localStorage.setItem(VIEWS_KEY, JSON.stringify(all.slice(-20)));
+    $('view-name').value = '';
+    renderSavedViews();
+  });
+}
+
+function toggleMenu(menu, button) {
+  const open = menu.hidden;
+  closeMenus();
+  menu.hidden = !open;
+  button.setAttribute('aria-expanded', String(open));
+}
+function closeMenus() {
+  for (const id of ['views-menu', 'export-menu']) $(id).hidden = true;
+  for (const id of ['views', 'export']) $(id).setAttribute('aria-expanded', 'false');
+}
+
+// ---------- connect ----------
+async function connect(event) {
+  event.preventDefault();
+  const token = $('token').value.trim();
+  if (!token) { setStatus('Enter the private dashboard access token.', true); return; }
+  state.token = token;
+  setStatus('Checking access…');
+  try {
+    state.meta = await getJson('/api/meta');
+  } catch (error) {
+    state.token = '';
+    setStatus(error.message, true);
+    return;
+  }
+  state.connected = true;
+  $('token').value = '';
+  $('connect').hidden = true;
+  document.body.classList.add('is-connected');
+  $('user').textContent = state.meta.user ?? 'Access-token session';
+  $('env').textContent = state.meta.environment ?? '—';
+  getJson('/api/sources').then(sources => { state.sources = sources; render(); }).catch(() => {
+    state.sources = { budget: { path: '/api/v1/budget', available: false, httpStatus: null, reason: 'Source check failed.' } };
+  });
+  void load({ resume: false });
+  setTabFromHash();
+}
+
+// ---------- start ----------
+fillFy();
+bindFilters();
+bindExport();
+bindSavedViews();
+$('connect').addEventListener('submit', connect);
+$('more').addEventListener('click', () => { void load({ resume: true }); });
+$('refresh').addEventListener('click', () => { void load({ resume: false }); });
+$('fullscreen').addEventListener('click', () => { if (document.fullscreenElement) document.exitFullscreen(); else document.documentElement.requestFullscreen?.().catch(() => {}); });
+$('drawer-close').addEventListener('click', closeDrawer);
+$('scrim').addEventListener('click', closeDrawer);
+addEventListener('keydown', event => { if (event.key === 'Escape') { closeDrawer(); closeMenus(); } });
+addEventListener('click', event => { if (!event.target.closest('.menu-wrap')) closeMenus(); });
+addEventListener('hashchange', setTabFromHash);
+document.querySelector('.tabs').addEventListener('click', event => {
+  const link = event.target.closest('[data-tab]');
+  if (link && !state.connected) { event.preventDefault(); setStatus('Connect first to open the modules.', true); }
+});
+$('today').textContent = formatDate(TODAY);
+$('budget-note').textContent = `${NA_LABEL}: ${BUDGET_NA.reason} ${FORECAST_NA.reason}`;

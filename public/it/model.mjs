@@ -1,0 +1,675 @@
+// IT Budget & Transaction Dashboard: pure, tested calculations over middleware lines held in memory.
+// Rules:
+// - Actuals are GL postings on mapped IT accounts (all record types), so nothing is counted twice:
+//   purchase orders and unapproved documents do not post, and payable/tax lines sit on other accounts.
+// - Cross-currency totals use only the middleware's CAD equivalent, signed by the ledger (see itCad).
+// - Anything that needs data the middleware does not provide is returned as na(reason), never as zero.
+import { formatCad } from '../executive.mjs';
+import { DATA_START, FISCAL, IT_MAPPING } from './mapping.mjs';
+
+export { formatCad };
+
+/**
+ * CAD equivalent of a line, signed by the ledger.
+ * `amount` is debit − credit in the subsidiary's base currency (checked server-side on every posting line).
+ * The middleware's `cadAmount` is unsigned on journal-entry credit lines (positive where the ledger amount is
+ * negative), so only its magnitude is used and the sign always comes from `amount`. CAD-base lines use `amount`.
+ * Returns null when no CAD equivalent is available: such lines are never converted here.
+ */
+export function itCad(row) {
+  const amount = row?.amount;
+  if (typeof amount !== 'number' || !Number.isFinite(amount)) return null;
+  if (row.baseCurrency === 'CAD') return amount;
+  if (typeof row.cadAmount !== 'number' || !Number.isFinite(row.cadAmount)) return null;
+  return amount === 0 ? 0 : Math.sign(amount) * Math.abs(row.cadAmount);
+}
+/** The middleware's cadAmount disagrees in sign with the ledger amount on this line. */
+export const cadSignCorrected = row => typeof row?.cadAmount === 'number' && typeof row.amount === 'number' &&
+  row.amount !== 0 && row.cadAmount !== 0 && Math.sign(row.cadAmount) !== Math.sign(row.amount);
+
+export const NA_LABEL = 'N/A — Data Required';
+export const na = (reason, needs = null) => Object.freeze({ na: true, reason, needs });
+export const isNA = value => Boolean(value && typeof value === 'object' && value.na === true);
+
+export const THRESHOLDS = Object.freeze({
+  vendorShare: 0.2,       // one vendor's share of IT spend worth a review
+  largeCad: 50_000,       // a single IT posting worth a note
+  anomalyRatio: 0.5,      // month more than ±50% from its trailing three-month average
+  yoyChange: 0.2,         // change against the same period last year worth a review
+  pendingAgeDays: 30,     // IT document waiting for approval
+  staleHours: 72          // newest modification seen in the loaded lines
+});
+
+export const BUDGET_NA = na('The middleware budget endpoint exists, but the dashboard key is not authorized for it.', 'Grant the dashboard middleware key the budget:read scope.');
+export const FORECAST_NA = na('No approved forecast is available from the middleware.', 'Provide an approved IT forecast source.');
+export const COST_CENTRE_NA = na('Cost centre is empty on every line returned by the middleware.', 'Populate cost centre in NetSuite or confirm the IT cost-centre list.');
+
+// ---------- dates (UTC, string based) ----------
+const DAY_MS = 86_400_000;
+const pad = n => String(n).padStart(2, '0');
+const toUtc = date => Date.parse(date + 'T00:00:00Z');
+const fromUtc = ms => new Date(ms).toISOString().slice(0, 10);
+export const monthOf = date => String(date).slice(0, 7);
+export function addMonths(month, delta) {
+  const [y, m] = month.split('-').map(Number);
+  const d = new Date(Date.UTC(y, m - 1 + delta, 1));
+  return `${d.getUTCFullYear()}-${pad(d.getUTCMonth() + 1)}`;
+}
+export function monthEnd(month) {
+  const [y, m] = month.split('-').map(Number);
+  return fromUtc(Date.UTC(y, m, 0));
+}
+export const daysBetween = (a, b) => Math.round((toUtc(b) - toUtc(a)) / DAY_MS);
+const minDate = (a, b) => (a < b ? a : b);
+export function shiftYear(date, delta) {
+  const [y, m, d] = date.split('-').map(Number);
+  const last = Number(monthEnd(`${y + delta}-${pad(m)}`).slice(8));
+  return `${y + delta}-${pad(m)}-${pad(Math.min(d, last))}`;
+}
+export const monthShort = month => new Date(month + '-01T00:00:00Z').toLocaleString('en-CA', { month: 'short', timeZone: 'UTC' });
+export const monthLabel = month => new Date(month + '-01T00:00:00Z').toLocaleString('en-CA', { month: 'short', year: 'numeric', timeZone: 'UTC' });
+export const monthLong = month => new Date(month + '-01T00:00:00Z').toLocaleString('en-CA', { month: 'long', year: 'numeric', timeZone: 'UTC' });
+export const formatDate = date => (date ? new Date(date + 'T00:00:00Z').toLocaleDateString('en-CA', { month: 'short', day: 'numeric', year: 'numeric', timeZone: 'UTC' }) : '—');
+
+// ---------- fiscal calendar ----------
+export function fiscalYearOf(date, startMonth = FISCAL.startMonth) {
+  const [y, m] = date.split('-').map(Number);
+  return m >= startMonth ? y : y - 1;
+}
+export function fiscalMonths(fy, startMonth = FISCAL.startMonth) {
+  const first = `${fy}-${pad(startMonth)}`;
+  return Array.from({ length: 12 }, (_, i) => addMonths(first, i));
+}
+export function fiscalRange(fy, startMonth = FISCAL.startMonth) {
+  const months = fiscalMonths(fy, startMonth);
+  return { from: months[0] + '-01', to: monthEnd(months[11]) };
+}
+export function fyLabel(fy, startMonth = FISCAL.startMonth) {
+  return startMonth === 1 ? `FY ${fy}` : `FY ${fy}–${pad((fy + 1) % 100)}`;
+}
+export function periodOptions(fy, startMonth = FISCAL.startMonth) {
+  const months = fiscalMonths(fy, startMonth);
+  const quarter = i => [`q${i + 1}`, `Q${i + 1} (${monthShort(months[i * 3])}–${monthShort(months[i * 3 + 2])})`];
+  return [['ytd', 'Year to date'], ['full', 'Full fiscal year'], ...[0, 1, 2, 3].map(quarter), ...months.map(m => ['m:' + m, monthLong(m)])];
+}
+
+/** The reporting window for a fiscal year and period, never past `today`. */
+export function periodRange(fy, period = 'ytd', today, startMonth = FISCAL.startMonth) {
+  const months = fiscalMonths(fy, startMonth);
+  const year = fiscalRange(fy, startMonth);
+  let from = year.from, to = year.to, label = 'Full fiscal year';
+  if (period === 'ytd') label = 'Year to date';
+  else if (/^q[1-4]$/.test(period)) {
+    const i = Number(period[1]) - 1;
+    from = months[i * 3] + '-01';
+    to = monthEnd(months[i * 3 + 2]);
+    label = `Q${i + 1}`;
+  } else if (period.startsWith('m:') && months.includes(period.slice(2))) {
+    from = period.slice(2) + '-01';
+    to = monthEnd(period.slice(2));
+    label = monthLong(period.slice(2));
+  }
+  const capped = minDate(to, today);
+  return {
+    fy, period, label, from, to: capped, nominalTo: to,
+    future: from > today, partial: capped < to,
+    months: from > today ? [] : months.filter(m => m >= monthOf(from) && m <= monthOf(capped))
+  };
+}
+
+/** The same window one year earlier. Unavailable (not zero) when it starts before the data start. */
+export function priorRange(range, dataStart = DATA_START) {
+  const from = shiftYear(range.from, -1), to = shiftYear(range.to, -1);
+  const months = range.months.map(m => addMonths(m, -12));
+  return { from, to, months, available: !range.future && from >= dataStart };
+}
+
+/** Month-by-month load plan: current fiscal year to today, and the prior fiscal year for comparison. */
+export function loadPlan(fy, today, startMonth = FISCAL.startMonth, dataStart = DATA_START) {
+  const chunk = (month, set) => ({ set, month, from: month + '-01', to: minDate(monthEnd(month), today) });
+  const current = fiscalMonths(fy, startMonth).filter(m => m + '-01' <= today).reverse().map(m => chunk(m, 'current'));
+  const prior = fiscalMonths(fy - 1, startMonth).filter(m => m + '-01' >= dataStart && m + '-01' <= today).reverse().map(m => chunk(m, 'prior'));
+  return { current, prior, priorUnavailable: fiscalMonths(fy - 1, startMonth).filter(m => m + '-01' < dataStart) };
+}
+
+// ---------- classification ----------
+const ACCOUNTS = mapping => new Map(mapping.accounts.map((a, slot) => [a.number, { ...a, slot }]));
+const accountCache = new WeakMap();
+function accountIndex(mapping) {
+  let index = accountCache.get(mapping);
+  if (!index) { index = ACCOUNTS(mapping); accountCache.set(mapping, index); }
+  return index;
+}
+export const itAccountNumbers = (mapping = IT_MAPPING) => mapping.accounts.map(a => a.number);
+export function itAccount(row, mapping = IT_MAPPING) {
+  return accountIndex(mapping).get(String(row?.accountNumber ?? '')) ?? null;
+}
+/** The account still sits under the IT parent in the chart of accounts (runtime check of the mapping). */
+export function underItParent(row, mapping = IT_MAPPING) {
+  return String(row?.accountName ?? '').startsWith(mapping.parent + ' :');
+}
+const EXPENSE_TYPE = /^(expense|other expense)$/i;
+
+/** A posted GL line on a mapped IT expense account: the only lines counted as actual expenditure. */
+export function isItActual(row, mapping = IT_MAPPING) {
+  return row?.glPosting === true && row.voided !== true && row.isSummaryLine !== true && !isBudgetEntry(row) &&
+    itAccount(row, mapping) !== null && EXPENSE_TYPE.test(String(row.accountType ?? '').trim()) &&
+    typeof row.amount === 'number' && Number.isFinite(row.amount);
+}
+
+export const STAGES = Object.freeze({
+  posted: 'Posted', pending: 'Pending approval', rejected: 'Rejected or cancelled', voided: 'Voided', po: 'Purchase order',
+  budget: 'Budget entry (not spend)', other: 'Not posted'
+});
+/** Budget records (e.g. customtransaction_bm_budget_transaction) travel in the transaction feed: they are never spend. */
+export const isBudgetEntry = row => /budget/i.test(row?.recordType ?? '');
+export function stageOf(row) {
+  if (row.recordType === 'purchaseorder') return 'po';
+  if (isBudgetEntry(row)) return 'budget';
+  if (row.voided === true) return 'voided';
+  if (row.glPosting === true) return 'posted';
+  const status = String(row.status ?? '');
+  if (/pending (supervisor )?approval/i.test(status)) return 'pending';
+  if (/rejected|cancel/i.test(status)) return 'rejected';
+  return 'other';
+}
+
+export function poState(status) {
+  const s = String(status ?? '').toLowerCase();
+  if (s.includes('pending receipt')) return 'pendingReceipt';
+  if (s.includes('partially received') || s.includes('pending bill')) return 'partial';
+  if (s.includes('fully billed')) return 'billed';
+  if (s.includes('closed')) return 'closed';
+  if (s.includes('approval')) return 'pendingApproval';
+  if (s.includes('rejected')) return 'rejected';
+  return 'other';
+}
+
+export const NO_VENDOR = Object.freeze({ journal: 'Journal entries (no vendor on line)', unresolved: 'Vendor not resolved' });
+/** Vendor from the transaction header (entity), then the line; never inferred from memo text. */
+export function vendorOf(row, vendors) {
+  const header = vendors?.get?.(row.transactionId);
+  if (header?.entity) return { name: header.entity, source: 'Transaction header' };
+  if (row.entity) return { name: row.entity, source: 'Line entity' };
+  if (/journalentry$/i.test(row.recordType ?? '')) return { name: null, source: 'journal' };
+  return { name: null, source: header ? 'none' : 'unresolved' };
+}
+const vendorKey = v => v.name ?? (v.source === 'journal' ? NO_VENDOR.journal : NO_VENDOR.unresolved);
+export const regionCode = region => (/^[A-Z]{3}\b/.test(region ?? '') ? region.slice(0, 3) : null);
+
+// ---------- filters ----------
+export const FILTER_KEYS = ['subsidiary', 'category', 'account', 'project', 'region', 'source', 'search'];
+export function applyFilters(rows, filters = {}, vendors, mapping = IT_MAPPING) {
+  const q = String(filters.search ?? '').trim().toLowerCase();
+  return rows.filter(row => {
+    if (filters.subsidiary && row.subsidiary !== filters.subsidiary) return false;
+    if (filters.account && String(row.accountNumber) !== filters.account) return false;
+    if (filters.category && itAccount(row, mapping)?.category !== filters.category) return false;
+    if (filters.project && (row.project ?? '(none)') !== filters.project) return false;
+    if (filters.region && (row.region ?? '(none)') !== filters.region) return false;
+    if (filters.source && row.recordType !== filters.source) return false;
+    if (q) {
+      const vendor = vendorOf(row, vendors).name;
+      const haystack = [row.tranId, row.memo, row.accountNumber, row.accountName, vendor, row.project, row.subsidiary, row.region, row.status, row.postingPeriod]
+        .map(x => String(x ?? '')).join(' ').toLowerCase();
+      if (!haystack.includes(q)) return false;
+    }
+    return true;
+  });
+}
+export const inRange = (row, range) => Boolean(row.tranDate) && row.tranDate >= range.from && row.tranDate <= range.to;
+
+// ---------- aggregation ----------
+function add(map, key, seed, cad) {
+  let entry = map.get(key);
+  if (!entry) { entry = { ...seed, cad: 0, lines: 0 }; map.set(key, entry); }
+  entry.lines += 1;
+  if (cad !== null) entry.cad += cad;
+  return entry;
+}
+const ranked = (map, total) => [...map.values()]
+  .map(e => ({ ...e, share: total ? e.cad / total : null }))
+  .sort((a, b) => Math.abs(b.cad) - Math.abs(a.cad) || String(a.label).localeCompare(String(b.label)));
+
+/** Totals of posted IT lines. Lines without a CAD equivalent are counted, never converted. */
+export function summarize(rows, vendors, mapping = IT_MAPPING) {
+  const s = {
+    cad: 0, lines: rows.length, withCad: 0, missingCad: 0, credits: { lines: 0, cad: 0 }, large: [],
+    byMonth: new Map(), byCategory: new Map(), byAccount: new Map(), byVendor: new Map(), bySubsidiary: new Map(),
+    byProject: new Map(), byRegion: new Map(), byCurrency: new Map(), bySource: new Map()
+  };
+  for (const row of rows) {
+    const cad = itCad(row);
+    const account = itAccount(row, mapping);
+    const currency = add(s.byCurrency, row.baseCurrency ?? '—', { key: row.baseCurrency ?? '—', label: row.baseCurrency ?? '—', amount: 0, missingCad: 0, subsidiaries: new Set() }, cad);
+    currency.amount += row.amount;
+    currency.subsidiaries.add(row.subsidiary ?? 'Unassigned');
+    if (cad === null) { s.missingCad += 1; currency.missingCad += 1; continue; }
+    s.cad += cad;
+    s.withCad += 1;
+    if (cad < 0) { s.credits.lines += 1; s.credits.cad += cad; }
+    if (cad >= THRESHOLDS.largeCad) s.large.push(row);
+    const vendor = vendorOf(row, vendors);
+    add(s.byMonth, monthOf(row.tranDate), { key: monthOf(row.tranDate), label: monthOf(row.tranDate) }, cad);
+    add(s.byCategory, account.category, { key: account.category, label: account.category, slot: account.slot }, cad);
+    add(s.byAccount, account.number, { key: account.number, label: row.accountName ? `${account.number} · ${row.accountName.split(' : ').at(-1)}` : account.number, slot: account.slot }, cad);
+    add(s.byVendor, vendorKey(vendor), { key: vendorKey(vendor), label: vendorKey(vendor), named: Boolean(vendor.name), source: vendor.source }, cad);
+    add(s.bySubsidiary, row.subsidiary ?? 'Unassigned', { key: row.subsidiary ?? 'Unassigned', label: row.subsidiary ?? 'Unassigned', baseCurrency: row.baseCurrency }, cad);
+    add(s.byProject, row.project ?? '(none)', { key: row.project ?? '(none)', label: row.project ?? 'No project' }, cad);
+    add(s.byRegion, row.region ?? '(none)', { key: row.region ?? '(none)', label: row.region ?? 'No region', code: regionCode(row.region) }, cad);
+    add(s.bySource, row.recordType ?? 'other', { key: row.recordType ?? 'other', label: row.recordType ?? 'other' }, cad);
+  }
+  s.large.sort((a, b) => itCad(b) - itCad(a));
+  const total = s.withCad ? s.cad : 0;
+  s.cad = s.withCad ? s.cad : null;
+  s.categories = [...mapping.accounts.map(a => a.category)].map(c => s.byCategory.get(c) ?? null).filter(Boolean)
+    .map(c => ({ ...c, share: total ? c.cad / total : null }));
+  s.accounts = ranked(s.byAccount, total);
+  s.vendors = ranked(s.byVendor, total);
+  s.namedVendors = s.vendors.filter(v => v.named);
+  s.subsidiaries = ranked(s.bySubsidiary, total);
+  s.projects = ranked(s.byProject, total);
+  s.regions = ranked(s.byRegion, total);
+  s.sources = ranked(s.bySource, total);
+  s.currencies = [...s.byCurrency.values()].map(c => ({ ...c, subsidiaries: [...c.subsidiaries].sort(), share: total ? c.cad / total : null }))
+    .sort((a, b) => Math.abs(b.cad) - Math.abs(a.cad));
+  return s;
+}
+
+/** Named vendors ranked by share of vendor-attributed spend, with the running (cumulative) share.
+ *  Journal lines without a vendor are reported separately, not spread across vendors. */
+export function pareto(vendors, limit = 10) {
+  const named = vendors.filter(v => v.named);
+  const total = named.reduce((s, v) => s + v.cad, 0);
+  let running = 0;
+  const items = named.map(v => {
+    running += v.cad;
+    return { ...v, share: total ? v.cad / total : null, cumulative: total ? running / total : null };
+  });
+  const toEighty = items.findIndex(v => v.cumulative !== null && v.cumulative >= 0.8);
+  const unattributed = vendors.filter(v => !v.named).reduce((s, v) => s + v.cad, 0);
+  return { items: items.slice(0, limit), all: items, count: items.length, total, unattributed, toEighty: toEighty === -1 ? null : toEighty + 1 };
+}
+
+/** Run-rate projection: arithmetic extrapolation of actuals by elapsed days; not a forecast. */
+export function runRate(actualCad, fy, today, startMonth = FISCAL.startMonth) {
+  if (typeof actualCad !== 'number') return null;
+  const { from, to } = fiscalRange(fy, startMonth);
+  const total = daysBetween(from, to) + 1;
+  if (today >= to) return { complete: true, elapsedDays: total, totalDays: total, projection: actualCad, perDay: actualCad / total };
+  const elapsed = daysBetween(from, today) + 1;
+  return { complete: false, elapsedDays: elapsed, totalDays: total, projection: actualCad / elapsed * total, perDay: actualCad / elapsed };
+}
+
+/** Months whose spend is more than ±ratio from the average of the three complete months before them. */
+export function anomalies(series, ratio = THRESHOLDS.anomalyRatio) {
+  const out = [];
+  series.forEach((point, i) => {
+    if (point.cad === null || point.partial) return;
+    const window = series.slice(Math.max(0, i - 3), i).filter(p => p.cad !== null && !p.partial);
+    if (window.length < 3) return;
+    const avg = window.reduce((s, p) => s + p.cad, 0) / window.length;
+    if (!avg) return;
+    const change = (point.cad - avg) / Math.abs(avg);
+    if (Math.abs(change) > ratio) out.push({ month: point.month, cad: point.cad, average: avg, change });
+  });
+  return out;
+}
+
+/** Bills with the same vendor, date, currency and amount on different transactions. */
+export function possibleDuplicates(rows, vendors) {
+  const groups = new Map();
+  for (const row of rows) {
+    if (!/^vendor(bill|credit)$/.test(row.recordType ?? '')) continue;
+    const vendor = vendorOf(row, vendors).name;
+    if (!vendor) continue;
+    const key = [vendor, row.tranDate, row.baseCurrency, Math.round(row.amount * 100)].join('|');
+    const group = groups.get(key) ?? { vendor, tranDate: row.tranDate, amount: row.amount, baseCurrency: row.baseCurrency, transactions: new Set(), rows: [] };
+    group.transactions.add(row.transactionId);
+    group.rows.push(row);
+    groups.set(key, group);
+  }
+  return [...groups.values()].filter(g => g.transactions.size > 1).map(g => ({ ...g, transactions: [...g.transactions] }));
+}
+
+/** Open purchase-order lines on IT accounts. Only lines pending receipt are a determinable commitment. */
+export function commitments(poRows, filters, vendors, mapping = IT_MAPPING) {
+  const out = { pendingReceipt: { cad: 0, lines: 0, missingCad: 0, pos: new Set(), rows: [] }, partial: { cad: 0, lines: 0, missingCad: 0, pos: new Set(), rows: [] }, pendingApproval: { cad: 0, lines: 0, missingCad: 0, pos: new Set(), rows: [] } };
+  for (const row of applyFilters(poRows, filters, vendors, mapping)) {
+    if (row.recordType !== 'purchaseorder' || !itAccount(row, mapping) || row.isClosed === true) continue;
+    const bucket = out[poState(row.status)];
+    if (!bucket) continue;
+    const cad = itCad(row);
+    bucket.lines += 1;
+    bucket.pos.add(row.transactionId);
+    bucket.rows.push(row);
+    if (cad === null) bucket.missingCad += 1; else bucket.cad += cad;
+  }
+  for (const b of Object.values(out)) b.pos = b.pos.size;
+  return out;
+}
+
+/** CAD by row key × month. Null marks a month that is not (fully) loaded, as distinct from zero spend. */
+export function heatmap(rows, months, rowKey, loadedMonths, order = null) {
+  const cells = new Map();
+  for (const row of rows) {
+    const cad = itCad(row);
+    if (cad === null) continue;
+    const key = rowKey(row);
+    const month = monthOf(row.tranDate);
+    if (!months.includes(month)) continue;
+    const values = cells.get(key) ?? new Map();
+    values.set(month, (values.get(month) ?? 0) + cad);
+    cells.set(key, values);
+  }
+  const keys = order ? order.filter(k => cells.has(k)) : [...cells.keys()].sort();
+  const out = keys.map(key => ({ key, values: months.map(m => (loadedMonths.has(m) ? (cells.get(key)?.get(m) ?? 0) : null)) }));
+  const max = Math.max(0, ...out.flatMap(r => r.values.filter(v => v !== null)));
+  return { rows: out, months, max };
+}
+
+// ---------- the dashboard view ----------
+/**
+ * input: { rows, priorRows, poRows, vendors: Map, filters, fy, period, today, startMonth, mapping,
+ *          load: { current: chunks[], prior: chunks[], po: {done,total,loaded}, vendors: {requested,resolved,done},
+ *                  requests, retries, failures, firstFetchedAt, lastFetchedAt }, sources: { budget } }
+ */
+export function buildItView(input) {
+  const {
+    rows = [], priorRows = [], poRows = [], vendors = new Map(), filters = {}, fy, period = 'ytd', today,
+    startMonth = FISCAL.startMonth, mapping = IT_MAPPING, load = {}, sources = {}
+  } = input;
+  const range = periodRange(fy, period, today, startMonth);
+  const prior = priorRange(range);
+  const fyMonths = fiscalMonths(fy, startMonth);
+  const currentChunks = load.current ?? [];
+  const priorChunks = load.prior ?? [];
+  const doneMonths = new Set(currentChunks.filter(c => c.done).map(c => c.month));
+  const priorDone = new Set(priorChunks.filter(c => c.done).map(c => c.month));
+  const monthToDate = monthOf(today);
+
+  const scoped = applyFilters(rows, filters, vendors, mapping);
+  const inPeriod = scoped.filter(r => inRange(r, range));
+  const actualRows = inPeriod.filter(r => isItActual(r, mapping));
+  const actual = summarize(actualRows, vendors, mapping);
+  const fyActualRows = scoped.filter(r => isItActual(r, mapping));
+
+  // Prior-year comparison: unavailable before the data start, pending until those months are loaded.
+  const priorScoped = applyFilters(priorRows, filters, vendors, mapping).filter(r => isItActual(r, mapping));
+  const priorLoaded = prior.months.every(m => priorDone.has(m));
+  let priorState = 'available';
+  if (!prior.available) priorState = 'unavailable';
+  else if (!priorLoaded) priorState = 'loading';
+  const priorSummary = priorState === 'available' ? summarize(priorScoped.filter(r => inRange(r, prior)), vendors, mapping) : null;
+  const change = priorSummary && typeof actual.cad === 'number' && priorSummary.cad ? (actual.cad - priorSummary.cad) / Math.abs(priorSummary.cad) : null;
+
+  // Monthly series across the fiscal year (current and prior), flagged partial or out of period.
+  const fyByMonth = summarize(fyActualRows, vendors, mapping).byMonth;
+  const priorByMonth = summarize(priorScoped, vendors, mapping).byMonth;
+  const series = fyMonths.map(month => {
+    const priorMonth = addMonths(month, -12);
+    const loaded = doneMonths.has(month);
+    const future = month + '-01' > today;
+    return {
+      month,
+      cad: future ? null : loaded || fyByMonth.has(month) ? (fyByMonth.get(month)?.cad ?? 0) : null,
+      lines: fyByMonth.get(month)?.lines ?? 0,
+      prior: priorDone.has(priorMonth) ? (priorByMonth.get(priorMonth)?.cad ?? 0) : null,
+      partial: !future && (!loaded || month === monthToDate),
+      monthToDate: month === monthToDate,
+      future,
+      inPeriod: range.months.includes(month)
+    };
+  });
+  let running = 0, priorRunning = 0;
+  for (const p of series) {
+    p.cumulative = p.cad === null ? null : (running += p.cad);
+    p.priorCumulative = p.prior === null ? null : (priorRunning += p.prior);
+  }
+  const fyActual = series.every(p => p.future || p.cad !== null) ? series.reduce((s, p) => s + (p.cad ?? 0), 0) : null;
+  const projection = range.period === 'ytd' || range.period === 'full' ? runRate(fyActual, fy, today, startMonth) : null;
+
+  const commit = commitments(poRows, filters, vendors, mapping);
+  const notPosted = inPeriod.filter(r => itAccount(r, mapping) && !isItActual(r, mapping) && r.recordType !== 'purchaseorder' && !isBudgetEntry(r));
+  const pendingRows = notPosted.filter(r => stageOf(r) === 'pending');
+  const loadComplete = currentChunks.length > 0 && currentChunks.every(c => c.done);
+  const heatMonths = fyMonths.filter(m => m + '-01' <= today);
+  const heat = heatmap(fyActualRows, heatMonths, r => itAccount(r, mapping).category, doneMonths, mapping.accounts.map(a => a.category));
+  const heatAccount = heatmap(fyActualRows, heatMonths, r => itAccount(r, mapping).number, doneMonths, mapping.accounts.map(a => a.number));
+
+  const view = {
+    range, prior: { ...prior, state: priorState, summary: priorSummary }, fy, today, filters, mapping,
+    inPeriod, actualRows, actual, change, series, projection, fyActual,
+    pareto: pareto(actual.vendors),
+    commitments: commit,
+    notPosted: { rows: notPosted, pending: summarize(pendingRows, vendors, mapping), byStage: countBy(notPosted, stageOf) },
+    heat, heatAccount, anomalies: anomalies(series.map(p => ({ ...p, partial: p.partial || p.future }))),
+    duplicates: possibleDuplicates(actualRows, vendors),
+    budgetEntries: budgetEntries(scoped, mapping),
+    loadComplete, load, sources
+  };
+  view.kpis = kpis(view);
+  view.health = dataHealth(view, { rows: scoped, actualRows: fyActualRows, poRows, vendors, mapping });
+  view.alerts = alerts(view);
+  view.summary = executiveSummary(view);
+  return view;
+}
+
+function countBy(rows, fn) {
+  const out = {};
+  for (const row of rows) { const k = fn(row); out[k] = (out[k] ?? 0) + 1; }
+  return out;
+}
+
+/** Budget transactions on IT accounts in the loaded fiscal year, one entry per transaction. Never summed across
+ *  transactions: they can be alternative versions, and only approved ones could stand for an approved budget. */
+export function budgetEntries(rows, mapping = IT_MAPPING) {
+  const byTx = new Map();
+  for (const row of rows) {
+    if (!isBudgetEntry(row) || !itAccount(row, mapping)) continue;
+    const e = byTx.get(row.transactionId) ?? { transactionId: row.transactionId, tranId: row.tranId, tranDate: row.tranDate, postingPeriod: row.postingPeriod,
+      status: row.status, lines: 0, cad: 0, missingCad: 0, subsidiaries: new Set(), rows: [] };
+    e.lines += 1;
+    const cad = itCad(row);
+    if (cad === null) e.missingCad += 1; else e.cad += cad;
+    e.subsidiaries.add(row.subsidiary ?? 'Unassigned');
+    e.rows.push(row);
+    byTx.set(row.transactionId, e);
+  }
+  const list = [...byTx.values()].map(e => ({ ...e, subsidiaries: [...e.subsidiaries], approved: /approved/i.test(e.status ?? '') && !/pending/i.test(e.status ?? '') }))
+    .sort((a, b) => String(b.tranDate).localeCompare(String(a.tranDate)));
+  return { list, lines: list.reduce((n, e) => n + e.lines, 0), approved: list.filter(e => e.approved).length, pending: list.filter(e => !e.approved).length };
+}
+
+// ---------- KPIs ----------
+function kpis(view) {
+  const { actual, change, commitments: c, projection, prior, range } = view;
+  const priorLabel = prior.state === 'available' ? `vs same period last year (${formatCad(prior.summary.cad, { compact: true })})`
+    : prior.state === 'loading' ? 'Prior-year comparison loading…' : 'Prior year: N/A before data start';
+  return [
+    {
+      id: 'budget', label: 'Approved Budget', icon: 'budget', value: BUDGET_NA,
+      note: BUDGET_NA.reason + (view.budgetEntries.list.length ? ` The transaction feed holds ${view.budgetEntries.list.length} IT budget transaction${view.budgetEntries.list.length === 1 ? '' : 's'}, ${view.budgetEntries.approved ? `${view.budgetEntries.approved} approved` : 'none approved'}.` : ''),
+      formula: 'Σ approved IT budget for the fiscal year (by IT account or cost centre).'
+    },
+    {
+      id: 'actual', label: 'Actual Expenditure', icon: 'actual', value: actual.cad, change, changeLabel: priorLabel,
+      note: `${actual.lines.toLocaleString()} posted GL lines · ${range.label}`,
+      formula: 'Σ CAD equivalent of posted, non-voided GL lines on mapped IT accounts dated in the period. Purchase orders and unapproved documents do not post and are excluded.'
+    },
+    {
+      id: 'commitments', label: 'Commitments', icon: 'commit', value: c.pendingReceipt.lines || c.partial.lines ? c.pendingReceipt.cad : 0,
+      note: `${c.pendingReceipt.lines} open PO line${c.pendingReceipt.lines === 1 ? '' : 's'} pending receipt` + (c.partial.lines ? ` · ${c.partial.lines} partially received not included` : ''),
+      partial: c.partial.lines > 0,
+      formula: 'Σ CAD equivalent of open (not closed) IT purchase-order lines whose PO is pending receipt. Partially received POs are excluded because the middleware does not provide received or billed quantities.'
+    },
+    { id: 'remaining', label: 'Remaining Budget', icon: 'remaining', value: BUDGET_NA, formula: 'Approved budget − actual expenditure − commitments.' },
+    { id: 'utilization', label: 'Budget Utilization', icon: 'gauge', value: BUDGET_NA, formula: '(Actual expenditure + commitments) ÷ approved budget.' },
+    {
+      id: 'forecast', label: 'Forecast (Year-End)', icon: 'forecast', value: FORECAST_NA,
+      secondary: projection && !projection.complete ? { label: 'Run-rate projection', value: projection.projection } : null,
+      formula: 'Approved year-end forecast. The run-rate projection shown beneath is arithmetic only: fiscal-year actual ÷ days elapsed × days in the fiscal year.'
+    },
+    { id: 'variance', label: 'Variance (Budget − Forecast)', icon: 'variance', value: BUDGET_NA, formula: 'Approved budget − year-end forecast.' }
+  ];
+}
+
+// ---------- alerts ----------
+const SEVERITY = { critical: 0, warning: 1, info: 2, ok: 3 };
+export const RULES = Object.freeze([
+  { id: 'overBudget', label: 'IT budget line over 100% utilized', needs: 'budget' },
+  { id: 'nearBudget', label: 'IT budget line at 90–99% utilization', needs: 'budget' },
+  { id: 'missingBudget', label: 'IT account without an approved budget', needs: 'budget' },
+  { id: 'costCentre', label: 'IT transaction without a cost centre', needs: 'costCentre' },
+  { id: 'load', label: 'Data not fully loaded for the period' },
+  { id: 'mapping', label: 'Mapped account no longer under the IT parent account' },
+  { id: 'yoy', label: `Spend changed ±${THRESHOLDS.yoyChange * 100}% or more on the same period last year` },
+  { id: 'anomaly', label: `Month more than ±${THRESHOLDS.anomalyRatio * 100}% from its trailing 3-month average` },
+  { id: 'vendor', label: `One vendor with ${THRESHOLDS.vendorShare * 100}% or more of IT spend` },
+  { id: 'duplicate', label: 'Possible duplicate bills (same vendor, date and amount)' },
+  { id: 'pending', label: 'IT documents pending approval (not yet posted)' },
+  { id: 'missingCad', label: 'IT lines without a CAD equivalent' },
+  { id: 'cadSign', label: 'Middleware CAD equivalent with the opposite sign to the ledger amount' },
+  { id: 'vendorUnresolved', label: 'Bill lines whose vendor could not be resolved' },
+  { id: 'large', label: `Single IT posting of ${formatCad(THRESHOLDS.largeCad)} or more` },
+  { id: 'stale', label: `Newest modification older than ${THRESHOLDS.staleHours} hours` },
+  { id: 'partialPo', label: 'Partially received IT purchase orders (outstanding amount unknown)' }
+]);
+
+function alerts(view) {
+  const out = [];
+  const { actual, health, load } = view;
+  const keys = rows => rows.map(r => r.lineKey);
+  const push = (rule, severity, title, detail, lineKeys = []) => out.push({ rule, severity, title, detail, lineKeys });
+  if (!view.loadComplete) push('load', 'critical', 'Figures are partial', `${health.completeness.loadedMonths} of ${health.completeness.months} months loaded for the fiscal year. Use “Load more” to complete them.`);
+  if (health.mapping.mismatched.length) push('mapping', 'critical', `${health.mapping.mismatched.length} line(s) on mapped accounts outside the IT parent`, 'The chart of accounts may have changed. Review the IT mapping.', keys(health.mapping.mismatched));
+  if (view.duplicates.length) push('duplicate', 'warning', `${view.duplicates.length} possible duplicate bill group${view.duplicates.length === 1 ? '' : 's'}`, 'Same vendor, date, currency and amount on different bills.', view.duplicates.flatMap(g => keys(g.rows)));
+  if (view.change !== null && Math.abs(view.change) >= THRESHOLDS.yoyChange) push('yoy', 'warning', `IT spend ${view.change > 0 ? 'up' : 'down'} ${Math.round(Math.abs(view.change) * 100)}% on last year`, `${formatCad(view.prior.summary.cad, { compact: true })} → ${formatCad(actual.cad, { compact: true })} for the same period.`);
+  for (const a of view.anomalies.filter(x => view.range.months.includes(x.month))) {
+    push('anomaly', 'warning', `${monthLabel(a.month)} spend ${a.change > 0 ? 'above' : 'below'} trend by ${Math.round(Math.abs(a.change) * 100)}%`, `${formatCad(a.cad, { compact: true })} against a 3-month average of ${formatCad(a.average, { compact: true })}.`);
+  }
+  const topVendor = view.pareto.items[0];
+  if (topVendor && topVendor.share >= THRESHOLDS.vendorShare) push('vendor', 'warning', `Vendor concentration: ${Math.round(topVendor.share * 100)}% with ${topVendor.label}`, `${formatCad(topVendor.cad, { compact: true })} of ${formatCad(view.pareto.total, { compact: true })} vendor-attributed IT spend.`);
+  const pending = view.notPosted.pending;
+  if (pending.lines) {
+    const aged = pending.lines && view.notPosted.rows.filter(r => stageOf(r) === 'pending' && daysBetween(r.tranDate, view.today) > THRESHOLDS.pendingAgeDays);
+    push('pending', aged.length ? 'warning' : 'info', `${pending.lines} IT line${pending.lines === 1 ? '' : 's'} pending approval`, `${formatCad(pending.cad, { compact: true })} not yet posted${aged.length ? `; ${aged.length} older than ${THRESHOLDS.pendingAgeDays} days` : ''}.`, keys(view.notPosted.rows.filter(r => stageOf(r) === 'pending')));
+  }
+  if (actual.missingCad) push('missingCad', 'warning', `${actual.missingCad} IT line${actual.missingCad === 1 ? '' : 's'} without a CAD equivalent`, 'Reported in base currency only and excluded from CAD totals.', keys(view.actualRows.filter(r => itCad(r) === null)));
+  const signed = health.cad.signCorrected.filter(r => inRange(r, view.range));
+  if (signed.length) push('cadSign', 'info', `CAD sign taken from the ledger on ${signed.length} line${signed.length === 1 ? '' : 's'}`, 'The middleware cadAmount is unsigned on these journal credit lines; the dashboard uses its magnitude with the sign of debit − credit.', keys(signed));
+  if (health.vendors.unresolved) push('vendorUnresolved', 'info', `${health.vendors.unresolved} bill line${health.vendors.unresolved === 1 ? '' : 's'} with an unresolved vendor`, 'Vendor lookup did not return an entity for these transactions.');
+  if (actual.large.length) push('large', 'info', `${actual.large.length} IT posting${actual.large.length === 1 ? '' : 's'} of ${formatCad(THRESHOLDS.largeCad, { compact: true })} or more`, `Largest: ${actual.large[0].tranId ?? '—'} · ${formatCad(itCad(actual.large[0]), { compact: true })}.`, keys(actual.large));
+  if (view.commitments.partial.lines) push('partialPo', 'info', `${view.commitments.partial.lines} partially received IT PO line${view.commitments.partial.lines === 1 ? '' : 's'}`, `Gross ${formatCad(view.commitments.partial.cad, { compact: true })}; the outstanding part cannot be determined from the middleware.`);
+  if (health.freshness.ageHours !== null && health.freshness.ageHours > THRESHOLDS.staleHours) push('stale', 'warning', 'Source data may be stale', `Newest modification in the loaded lines is about ${Math.round(health.freshness.ageHours)} hours old.`);
+  push('costCentre', 'info', 'Cost-centre rules unavailable', COST_CENTRE_NA.reason);
+  push('overBudget', 'info', 'Budget-based alerts unavailable', BUDGET_NA.reason + ' ' + BUDGET_NA.needs);
+  return out.sort((a, b) => SEVERITY[a.severity] - SEVERITY[b.severity]);
+}
+
+// ---------- data health ----------
+function dataHealth(view, { rows, actualRows, poRows, vendors, mapping }) {
+  const itRows = rows.filter(r => itAccount(r, mapping));
+  const mismatched = itRows.filter(r => r.accountName && !underItParent(r, mapping));
+  const populated = field => ({ populated: itRows.filter(r => r[field] !== null && r[field] !== undefined && r[field] !== '').length, total: itRows.length });
+  const billLines = actualRows.filter(r => /^vendor(bill|credit)$/.test(r.recordType ?? ''));
+  const unresolved = billLines.filter(r => !vendorOf(r, vendors).name).length;
+  const cur = view.load.current ?? [], pri = view.load.prior ?? [];
+  const chainRows = [...cur, ...pri].map(c => ({ set: c.set, month: c.month, reported: Number.isFinite(c.total) ? c.total : null, loaded: c.loaded ?? 0, done: Boolean(c.done) }));
+  const reconciled = chainRows.filter(c => c.done && c.reported !== null);
+  const ledgerChecked = itRows.filter(r => r.ledgerCheck !== null && r.ledgerCheck !== undefined);
+  const newest = rows.reduce((max, r) => (r.lastModifiedDate && r.lastModifiedDate > max ? r.lastModifiedDate : max), '');
+  const fetchedAt = view.load.lastFetchedAt ?? null;
+  const ageHours = newest && fetchedAt ? (Date.parse(fetchedAt) - Date.parse(newest.replace(' ', 'T') + 'Z')) / 3_600_000 : null;
+  const withCad = actualRows.filter(r => itCad(r) !== null).length;
+  const signCorrected = actualRows.filter(cadSignCorrected);
+  return {
+    mapping: {
+      accounts: mapping.accounts.length, basis: mapping.basis, status: mapping.status, version: mapping.version,
+      lines: itRows.length, verified: itRows.length - mismatched.length, mismatched,
+      coverage: itRows.length ? (itRows.length - mismatched.length) / itRows.length : null
+    },
+    fields: {
+      costCentre: populated('costCentre'), expenseCategory: populated('expenseCategory'), project: populated('project'),
+      region: populated('region'), location: populated('location')
+    },
+    cad: { lines: actualRows.length, withCad, coverage: actualRows.length ? withCad / actualRows.length : null, signCorrected },
+    vendors: { billLines: billLines.length, unresolved, coverage: billLines.length ? (billLines.length - unresolved) / billLines.length : null, ...(view.load.vendors ?? {}) },
+    reconciliation: {
+      chains: chainRows,
+      difference: reconciled.reduce((s, c) => s + (c.loaded - c.reported), 0),
+      checkedChains: reconciled.length,
+      ledger: { checked: ledgerChecked.length, failed: ledgerChecked.filter(r => r.ledgerCheck === false).length },
+      financeControl: na('No finance control total is available to reconcile against.', 'Provide the IT GL control total from Finance (trial balance by account).')
+    },
+    completeness: {
+      months: cur.length, loadedMonths: cur.filter(c => c.done).length,
+      priorMonths: pri.length, priorLoaded: pri.filter(c => c.done).length,
+      po: view.load.po ?? null
+    },
+    freshness: { fetchedAt, firstFetchedAt: view.load.firstFetchedAt ?? null, newestModified: newest || null, ageHours },
+    budget: view.sources.budget ?? null,
+    requests: { count: view.load.requests ?? 0, retries: view.load.retries ?? 0, failures: view.load.failures ?? 0 }
+  };
+}
+
+// ---------- executive summary ----------
+function executiveSummary(view) {
+  const { actual, range, fy, prior, change, commitments: c, projection } = view;
+  if (actual.cad === null) return { headline: 'No posted IT expenditure in the selected scope.', points: [] };
+  const points = [];
+  const priorText = prior.state === 'available'
+    ? `, ${change === null ? 'with no spend' : `${change >= 0 ? 'up' : 'down'} ${Math.round(Math.abs(change) * 100)}%`} on the same period last year (${formatCad(prior.summary.cad, { compact: true })})`
+    : '';
+  const headline = `IT spend is ${formatCad(actual.cad, { compact: true })} for ${fyLabel(fy)} ${range.label.toLowerCase()}${priorText}.`;
+  points.push('Budget, utilization and remaining budget are N/A: the dashboard key is not authorized for middleware budget data (budget:read).');
+  const topCategory = [...actual.categories].sort((a, b) => b.cad - a.cad)[0];
+  if (topCategory) points.push(`Largest IT category: ${topCategory.label}, ${formatCad(topCategory.cad, { compact: true })} (${Math.round(topCategory.share * 100)}%).`);
+  const top = view.pareto.items[0];
+  if (top) points.push(`Top vendor: ${top.label} (${Math.round(top.share * 100)}% of vendor-attributed spend). ${view.pareto.toEighty ? `${view.pareto.toEighty} vendors make up 80% of vendor-attributed spend.` : ''}`.trim());
+  points.push(`Open commitments: ${formatCad(c.pendingReceipt.cad, { compact: true })} on ${c.pendingReceipt.lines} IT PO line${c.pendingReceipt.lines === 1 ? '' : 's'} pending receipt${c.partial.lines ? `; ${c.partial.lines} partially received line${c.partial.lines === 1 ? '' : 's'} cannot be quantified` : ''}.`);
+  if (projection && !projection.complete) points.push(`Run-rate projection (arithmetic, not a forecast): ${formatCad(projection.projection, { compact: true })} for the full fiscal year.`);
+  if (!view.loadComplete) points.push('Figures are partial until every month has loaded.');
+  return { headline, points };
+}
+
+// ---------- transaction explorer ----------
+const SORTERS = {
+  tranDate: r => r.tranDate ?? '',
+  postingPeriod: r => r.tranDate ?? '',
+  tranId: r => r.tranId ?? '',
+  vendor: (r, v) => (vendorOf(r, v).name ?? '~').toLowerCase(),
+  category: (r, v, m) => itAccount(r, m)?.category ?? '~',
+  account: r => r.accountNumber ?? '',
+  project: r => r.project ?? '~',
+  subsidiary: r => r.subsidiary ?? '',
+  amount: r => r.amount ?? -Infinity,
+  cad: r => itCad(r) ?? -Infinity,
+  stage: r => stageOf(r)
+};
+export function queryLedger(rows, { stage = 'all', sort = 'tranDate', dir = 'desc', page = 0, pageSize = 50, vendors, lineKeys = null, mapping = IT_MAPPING } = {}) {
+  let list = lineKeys ? rows.filter(r => lineKeys.has(r.lineKey)) : rows;
+  if (stage === 'posted') list = list.filter(r => isItActual(r, mapping));
+  else if (stage === 'notposted') list = list.filter(r => !isItActual(r, mapping) && r.recordType !== 'purchaseorder' && !isBudgetEntry(r));
+  else if (stage === 'budget') list = list.filter(isBudgetEntry);
+  else if (stage === 'po') list = list.filter(r => r.recordType === 'purchaseorder');
+  const key = SORTERS[sort] ?? SORTERS.tranDate;
+  const sign = dir === 'asc' ? 1 : -1;
+  const sorted = list.map(r => [key(r, vendors, mapping), r]).sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0) * sign || String(a[1].lineKey).localeCompare(String(b[1].lineKey))).map(x => x[1]);
+  const pages = Math.max(1, Math.ceil(sorted.length / pageSize));
+  const current = Math.min(Math.max(0, page), pages - 1);
+  return { total: sorted.length, page: current, pages, rows: sorted.slice(current * pageSize, (current + 1) * pageSize), all: sorted };
+}
+
+// ---------- export ----------
+/** CSV with quoting and spreadsheet-formula protection for text cells. */
+export function toCsv(headers, rows) {
+  const cell = value => {
+    if (value === null || value === undefined) return '';
+    if (typeof value === 'number') return Number.isFinite(value) ? String(value) : '';
+    let text = String(value);
+    if (/^[=+\-@\t\r]/.test(text)) text = "'" + text;
+    return /[",\r\n]/.test(text) ? '"' + text.replace(/"/g, '""') + '"' : text;
+  };
+  return [headers, ...rows].map(r => r.map(cell).join(',')).join('\r\n');
+}

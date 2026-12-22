@@ -7,11 +7,15 @@ import { readFile } from 'node:fs/promises';
 import { pathToFileURL } from 'node:url';
 import { LINES_PATH, MiddlewareError, middlewareGet, readMiddlewareConfig } from '../lib/middleware-client.mjs';
 
-const PAGE_LIMITS = new Set([10, 25, 50, 100]); // per middleware request; the browser pages with `cursor`
+const PAGE_LIMITS = new Set([10, 25, 50, 100, 250, 500]); // per middleware request; the browser pages with `cursor`
 const DEFAULT_PAGE_LIMIT = 100;
 const RECORD_TYPE_PATTERN = /^[a-z]{1,40}$/; // NetSuite record types, e.g. vendorbill
 const DATE_PATTERN = /^\d{4}-\d{2}-\d{2}$/;
 const CURSOR_PATTERN = /^[A-Za-z0-9+/_=-]{1,512}$/; // opaque meta.nextCursor from the middleware
+const ACCOUNT_LIST_PATTERN = /^\d{3,8}(,\d{3,8}){0,29}$/; // GL account numbers, comma separated (confirmed filter)
+const TRANSACTION_LIST_PATTERN = /^\d{1,12}(,\d{1,12}){0,99}$/; // NetSuite internal ids, comma separated
+const TRANSACTIONS_PATH = '/api/v1/transactions';
+const BUDGET_PATH = '/api/v1/budget';
 
 function isCalendarDate(value) {
   if (!DATE_PATTERN.test(value)) return false;
@@ -43,15 +47,36 @@ export function parseLinesQuery(searchParams) {
     if (!CURSOR_PATTERN.test(cursor)) return { error: 'Invalid cursor.' };
     params.cursor = cursor;
   }
+  const accountNumber = searchParams.get('accountNumber');
+  if (accountNumber) {
+    if (!ACCOUNT_LIST_PATTERN.test(accountNumber)) return { error: 'accountNumber must be one or more GL account numbers, comma separated.' };
+    params.accountNumber = accountNumber;
+  }
   return { params };
+}
+
+// Transaction headers, used only to attribute a vendor (entity) to bill and PO lines.
+export function parseTransactionsQuery(searchParams) {
+  const ids = searchParams.get('transactionId');
+  if (!ids || !TRANSACTION_LIST_PATTERN.test(ids)) return { error: 'transactionId must be 1 to 100 NetSuite internal ids, comma separated.' };
+  return { params: { limit: 100, transactionId: ids } };
 }
 
 const STATIC_FILES = {
   '/': { file: new URL('../public/index.html', import.meta.url), type: 'text/html; charset=utf-8' },
   '/app.js': { file: new URL('../public/app.js', import.meta.url), type: 'text/javascript; charset=utf-8' },
   '/analytics.mjs': { file: new URL('../public/analytics.mjs', import.meta.url), type: 'text/javascript; charset=utf-8' },
-  '/executive.mjs': { file: new URL('../public/executive.mjs', import.meta.url), type: 'text/javascript; charset=utf-8' }
+  '/executive.mjs': { file: new URL('../public/executive.mjs', import.meta.url), type: 'text/javascript; charset=utf-8' },
+  // NI-MIT IT Budget & Transaction Dashboard
+  '/it': { file: new URL('../public/it/index.html', import.meta.url), type: 'text/html; charset=utf-8' },
+  '/it/': { file: new URL('../public/it/index.html', import.meta.url), type: 'text/html; charset=utf-8' },
+  ...Object.fromEntries(['app', 'model', 'mapping', 'charts', 'ui', 'views'].map(name => [
+    `/it/${name}.mjs`, { file: new URL(`../public/it/${name}.mjs`, import.meta.url), type: 'text/javascript; charset=utf-8' }
+  ]))
 };
+
+// Segment values such as "----" mean "none" in the source.
+const segment = value => (typeof value?.name === 'string' && !/^-+$/.test(value.name.trim()) ? value.name : null);
 
 // Only fields confirmed on real /api/v1/transactions/lines records are exposed.
 // `amount` is signed, in the subsidiary's baseCurrency; `foreignAmount` is in currency.
@@ -81,8 +106,48 @@ export function toDashboardRow(line) {
     isTaxLine: line.isTaxLine ?? null,
     isSummaryLine: line.isSummaryLine ?? null,
     voided: line.voided ?? null,
-    glPosting: line.glPosting ?? null
+    glPosting: line.glPosting ?? null,
+    isClosed: line.isClosed ?? null,
+    project: segment(line.project),
+    region: segment(line.region),
+    location: segment(line.location),
+    lastModifiedDate: typeof line.lastModifiedDate === 'string' ? line.lastModifiedDate : null,
+    // Ledger integrity, computed here so raw debit/credit/glAmount never leave the server:
+    // a posting line's amount equals its GL amount and its debit minus credit.
+    ledgerCheck: line.glPosting === true && typeof line.amount === 'number'
+      ? line.amount === line.glAmount && Math.abs((line.debit ?? 0) - (line.credit ?? 0) - line.amount) < 0.005
+      : null
   };
+}
+
+export function toTransactionHeader(header) {
+  return {
+    transactionId: header.transactionId ?? null,
+    tranId: header.tranId ?? null,
+    recordType: header.recordType ?? null,
+    tranDate: header.tranDate ?? null,
+    status: header.status?.name ?? null,
+    approvalStatus: header.approvalStatus?.name ?? null,
+    entity: header.entity?.name ?? null,
+    isReversal: header.isReversal ?? null
+  };
+}
+
+// Reports whether a middleware source can be read with this key. Status only: no data is returned.
+async function checkSource(config, path, fetchFn) {
+  const checkedAt = new Date().toISOString();
+  try {
+    const { httpStatus } = await middlewareGet(config, path, { limit: 1 }, fetchFn);
+    console.log(`GET ${path} -> HTTP ${httpStatus} (availability check)`);
+    return { path, available: true, httpStatus, checkedAt, reason: 'Readable with this key; dashboard integration is pending confirmation of its fields.' };
+  } catch (error) {
+    const httpStatus = error?.httpStatus ?? null;
+    console.log(`GET ${path} -> ${error?.code ?? 'ERROR'} (availability check)`);
+    const reason = httpStatus === 403 ? 'Not authorized for this API key (requires the budget:read scope).'
+      : httpStatus === 404 ? 'Endpoint not found on the middleware.'
+        : 'Unavailable: ' + (error?.code ?? 'request failed') + '.';
+    return { path, available: false, httpStatus, checkedAt, reason };
+  }
 }
 
 function digest(value) {
@@ -122,9 +187,37 @@ export function createDashboardHandler(env, { fetchFn = fetch, readStatic = file
     const asset = STATIC_FILES[url.pathname];
     if (asset) return send(res, 200, await readStatic(asset.file), { 'Content-Type': asset.type });
 
-    if (url.pathname !== '/api/lines') return send(res, 404, { error: 'Not found.' });
+    if (!['/api/lines', '/api/transactions', '/api/sources', '/api/meta'].includes(url.pathname)) return send(res, 404, { error: 'Not found.' });
     if (!isAuthorized(req, expectedTokenDigest)) {
       return send(res, 401, { error: 'Unauthorized.' }, { 'WWW-Authenticate': 'Bearer' });
+    }
+
+    if (url.pathname === '/api/meta') {
+      return send(res, 200, {
+        readOnly: true,
+        environment: env.CODESPACE_NAME ? 'GitHub Codespaces (private preview)' : 'Local server',
+        user: env.GITHUB_USER || null,
+        serverTime: new Date().toISOString()
+      });
+    }
+    if (url.pathname === '/api/sources') {
+      return send(res, 200, { budget: await checkSource(config, BUDGET_PATH, fetchFn) });
+    }
+    if (url.pathname === '/api/transactions') {
+      const parsedIds = parseTransactionsQuery(url.searchParams);
+      if (parsedIds.error) return send(res, 400, { error: parsedIds.error });
+      try {
+        const fetchedAt = new Date().toISOString();
+        const { httpStatus, payload, totalMs } = await middlewareGet(config, TRANSACTIONS_PATH, parsedIds.params, fetchFn);
+        if (!Array.isArray(payload?.data)) return send(res, 502, { error: 'Unexpected middleware response shape.' });
+        const rows = payload.data.slice(0, 100).map(toTransactionHeader);
+        console.log(`GET ${TRANSACTIONS_PATH} -> HTTP ${httpStatus}, ${rows.length} headers, ${totalMs} ms`);
+        return send(res, 200, { rows, source: { method: 'GET', path: TRANSACTIONS_PATH, httpStatus, fetchedAt, middlewareMs: totalMs } });
+      } catch (error) {
+        const message = error instanceof MiddlewareError ? error.message : 'Middleware request failed.';
+        console.error('Middleware request failed: ' + (error instanceof MiddlewareError ? error.code : 'UNEXPECTED'));
+        return send(res, error?.code === 'NETWORK_TIMEOUT' ? 504 : 502, { error: message });
+      }
     }
 
     const parsed = parseLinesQuery(url.searchParams);
