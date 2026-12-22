@@ -50,3 +50,10 @@ test('403 does not expose response body or key', async () => {
 test('recognizes a plain array response', () => {
   assert.equal(summarizeShape([{ invoiceId: 123 }]).recordsInReturnedPage, 1);
 });
+
+test('timeout is reported as a network issue without leaking internals', async () => {
+  const timeout = new Error('internal secret hostname or token');
+  timeout.name = 'TimeoutError';
+  await assert.rejects(probeMiddleware(config, async () => { throw timeout; }),
+    error => error.message.includes('NETWORK_TIMEOUT') && !error.message.includes('internal secret'));
+});
