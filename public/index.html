@@ -1,64 +1,58 @@
 <!DOCTYPE html>
 <html lang="en">
 <head>
-  <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>NI IM/IT Finance Explorer</title>
-  <style>
-    :root { color-scheme: light dark; --line: #d0d4da; --muted: #5d6673; --neg: #b42318; --bg-alt: rgba(127,127,127,.06); }
-    @media (prefers-color-scheme: dark) { :root { --line: #3a3f47; --muted: #a3acb8; --neg: #ff8a80; } }
-    body { font: 14px/1.45 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; margin: 24px; }
-    h1 { font-size: 20px; margin: 0 0 4px; }
-    p.note { color: var(--muted); margin: 0 0 16px; max-width: 72ch; }
-    form { display: flex; flex-wrap: wrap; gap: 12px; align-items: end; margin-bottom: 12px; }
-    label { display: grid; gap: 4px; font-size: 12px; color: var(--muted); }
-    input, select, button { font: inherit; padding: 6px 8px; }
-    #status { min-height: 1.5em; color: var(--muted); margin: 8px 0; }
-    #status.error { color: var(--neg); }
-    .wrap { overflow-x: auto; border: 1px solid var(--line); border-radius: 6px; }
-    table { border-collapse: collapse; width: 100%; min-width: 1100px; }
-    th, td { padding: 6px 10px; border-bottom: 1px solid var(--line); text-align: left; vertical-align: top; white-space: nowrap; }
-    th { font-size: 12px; color: var(--muted); font-weight: 600; position: sticky; top: 0; background: Canvas; }
-    tbody tr:nth-child(even) { background: var(--bg-alt); }
-    td.num { text-align: right; font-variant-numeric: tabular-nums; }
-    td.num.neg { color: var(--neg); }
-    td.memo { white-space: normal; min-width: 220px; }
-  </style>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<title>NI-MIT | Finance Explorer</title>
+<style>
+:root{color-scheme:dark;--bg:#101a26;--surface:#182638;--surface2:#203247;--border:#344357;--muted:#b5c1d2;--text:#f5f8fc;--red:#c13b50;--reddeep:#9d2130;--blue:#6badd7;--green:#7dd3b0;--radius:14px}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--text);font:14px/1.5 system-ui,-apple-system,"Segoe UI",sans-serif}button,input,select{font:inherit}button{cursor:pointer}.shell{display:grid;grid-template-columns:230px minmax(0,1fr);min-height:100vh}
+aside{background:#121f2e;border-right:1px solid var(--border);padding:24px 15px}.brand{display:flex;align-items:center;gap:10px;padding:0 12px 28px;font-weight:800;font-size:17px}.brandmark{background:var(--reddeep);width:36px;height:36px;display:grid;place-items:center;border-radius:10px;font-size:13px}.navtag{color:var(--muted);font-size:11px;text-transform:uppercase;letter-spacing:.1em;margin:20px 12px 12px}.navitem{border-left:3px solid var(--red);background:rgba(157,33,48,.18);padding:12px;border-radius:6px;font-weight:650}.side-note{font-size:12px;color:var(--muted);line-height:1.65;padding:14px 12px;margin-top:30px;border-top:1px solid var(--border)}
+main{min-width:0;padding:24px clamp(16px,3vw,44px) 54px;max-width:1800px;width:100%;margin:auto}.top{display:flex;gap:16px;justify-content:space-between;align-items:start;flex-wrap:wrap;margin-bottom:23px}.eyebrow{text-transform:uppercase;letter-spacing:.11em;color:var(--red);font-size:11px;font-weight:800}.top h1{margin:4px 0;font-size:clamp(23px,2.2vw,32px);line-height:1.2}.sub{color:var(--muted);margin:6px 0 0}.liveflag{display:inline-flex;gap:7px;align-items:center;padding:7px 12px;background:#193f37;color:#b1ead1;border:1px solid #3c7265;border-radius:30px;font-weight:650;font-size:12px}
+.panel{background:var(--surface);border:1px solid var(--border);border-radius:var(--radius);padding:19px}.section-title{font-size:16px;margin:0;font-weight:720}.section-sub{font-size:12px;color:var(--muted);margin:5px 0 0}.toolbar{display:flex;flex-wrap:wrap;gap:11px;align-items:end;margin-bottom:22px}.toolbar label{display:grid;gap:5px;font-size:12px;color:var(--muted);font-weight:650}.toolbar input,.toolbar select{padding:10px 12px;color:var(--text);background:#101d2a;border:1px solid #46546a;border-radius:8px;min-height:41px;min-width:0}.toolbar .search{flex:1;min-width:190px}.toolbar .search input{width:100%}.toolbar button{padding:10px 18px;min-height:41px;background:var(--reddeep);border:1px solid var(--red);border-radius:8px;color:#fff;font-weight:730}.toolbar button:disabled{opacity:.6;cursor:wait}
+#status{min-height:21px;color:var(--muted);margin-bottom:16px}#status.error{color:#ffb4ad}.privacy{font-size:12px;color:var(--muted);margin:10px 0 0}
+.kpis{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:13px;margin:18px 0}.kpi{padding:18px;min-width:0}.kpi-label{font-size:12px;color:var(--muted);font-weight:650}.kpi-value{font-size:clamp(21px,2vw,29px);font-weight:800;margin:9px 0 3px;overflow-wrap:anywhere;font-variant-numeric:tabular-nums}.kpi-note{color:var(--muted);font-size:11px}.grid{display:grid;grid-template-columns:1fr 1fr;gap:15px;margin:17px 0}.chart-empty{color:var(--muted);font-size:13px;margin:18px 0}.barline{display:grid;grid-template-columns:minmax(0,135px) minmax(0,1fr) auto;align-items:center;gap:10px;margin:14px 0;font-size:12px}.barname{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:#dbe5f1}.track{height:10px;border-radius:8px;background:#344456;overflow:hidden}.bar{height:100%;border-radius:8px;background:linear-gradient(90deg,var(--reddeep),#e36f7d);min-width:2px}.bar.secondary{background:linear-gradient(90deg,#467da8,#77b8df)}.barvalue{font-variant-numeric:tabular-nums;color:#e5edf7;text-align:right;white-space:nowrap}.chart-caption{font-size:11px;color:var(--muted);margin-top:13px}
+.table-top{display:flex;justify-content:space-between;gap:10px;align-items:start;flex-wrap:wrap;margin-bottom:14px}.count{font-size:12px;color:var(--muted)}.table-scroll{overflow:auto;max-height:530px;border:1px solid var(--border);border-radius:10px}table{width:100%;border-collapse:collapse;min-width:1100px;font-size:12px}th,td{padding:12px;white-space:nowrap;text-align:left;border-bottom:1px solid var(--border)}th{position:sticky;top:0;background:var(--surface2);color:#d4e2f2;font-size:11px;z-index:1}tr:hover td{background:#25374a}.amount{text-align:right;font-variant-numeric:tabular-nums}.negative{color:#ffb0b0}.memo{white-space:normal;min-width:210px;max-width:320px}.label{display:inline-flex;align-items:center;border:1px solid #49576c;padding:3px 8px;border-radius:20px;font-size:11px;color:#cbd6e2}.foot{margin-top:18px;font-size:12px;color:var(--muted)}.controls-secondary{display:flex;gap:9px;flex-wrap:wrap;align-items:end;margin-bottom:12px}.controls-secondary label{display:grid;gap:5px;font-size:12px;color:var(--muted)}.controls-secondary input,.controls-secondary select{padding:9px;color:var(--text);background:#101d2a;border:1px solid #46546a;border-radius:8px}.controls-secondary input[type="date"]{max-width:160px}
+@media(max-width:1050px){.shell{grid-template-columns:1fr}aside{padding:10px 20px;display:flex;align-items:center;gap:20px}.brand{padding:0}.navtag,.side-note{display:none}.navitem{padding:8px 14px}.kpis{grid-template-columns:repeat(2,minmax(0,1fr))}}
+@media(max-width:700px){main{padding:20px 14px}.grid{grid-template-columns:1fr}.kpis{grid-template-columns:repeat(2,minmax(0,1fr))}.kpi{padding:13px}.kpi-value{font-size:21px}.toolbar{display:grid;grid-template-columns:1fr 1fr}.toolbar .search{grid-column:span 2}.toolbar label:first-child{grid-column:span 2}.toolbar button{grid-column:span 2}}
+@media(max-width:400px){.kpis{grid-template-columns:1fr}}
+</style>
 </head>
 <body>
-  <h1>IM/IT Finance Explorer</h1>
-  <p class="note">Read-only view of the first 10 lines returned live by the NI middleware
-    (<code>/api/v1/transactions/lines</code>). Nothing is stored. Amounts are signed:
-    expense lines are debits (+), bill header lines are payable credits (−).</p>
-
-  <form id="controls">
-    <label>Access token
-      <input id="token" type="password" autocomplete="off" required size="28">
-    </label>
-    <label>Record type
-      <select id="recordType">
-        <option value="vendorbill" selected>Vendor bills</option>
-        <option value="">All transaction lines</option>
-      </select>
-    </label>
-    <button type="submit">Load 10 lines</button>
-  </form>
-
-  <div id="status" role="status" aria-live="polite">Enter the access token and load.</div>
-
-  <div class="wrap">
-    <table>
-      <thead>
-        <tr>
-          <th>Date</th><th>Period</th><th>Transaction</th><th>Type</th><th>Status</th>
-          <th>Subsidiary</th><th>Account</th><th>Account type</th><th>Vendor / entity</th>
-          <th>Memo</th><th>Txn amount</th><th>Base amount</th>
-        </tr>
-      </thead>
-      <tbody id="rows"></tbody>
-    </table>
-  </div>
-
-  <script src="/app.js"></script>
+<div class="shell">
+<aside aria-label="Dashboard navigation"><div class="brand"><span class="brandmark">NI</span><span>NI-MIT</span></div><div><div class="navtag">Finance workspace</div><div class="navitem" aria-current="page">▦ &nbsp; Finance Explorer</div></div><p class="side-note">Read-only financial analysis. Information comes from the existing NI middleware. No records are stored.</p></aside>
+<main>
+  <header class="top"><div><span class="eyebrow">Financial intelligence</span><h1>Finance Explorer</h1><p class="sub">Actual middleware transactions · live read-only view</p></div><span class="liveflag">● Live API · no demo data</span></header>
+  <section class="panel" aria-label="Data connection and source">
+    <form class="toolbar" id="controls">
+      <label>Dashboard access token<input type="password" autocomplete="off" id="token" required placeholder="Private access token"></label>
+      <label>Source records<select id="recordType"><option selected value="vendorbill">Vendor bills</option><option value="">All transaction lines</option></select></label>
+      <label class="search">Search loaded records<input id="search" type="search" placeholder="Vendor, transaction, account, memo"></label>
+      <button id="load" type="submit">↻ Load live records</button>
+    </form>
+    <div id="status" role="status" aria-live="polite">Enter your dashboard access token and select “Load live records”.</div>
+    <p class="privacy">Financial records remain in browser memory only. The source fetch is limited to 10 transaction lines per request; additional filters below apply only to those loaded lines.</p>
+  </section>
+  <section class="kpis" aria-label="Current page summary">
+    <article class="panel kpi"><div class="kpi-label">Loaded transaction lines</div><div class="kpi-value" id="kpiLines">—</div><div class="kpi-note">Current page · after filters</div></article>
+    <article class="panel kpi"><div class="kpi-label">Expense posting lines</div><div class="kpi-value" id="kpiExpenses">—</div><div class="kpi-note">Excludes payable headers and tax lines</div></article>
+    <article class="panel kpi"><div class="kpi-label">Distinct accounts</div><div class="kpi-value" id="kpiAccounts">—</div><div class="kpi-note">Among visible lines</div></article>
+    <article class="panel kpi"><div class="kpi-label">Subsidiaries</div><div class="kpi-value" id="kpiSubsidiaries">—</div><div class="kpi-note">Among visible lines</div></article>
+  </section>
+  <section class="panel" aria-labelledby="totalsTitle"><h2 id="totalsTitle" class="section-title">Expense amount by base currency</h2><p class="section-sub">Signed amounts from confirmed expense posting lines on the loaded page only. Not a company-wide total.</p><div id="currencyTotals" class="kpis" aria-live="polite"><p class="chart-empty">Load records to calculate.</p></div></section>
+  <section class="grid">
+    <article class="panel"><h2 class="section-title">Expense by account</h2><p class="section-sub">Current page · grouped separately by currency</p><div id="accountsChart" aria-label="Account expense chart"><p class="chart-empty">Load records to visualize.</p></div></article>
+    <article class="panel"><h2 class="section-title">Monthly expense trend</h2><p class="section-sub">Current page · transaction date · separate currencies</p><div id="trendChart" aria-label="Monthly expense chart"><p class="chart-empty">Load records to visualize.</p></div></article>
+  </section>
+  <section class="panel" aria-labelledby="detailsTitle">
+    <div class="table-top"><div><h2 id="detailsTitle" class="section-title">Financial transaction explorer</h2><p class="section-sub">Read-only detail from the current middleware response.</p></div><span id="recordCount" class="count">No records loaded</span></div>
+    <div class="controls-secondary"><label>Account<select id="account"><option value="">All loaded accounts</option></select></label><label>Base currency<select id="currency"><option value="">All currencies</option></select></label><label>From date<input id="fromDate" type="date"></label><label>To date<input id="toDate" type="date"></label></div>
+    <div class="table-scroll"><table><thead><tr><th>Date</th><th>Period</th><th>Transaction</th><th>Type</th><th>Status</th><th>Subsidiary</th><th>Account</th><th>Account type</th><th>Vendor / entity</th><th>Memo</th><th>Txn amount</th><th>Base amount</th></tr></thead><tbody id="rows"></tbody></table></div>
+    <p class="foot">IM/IT-specific totals cannot be established from these records until verified account or cost-centre mapping is available. Multiple currencies are not added together. The current sample is not a full-ledger report.</p>
+  </section>
+</main>
+</div>
+<script type="module" src="/app.js"></script>
 </body>
 </html>
