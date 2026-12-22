@@ -440,6 +440,9 @@ export function buildItView(input) {
   const view = {
     range, prior: { ...prior, state: priorState, summary: priorSummary }, fy, today, filters, mapping,
     inPeriod, actualRows, actual, change, series, projection, fyActual,
+    // Row sets behind the figures, for drill-down reports.
+    scopedRows: scoped, fyActualRows, priorFyActualRows: priorScoped,
+    priorActualRows: priorState === 'available' ? priorScoped.filter(r => inRange(r, prior)) : null,
     pareto: pareto(actual.vendors),
     commitments: commit,
     notPosted: { rows: notPosted, pending: summarize(pendingRows, vendors, mapping), byStage: countBy(notPosted, stageOf) },
@@ -540,16 +543,16 @@ function alerts(view) {
   const out = [];
   const { actual, health, load } = view;
   const keys = rows => rows.map(r => r.lineKey);
-  const push = (rule, severity, title, detail, lineKeys = []) => out.push({ rule, severity, title, detail, lineKeys });
+  const push = (rule, severity, title, detail, lineKeys = [], extra = {}) => out.push({ rule, severity, title, detail, lineKeys, ...extra });
   if (!view.loadComplete) push('load', 'critical', 'Figures are partial', `${health.completeness.loadedMonths} of ${health.completeness.months} months loaded for the fiscal year. Use “Load more” to complete them.`);
   if (health.mapping.mismatched.length) push('mapping', 'critical', `${health.mapping.mismatched.length} line(s) on mapped accounts outside the IT parent`, 'The chart of accounts may have changed. Review the IT mapping.', keys(health.mapping.mismatched));
   if (view.duplicates.length) push('duplicate', 'warning', `${view.duplicates.length} possible duplicate bill group${view.duplicates.length === 1 ? '' : 's'}`, 'Same vendor, date, currency and amount on different bills.', view.duplicates.flatMap(g => keys(g.rows)));
   if (view.change !== null && Math.abs(view.change) >= THRESHOLDS.yoyChange) push('yoy', 'warning', `IT spend ${view.change > 0 ? 'up' : 'down'} ${Math.round(Math.abs(view.change) * 100)}% on last year`, `${formatCad(view.prior.summary.cad, { compact: true })} → ${formatCad(actual.cad, { compact: true })} for the same period.`);
   for (const a of view.anomalies.filter(x => view.range.months.includes(x.month))) {
-    push('anomaly', 'warning', `${monthLabel(a.month)} spend ${a.change > 0 ? 'above' : 'below'} trend by ${Math.round(Math.abs(a.change) * 100)}%`, `${formatCad(a.cad, { compact: true })} against a 3-month average of ${formatCad(a.average, { compact: true })}.`);
+    push('anomaly', 'warning', `${monthLabel(a.month)} spend ${a.change > 0 ? 'above' : 'below'} trend by ${Math.round(Math.abs(a.change) * 100)}%`, `${formatCad(a.cad, { compact: true })} against a 3-month average of ${formatCad(a.average, { compact: true })}.`, [], { month: a.month, average: a.average });
   }
   const topVendor = view.pareto.items[0];
-  if (topVendor && topVendor.share >= THRESHOLDS.vendorShare) push('vendor', 'warning', `Vendor concentration: ${Math.round(topVendor.share * 100)}% with ${topVendor.label}`, `${formatCad(topVendor.cad, { compact: true })} of ${formatCad(view.pareto.total, { compact: true })} vendor-attributed IT spend.`);
+  if (topVendor && topVendor.share >= THRESHOLDS.vendorShare) push('vendor', 'warning', `Vendor concentration: ${Math.round(topVendor.share * 100)}% with ${topVendor.label}`, `${formatCad(topVendor.cad, { compact: true })} of ${formatCad(view.pareto.total, { compact: true })} vendor-attributed IT spend.`, [], { vendor: topVendor.key });
   const pending = view.notPosted.pending;
   if (pending.lines) {
     const aged = pending.lines && view.notPosted.rows.filter(r => stageOf(r) === 'pending' && daysBetween(r.tranDate, view.today) > THRESHOLDS.pendingAgeDays);

@@ -206,7 +206,8 @@ test('vendor lookup forwards only validated transaction ids and returns whitelis
     const response = await fetch(base + '/api/transactions?transactionId=101,102', auth);
     assert.equal(response.status, 200);
     const body = await response.json();
-    assert.deepEqual(body.rows, [{ transactionId: '101', tranId: 'SYN-1', recordType: 'vendorbill', tranDate: '2000-01-01', status: 'Synthetic', approvalStatus: 'Approved', entity: 'Synthetic vendor', isReversal: false }]);
+    assert.deepEqual(body.rows, [{ transactionId: '101', tranId: 'SYN-1', recordType: 'vendorbill', tranDate: '2000-01-01', type: null, postingPeriod: null, status: 'Synthetic', approvalStatus: 'Approved',
+      entity: 'Synthetic vendor', subsidiary: null, memo: 'synthetic', currency: null, exchangeRate: null, foreignTotal: null, dueDate: null, posting: null, voided: null, isReversal: false }]);
     assert.ok(!JSON.stringify(body).includes('Synthetic person'));
     assert.equal(body.source.path, '/api/v1/transactions');
   });
@@ -250,11 +251,25 @@ test('serves the IT dashboard and its modules with the same restrictive CSP', as
       assert.match(page.headers.get('content-security-policy'), /script-src 'self'/);
       assert.ok((await page.text()).includes('NI-MIT | IT Budget & Transaction Dashboard'));
     }
-    for (const asset of ['app', 'model', 'mapping', 'charts', 'ui', 'views']) {
+    for (const asset of ['app', 'model', 'mapping', 'charts', 'ui', 'views', 'drill', 'workbook', 'report']) {
       const response = await fetch(`${base}/it/${asset}.mjs`);
       assert.equal(response.status, 200, asset);
       assert.match(response.headers.get('content-type'), /text\/javascript/);
     }
     assert.equal((await fetch(base + '/it/../server/dashboard-server.mjs')).status, 404);
   });
+});
+
+test('drill-down: all GL lines of validated transactions, with item and line detail fields', async () => {
+  const calls = [];
+  await withServer(ok(calls), async base => {
+    assert.equal((await fetch(base + '/api/lines?transactionId=101,102&limit=500', auth)).status, 200);
+    for (const bad of ['x', '1;2', '1,,2', Array.from({ length: 101 }, (_, i) => i + 1).join(',')]) {
+      assert.equal((await fetch(base + '/api/lines?transactionId=' + encodeURIComponent(bad), auth)).status, 400, bad);
+    }
+  });
+  assert.equal(calls.length, 1);
+  assert.equal(new URL(calls[0].url).searchParams.get('transactionId'), '101,102');
+  const row = toDashboardRow({ ...syntheticLine, item: { id: '7', name: '5154 Synthetic item' }, quantity: 2, rate: 5, lineSequence: 3, accountingLineType: 'EXPENSE', restriction: { id: '1', name: '----' } });
+  assert.deepEqual([row.item, row.quantity, row.rate, row.lineSequence, row.accountingLineType, row.restriction], ['5154 Synthetic item', 2, 5, 3, 'EXPENSE', null]);
 });

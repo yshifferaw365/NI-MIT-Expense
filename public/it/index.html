@@ -276,15 +276,47 @@ tbody tr:nth-child(even) td{background:#fbfcfd}
 .tile:focus{outline:none}
 .tile:focus rect{stroke:var(--ink);stroke-width:2}
 
-/* ---------- drawer & tooltip ---------- */
-#scrim{position:fixed;inset:0;background:rgba(16,24,40,.35);z-index:50}
-#drawer{position:fixed;top:0;right:0;bottom:0;width:min(640px,100vw);background:#fff;z-index:60;box-shadow:-8px 0 30px rgba(16,24,40,.2);display:flex;flex-direction:column}
-.drawer-head{display:flex;justify-content:space-between;align-items:center;gap:10px;padding:14px 18px;background:var(--charcoal);color:#fff}
-.drawer-head h2{margin:0;font-size:16px}
-.drawer-head button{background:none;border:1px solid rgba(255,255,255,.3);color:#fff;border-radius:6px;padding:5px;cursor:pointer;display:grid}
-#drawer-body{overflow:auto;padding:4px 18px 24px}
-.details-section{border-bottom:1px solid var(--border-2);padding:12px 0;display:flex;flex-direction:column;gap:8px}
-.details-section h3{margin:0;font-size:12px;text-transform:uppercase;letter-spacing:.05em;color:var(--carmine)}
+/* ---------- drill-down report (full page) & tooltip ---------- */
+body.report-open{overflow:hidden}
+.report{position:fixed;inset:0;z-index:60;background:var(--bg,#f4f6f8);display:flex;flex-direction:column}
+.report:fullscreen{background:var(--bg,#f4f6f8)}
+.report-bar{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;padding:10px 20px;background:var(--charcoal);color:#fff}
+.crumbs{display:flex;align-items:center;flex-wrap:wrap;gap:4px;min-width:0;font-size:12.5px}
+.crumb{background:none;border:0;color:#dfe5ea;cursor:pointer;padding:3px 4px;border-radius:4px;max-width:340px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font:inherit}
+.crumb:hover{color:#fff;text-decoration:underline}
+.crumb[aria-current="page"]{color:#fff;font-weight:700}
+.crumb.module{color:#f3b9bc}
+.crumb-sep{color:#8a9bab}
+.report-tools{display:flex;gap:6px;flex-wrap:wrap}
+.report-body{overflow:auto;flex:1;padding:16px 20px 40px;width:min(1440px,100%);margin:0 auto;box-sizing:border-box;display:flex;flex-direction:column;gap:14px}
+.report-body:focus{outline:none}
+.report-head h2{margin:2px 0 4px;font-size:22px;color:var(--ink)}
+.report-head .eyebrow{margin:0;font-size:11.5px;text-transform:uppercase;letter-spacing:.06em;color:var(--carmine);font-weight:700}
+.report-scope{margin:0;color:var(--muted);font-size:12.5px}
+.report-strip{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:10px}
+.strip-item{background:var(--surface);border:1px solid var(--border);border-radius:var(--radius);padding:10px 12px;display:flex;flex-direction:column;gap:2px;min-width:0}
+.strip-item strong{font-size:17px;font-variant-numeric:tabular-nums;overflow-wrap:anywhere}
+@media (max-width:600px){.report-strip{grid-template-columns:repeat(2,minmax(0,1fr));gap:8px}.strip-item{padding:8px 10px}.strip-item strong{font-size:14px;overflow-wrap:normal;word-break:break-word}}
+.strip-item.negative strong{color:var(--critical)}
+.strip-item.warn strong{color:var(--warning)}
+.report-section{background:var(--surface);border:1px solid var(--border);border-radius:var(--radius);box-shadow:var(--shadow);padding:14px 16px;display:flex;flex-direction:column;gap:10px;min-width:0}
+.report-section h3{margin:0;font-size:12.5px;text-transform:uppercase;letter-spacing:.05em;color:var(--carmine)}
+.report-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:14px}
+.report-controls{display:flex;gap:12px;align-items:end;flex-wrap:wrap}
+.report-controls .field{display:flex;flex-direction:column;gap:3px;font-size:11.5px;color:var(--muted);text-transform:uppercase;letter-spacing:.04em}
+.report-facts{grid-template-columns:minmax(150px,auto) 1fr}
+.report-ledger td{white-space:nowrap}
+.report-ledger td.muted{color:var(--muted)}
+.warn-note{margin:0;padding:8px 12px;border:1px solid #fedf89;background:#fffaeb;color:var(--warning);border-radius:6px;font-size:13px}
+.loading-note{margin:0}
+.drill{cursor:pointer}
+.hbar.drill:hover .hbar-label,.donut-legend li.drill:hover .dl-label{text-decoration:underline}
+.hbar:focus-visible,.donut-legend li:focus-visible{outline:2px solid var(--ink);outline-offset:2px}
+.workbook-map table select{font-size:12px}
+.alert-actions,.row-actions{display:flex;gap:6px;align-items:center;flex-wrap:wrap}
+.link-btn.inline{padding:0;text-align:left}
+.workbook-map .table-scroll{max-height:320px}
+@media(max-width:900px){.report-grid{grid-template-columns:1fr}.report-bar{padding:8px 12px}.report-body{padding:12px}}
 #tooltip{position:fixed;z-index:80;pointer-events:none;background:var(--charcoal);color:#fff;border-radius:6px;padding:7px 10px;font-size:12px;display:flex;flex-direction:column;gap:2px;max-width:300px;box-shadow:0 6px 18px rgba(0,0,0,.2)}
 #tooltip[hidden]{display:none}
 
@@ -305,7 +337,10 @@ tbody tr:nth-child(even) td{background:#fbfcfd}
 
 /* ---------- print ---------- */
 @media print{
-  .tabs,.filterbar,.statusbar,.top-actions,.panel-tools,#drawer,#scrim,.connect,.kpi-foot button,.link-btn{display:none!important}
+  .tabs,.filterbar,.statusbar,.top-actions,.panel-tools,.report-bar,.connect,.kpi-foot button,.link-btn{display:none!important}
+  body.report-open main{display:none}
+  .report{position:static;overflow:visible}
+  .report-body{overflow:visible}
   body,main{background:#fff}
   .topbar{background:#fff;color:#000;border-bottom:2px solid var(--carmine)}
   .brand,.period strong,.who strong{color:#000}
@@ -412,11 +447,6 @@ tbody tr:nth-child(even) td{background:#fbfcfd}
   <section class="tab" id="tab-health" aria-label="Data Health" hidden></section>
 </main>
 
-<div id="scrim" hidden></div>
-<aside id="drawer" role="dialog" aria-modal="true" aria-labelledby="drawer-title" hidden>
-  <div class="drawer-head"><h2 id="drawer-title">Details</h2><button type="button" id="drawer-close" aria-label="Close details"><svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"/></svg></button></div>
-  <div id="drawer-body"></div>
-</aside>
 <div id="tooltip" role="tooltip" hidden></div>
 <script type="module" src="/it/app.mjs"></script>
 </body>

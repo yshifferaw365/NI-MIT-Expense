@@ -111,19 +111,34 @@ A read-only IT view on the same server and token, at `/it`. The Corporate Financ
 - **Modules** (one tab each, with global filters for fiscal year, period, subsidiary, IT category, GL account, project, region, source document and search):
   - **Executive Overview:** Executive Summary, Management Attention, seven KPI cards, Budget vs Actual by month, spend by IT category, top 10 vendors (Pareto), cumulative burn, heatmap, alerts, latest transactions, plus forecast, utilization and data-health side panels.
   - **Budget Monitoring:** one line per IT account, the commitments waterfall, the account × month heatmap, open IT purchase-order lines, and the budget records found in the transaction feed.
-  - **Transaction Explorer:** searchable, sortable and paged ledger. Each line opens its details and mapping provenance, with a copyable mapping-issue report holding identifiers only.
-  - **Spending Analytics:** category treemap, vendors, vendor concentration year over year, and spend by project, subsidiary, region (with map), source document and currency.
-  - **Trends & Forecast:** monthly versus prior year, a run-rate projection labelled as arithmetic, cumulative spend, seasonality and anomaly markers.
-  - **Alerts & Exceptions:** severity filter, drill-down to the records behind each alert, and the rule catalogue with triggered, clear or unavailable status.
+  - **Transaction Explorer:** searchable, sortable and paged ledger. Each line opens the full transaction report, and *Analyse selection* breaks the current selection down.
+  - **Spending Analytics:** category treemap, vendors, vendor concentration year over year, spend by software / service (only where evidenced), and spend by project, subsidiary, region (with map), source document and currency.
+  - **Trends & Forecast:** monthly versus prior year, a period drill-down (year → quarter → month → category → transactions), a run-rate projection labelled as arithmetic, cumulative spend, seasonality and anomaly markers.
+  - **Alerts & Exceptions:** severity filter, *Analyse* for each alert, and the rule catalogue with triggered, clear or unavailable status and a recommended action.
   - **Data Health:** mapping coverage, field population, source availability, reconciliation against the middleware's reported totals, ledger integrity and freshness.
 - **Panel controls are functional:**
   - Chart, Table, Trend and Map switch the view. An unsupported view is disabled and says why when selected.
   - Export downloads the panel's table as CSV, with spreadsheet-formula protection. Fullscreen enlarges the panel.
-  - Details opens the formula, scope and filters, included and excluded records, completeness, supporting transactions, prior-period comparison and related exceptions.
+  - Details, and selecting any bar, slice, tile, heatmap cell or table row, opens a drill-down report (below).
   - Saved views keep only the module, fiscal year, period and filters in the browser, never records.
+- **Drill-down reports** (`public/it/report.mjs`, `public/it/drill.mjs`). Every KPI, chart, alert and Data Health figure opens a full-page report, not a narrow drawer:
+  - Breadcrumbs trace the path, for example KPI → GL account → product / service → vendor → transaction. Each module has its own default path, and the breakdown dimension can be changed at any level (category, account, product / service, planning group, vendor, transaction, treatment, source document, purpose, year, quarter, month, subsidiary, project, region, currency, status, mapping, missing field).
+  - A financial summary explains the amount: debits, credits, corrections and reclassifications, reversals, journal lines, lines without a CAD equivalent, sign-corrected lines, the largest contributor and the drivers of change against the prior period.
+  - Actual vs budget vs forecast shows each measure with its source. The approved budget and forecast stay *N/A — Data Required*; the planning workbook appears only as an unverified reference.
+  - Included, excluded, credited and reversed lines are listed by treatment, and each treatment opens its own lines. Excluded lines (pending, rejected, voided, purchase orders, budget records) are shown so the amount reconciles, but never count as spend.
+  - Breakdown in Chart, Table or Trend view (Trend is disabled, with the reason, for a single month); every contributing source record, sortable and paged, with *Open transaction*; formula, scope, currency and active filters; CSV and Excel export of every table; Fullscreen; Back; Escape closes.
+- **Transaction report.** All GL lines of the document across all accounts, grouped by account with the ledger sign, the balance check by subsidiary, movement between projects and regions, the source-document fields and the financial treatment:
+  - A journal whose IT lines net to zero is shown as a *correction / reclassification*. It is not a purchase and is never assigned to a product. Its stated purpose is the journal header memo.
+  - The product or service is shown only where the evidence supports it: a genuine NetSuite item, or a unique, unconfirmed planning-workbook suggestion. Otherwise it reads *Unidentified product/service — supporting evidence required*, with the evidence needed.
+  - The middleware has no created-from field, so a linked purchase order is reported as not provided rather than guessed.
+- **Planning workbook (session only).** Budget Monitoring can import the IT budget review workbook (`.xlsx`) as a dated planning reference:
+  - The file is parsed in the browser (`public/it/workbook.mjs`, no dependencies). It is never uploaded to the server, stored in the browser or committed. Reloading the page or *Remove* discards it.
+  - The `Summary` and `Line Analysis` sheets define the group → licence / activity → line structure. Column roles and the fiscal year of each figure are detected, then confirmed or corrected before use. Subtotal rows are kept apart, and the Summary totals are checked against the sum of the lines.
+  - It is labelled *unverified* everywhere and is never used as the approved budget. Links from posted transactions to a planning line are suggestions only, made when the vendor matches a single line (and its GL account, where the workbook names one). Journals are never linked.
 - **Data (all GET, held in the tab's memory):**
   - IT lines: `/api/lines?accountNumber=5151,…,5156`, in 500-line cursor pages, newest month first, two requests at a time. The 502 and 504 responses the middleware sometimes returns are retried with backoff. The current fiscal year loads first, then open IT purchase orders since the data start (2025-03-31), then the prior fiscal year for comparisons.
   - Vendor names come from transaction headers (`/api/transactions?transactionId=…`, 100 ids per request), never from memo text.
+  - A transaction report fetches every GL line of that one transaction (`/api/lines?transactionId=…`, all accounts, so offsetting lines are visible) and its header. Results are kept in the tab's memory only.
   - `/api/sources` checks whether the middleware budget endpoint is readable with the key and returns status only. `/api/meta` returns the environment and user labels.
 - **IT mapping** (`public/it/mapping.mjs`, versioned): GL accounts 5151–5156 under *Expense : Information Technology*. Each line's account name is re-checked against that parent at run time, and mismatches raise a critical alert. Vendor names never identify IT spend. The mapping awaits Finance sign-off.
 - **Calculation rules** (`public/it/model.mjs`, unit-tested with synthetic fixtures):

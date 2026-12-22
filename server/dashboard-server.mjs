@@ -52,6 +52,12 @@ export function parseLinesQuery(searchParams) {
     if (!ACCOUNT_LIST_PATTERN.test(accountNumber)) return { error: 'accountNumber must be one or more GL account numbers, comma separated.' };
     params.accountNumber = accountNumber;
   }
+  // All GL lines of up to 100 transactions (drill-down to the full source document; confirmed filter).
+  const transactionId = searchParams.get('transactionId');
+  if (transactionId) {
+    if (!TRANSACTION_LIST_PATTERN.test(transactionId)) return { error: 'transactionId must be 1 to 100 NetSuite internal ids, comma separated.' };
+    params.transactionId = transactionId;
+  }
   return { params };
 }
 
@@ -70,7 +76,7 @@ const STATIC_FILES = {
   // NI-MIT IT Budget & Transaction Dashboard
   '/it': { file: new URL('../public/it/index.html', import.meta.url), type: 'text/html; charset=utf-8' },
   '/it/': { file: new URL('../public/it/index.html', import.meta.url), type: 'text/html; charset=utf-8' },
-  ...Object.fromEntries(['app', 'model', 'mapping', 'charts', 'ui', 'views'].map(name => [
+  ...Object.fromEntries(['app', 'model', 'mapping', 'charts', 'ui', 'views', 'drill', 'workbook', 'report'].map(name => [
     `/it/${name}.mjs`, { file: new URL(`../public/it/${name}.mjs`, import.meta.url), type: 'text/javascript; charset=utf-8' }
   ]))
 };
@@ -108,6 +114,12 @@ export function toDashboardRow(line) {
     voided: line.voided ?? null,
     glPosting: line.glPosting ?? null,
     isClosed: line.isClosed ?? null,
+    lineSequence: Number.isFinite(line.lineSequence) ? line.lineSequence : null,
+    accountingLineType: typeof line.accountingLineType === 'string' ? line.accountingLineType : null,
+    item: segment(line.item),               // NetSuite item on bill and PO lines (an expense item per GL account)
+    quantity: Number.isFinite(line.quantity) ? line.quantity : null,
+    rate: Number.isFinite(line.rate) ? line.rate : null,
+    restriction: segment(line.restriction),
     project: segment(line.project),
     region: segment(line.region),
     location: segment(line.location),
@@ -126,9 +138,19 @@ export function toTransactionHeader(header) {
     tranId: header.tranId ?? null,
     recordType: header.recordType ?? null,
     tranDate: header.tranDate ?? null,
+    type: header.type?.name ?? null,
+    postingPeriod: header.postingPeriod?.name ?? null,
     status: header.status?.name ?? null,
     approvalStatus: header.approvalStatus?.name ?? null,
     entity: header.entity?.name ?? null,
+    subsidiary: header.subsidiary?.name ?? null,
+    memo: typeof header.memo === 'string' ? header.memo : null, // states a journal's purpose (e.g. correction, allocation)
+    currency: header.currency?.name ?? null,
+    exchangeRate: Number.isFinite(header.exchangeRate) ? header.exchangeRate : null,
+    foreignTotal: Number.isFinite(header.foreignTotal) ? header.foreignTotal : null,
+    dueDate: header.dueDate ?? null,
+    posting: header.posting ?? null,
+    voided: header.voided ?? null,
     isReversal: header.isReversal ?? null
   };
 }
