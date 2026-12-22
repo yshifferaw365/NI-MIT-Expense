@@ -9,8 +9,9 @@ import { CATEGORY_COLORS } from './mapping.mjs';
 import { DIMENSIONS, RECOMMENDATIONS, exceptionImpact, fiscalQuarterOf, quarterMonths, recordLabel, totals } from './drill.mjs';
 import { budgetReference, detectColumns, MEASURES, TEXT_ROLES, measureLabel, readXlsx } from './workbook.mjs';
 import {
-  COLORS, columnChart, donut, dotMap, gauge, hbarList, heatmapChart, lineChart, paretoChart, smallMultiples, sparkline, treemap
+  COLORS, allocationBar, columnChart, donut, dotMap, gauge, hbarList, heatmapChart, lineChart, paretoChart, smallMultiples, sparkline, treemap
 } from './charts.mjs';
+import { PAYMENT_STATUS, SCHEDULED_NA, paymentKpis, poCommitments } from './payments.mjs';
 import { cad, chip, dataTable, dateTime, el, icon, kpiCard, meter, money, naBlock, num, panel, pct, signedPct } from './ui.mjs';
 
 const C = v => cad(v, true);
@@ -101,7 +102,7 @@ function openFutureMonth(ctx, month) {
 function openPlanning(ctx, start = []) {
   ctx.openReport({ kind: 'planning', title: 'Planning reference (workbook)', rows: ctx.view.fyActualRows, start });
 }
-function planningTotal(ctx, prefix = 'budget') {
+export function planningTotal(ctx, prefix = 'budget') {
   const ref = ctx.state.workbook?.reference;
   if (!ref) return null;
   const tag = String((ctx.view.fy + 1) % 100).padStart(2, '0');
@@ -215,7 +216,7 @@ function heatPanel(ctx, by = 'category') {
     table: () => ({ headers: [by === 'account' ? 'IT account' : 'Category', ...months.map(monthLabel)], numeric: months.map((_, i) => i + 1), rows: rows.map(r => [r.label ?? r.key, ...r.values.map(x => (x === null ? 'Not loaded' : { text: cad(x), value: x }))]) }),
     trend: (c, body) => multiples(c, body, rows.map(r => ({ key: r.key, label: r.label, cad: r.values.reduce((s, x) => s + (x ?? 0), 0), color: catColor(itAccount({ accountNumber: by === 'account' ? r.key : v.mapping.accounts.find(a => a.category === r.key)?.number }).slot) })), by === 'account' ? r => itAccount(r).number : r => itAccount(r).category),
     map: NO_MAP,
-    details: c => detailsSpec(c, { title: 'Utilization Heatmap', supporting: v.fyActualRows, compare: fyCompare(v), scope: fyScope(v), path: [by, 'month', 'product', 'transaction'], formula: 'Utilization = (actual + commitments) ÷ budget per cost centre and month: N/A (no budget access, cost centre not populated). The heatmap shows Σ CAD equivalent per cell; hatched cells are months not loaded.' })
+    details: c => detailsSpec(c, { title: 'Utilization Heatmap', supporting: v.fyActualRows, compare: fyCompare(v), scope: fyScope(v), path: [by, 'month', 'product', 'transaction'], formula: 'Utilization = posted actuals ÷ budget per cost centre and month: N/A (no budget access, cost centre not populated). The heatmap shows Σ CAD equivalent per cell; hatched cells are months not loaded.' })
   });
 }
 
@@ -300,7 +301,7 @@ function utilizationCard(ctx) {
       el('ul', { class: 'thresholds' }, ...[['ok', '< 70%', 'Normal'], ['warning', '70–89%', 'Monitor'], ['serious', '90–99%', 'Critical'], ['critical', '≥ 100%', 'Exceeded']]
         .map(([cls, range, label]) => el('li', {}, el('i', { class: 'dot ' + cls }), el('span', { text: range }), el('span', { class: 'muted', text: label }))))),
     el('p', { class: 'na-reason', text: BUDGET_NA.reason + ' ' + BUDGET_NA.needs }),
-    el('button', { type: 'button', class: 'link-btn', text: 'View details →', onclick: () => open(ctx, { title: 'Budget Utilization', measure: 'Actual expenditure (utilization numerator)', formula: '(Actual expenditure + commitments) ÷ approved budget. The approved budget is N/A, so utilization is N/A; the actual component is analysed here.', explain: [`Approved budget: ${NA_LABEL}. ${BUDGET_NA.reason}`] }) }));
+    el('button', { type: 'button', class: 'link-btn', text: 'View details →', onclick: () => open(ctx, { title: 'Budget Utilization', measure: 'Actual expenditure (utilization numerator)', formula: 'Posted actuals ÷ approved budget (committed utilization adds outstanding PO commitments to the numerator). The approved budget is N/A, so utilization is N/A; the actual component is analysed here.', explain: [`Approved budget: ${NA_LABEL}. ${BUDGET_NA.reason}`] }) }));
 }
 function healthCard(ctx) {
   const h = ctx.view.health;
@@ -343,13 +344,9 @@ export function ledgerTable(ctx, rows) {
 
 // ---------- 1. Executive Overview ----------
 function kpiSpec(ctx, k) {
-  const v = ctx.view, c = v.commitments;
+  const v = ctx.view;
   if (k.id === 'actual') return detailsSpec(ctx, { title: k.label, formula: k.formula, rules: ['yoy', 'large', 'cadSign', 'missingCad'] });
-  if (k.id === 'commitments') {
-    return detailsSpec(ctx, { title: k.label, formula: k.formula, supporting: c.pendingReceipt.rows, path: ['account', 'vendor', 'transaction'], compare: null, rules: ['partialPo'],
-      measure: 'Commitments (open POs pending receipt)', amountLabel: 'Commitments (CAD)', scope: `Open IT purchase-order lines since the data start (point in time)`,
-      inclusion: [{ label: 'Included: open lines on POs pending receipt', rows: c.pendingReceipt.rows, included: true }, { label: 'Excluded: partially received (outstanding amount unknown)', rows: c.partial.rows, included: false }, { label: 'Excluded: purchase order pending approval', rows: c.pendingApproval.rows, included: false }] });
-  }
+  if (k.id === 'commitments') return paymentSpec(ctx, 'commitments');
   if (k.id === 'budget') return budgetSpec(ctx, k);
   if (k.id === 'forecast') return forecastSpec(ctx);
   return detailsSpec(ctx, { title: k.label, formula: k.formula, measure: 'Actual expenditure (the available component)', explain: [`${k.label}: ${NA_LABEL}. ${BUDGET_NA.reason} ${BUDGET_NA.needs}`, 'The approved budget is unavailable, so this measure cannot be calculated. Its actual-expenditure component is analysed below.'] });
@@ -372,6 +369,143 @@ export function renderOverview(root, ctx) {
       latestTransactions(ctx)),
     side));
   ctx.onLayout(() => drawSideCharts(ctx, side));
+}
+
+// ---------- IT Budget & Payment Monitoring ----------
+/** Outstanding commitment cell: exact, a low–high range, or loading. */
+const commitCell = (low, high, unresolved = 0) => (low === null || low === undefined ? { text: unresolved ? 'Not available yet' : NA_LABEL, value: null }
+  : { text: Math.abs(high - low) < 0.01 ? cad(low) : `${cad(low)} – ${cad(high)}`, value: low, title: unresolved ? `${unresolved} PO(s) loading or unavailable, not counted` : '' });
+const PAY_COLORS = { paid: '#257de0', unpaid: '#A4343A', other: '#6a4ce2', commitments: '#f2a600', available: '#00b894', unknown: '#8a9bab' };
+const PAY_START = {
+  paid: { pay: 'invoices', key: 'paid', label: 'Paid / Settled' },
+  unpaid: { pay: 'invoices', key: 'outstanding', label: 'Unpaid balance' },
+  inProcess: { pay: 'invoices', key: 'inProcess', label: 'Payment in Process' },
+  overdue: { pay: 'invoices', key: 'overdue', label: 'Overdue' },
+  partial: { pay: 'invoices', key: 'partial', label: 'Partially Paid' },
+  unpaidOnly: { pay: 'invoices', key: 'unpaid', label: 'Unpaid (no payment yet)' },
+  hold: { pay: 'invoices', key: 'hold', label: 'On payment hold' },
+  unknown: { pay: 'invoices', key: 'unknown', label: 'Settlement not loaded' },
+  invoices: { pay: 'invoices', key: 'all', label: 'All posted IT vendor bills' },
+  commitments: { pay: 'commitments', key: 'outstanding', label: 'Outstanding PO commitments' },
+  journals: { pay: 'documents', key: 'journals', label: 'Related journal entries' },
+  credits: { pay: 'documents', key: 'credits', label: 'Vendor credits' },
+  other: { pay: 'documents', key: 'other', label: 'Other posted documents' },
+  pending: { pay: 'documents', key: 'pending', label: 'Awaiting approval' }
+};
+function paymentExplain(p, id) {
+  const reason = p?.position.budget?.reason ?? BUDGET_NA.reason;
+  const needsBudget = `Approved budget: ${NA_LABEL}. ${reason}`;
+  const base = {
+    budget: [needsBudget, 'This is a technical source-access limitation, not a zero budget. The dashboard does not expand its own access: the middleware owner would grant the read-only budget:read scope.',
+      'Budget transactions in the transaction feed are listed in Budget Monitoring but never used as the approved budget without Finance confirmation. A loaded planning workbook appears only as an unverified planning reference.'],
+    actual: ['Posted actuals = paid vendor bills + unpaid vendor bills + vendor credits + journal entries + other posted documents. The reconciliation below shows the components adding back to the KPI.',
+      'A cash payment is not expenditure: the expense posts when the bill or journal posts, and the payment only settles the payable. Payments are therefore never added to actuals.'],
+    paid: ['“Paid In Full” is NetSuite’s own bill status. For bills still open, amount paid and amount unpaid come from the bill itself (read-only GET of the source document).', 'A partly paid bill’s IT share is allocated pro-rata, because NetSuite applies payments to whole bills, not to GL lines; such bills are labelled “Pro-rata”.'],
+    unpaid: ['Unpaid = the IT share of each posted bill’s amount unpaid. Payments in process are part of this figure, not an addition to it.', 'Bills still awaiting approval are not posted and are not payable; they are listed separately, with their due dates.'],
+    inProcess: ['Payments entered against a bill but not yet posted (NetSuite: amount paid by unposted payments), capped at the unpaid balance. A subset of unpaid posted invoices, never a separate deduction.', `Scheduled for payment: ${NA_LABEL}. ${SCHEDULED_NA.reason}`],
+    commitments: ['Approved, open purchase orders (pending receipt, partially received, pending billing) contribute their unbilled amount. POs awaiting approval are not commitments; fully billed, closed and rejected POs carry none.',
+      'Partially received or partly billed POs: the unbilled amount is read from the PO. Where a PO also has non-IT lines and is partly billed, the IT share can only be bounded, because billed and received quantities per line are not exposed; the lower bound is used in the allocation and the range is shown.',
+      'No double counting: a billed amount leaves the PO’s unbilled balance when the bill posts and enters actuals, so each dollar is in one place only.'],
+    remaining: [needsBudget, 'Outstanding commitments are not deducted here; they are deducted in Available Budget.'],
+    available: [needsBudget, 'Paid, unpaid and in-process amounts are already inside posted actuals and are not deducted again.'],
+    utilization: [needsBudget],
+    overdue: ['Overdue = a posted bill with an unpaid balance whose due date (bill header) is before today. The amount is the IT share of the unpaid balance.', 'Bills awaiting approval past their due date are shown separately: they are not posted and not payable yet.']
+  };
+  return base[id] ?? ['Approved budget − posted actuals = remaining budget; remaining − outstanding commitments = available budget. Paid and unpaid split posted vendor bills; payments in process are part of unpaid.', needsBudget];
+}
+/** A drill-down report of the payment position, opened at the level matching a KPI. */
+export function paymentSpec(ctx, id = null) {
+  const p = ctx.view.payments;
+  const k = p && id ? paymentKpis(p).find(x => x.id === id) : null;
+  return {
+    kind: 'payments', title: k?.label ?? 'IT Budget & Payment Monitoring', measure: k?.label ?? null,
+    formula: k?.formula ?? 'Available = approved budget − posted actuals − outstanding PO commitments.',
+    explain: paymentExplain(p, id), start: PAY_START[id] ? [PAY_START[id]] : []
+  };
+}
+const payScope = v => `${fyLabel(v.fy)} · ${v.range.label} · ${formatDate(v.range.from)} – ${formatDate(v.range.to)}`;
+function allocationParts(ctx) {
+  const p = ctx.view.payments, t = p.totals, c = p.commitments, pos = p.position;
+  const go = id => () => ctx.openReport(paymentSpec(ctx, id));
+  const other = p.reconciliation.filter(r => ['credits', 'journals', 'other'].includes(r.key)).reduce((s, r) => s + r.cad, 0);
+  const segments = [
+    { key: 'paid', label: 'Paid (settled bills)', value: t.paid, color: PAY_COLORS.paid, onSelect: go('paid') },
+    { key: 'unpaid', label: 'Unpaid posted invoices', value: t.unpaid, color: PAY_COLORS.unpaid, sub: { label: 'payments in process', value: t.inProcess }, onSelect: go('unpaid') },
+    t.unknownCount ? { key: 'unknown', label: 'Bills, settlement not loaded', value: t.unknownCad, color: PAY_COLORS.unknown, onSelect: go('unknown') } : null,
+    { key: 'other', label: 'Other posted: journals, credits, other', value: Math.round(other * 100) / 100, color: PAY_COLORS.other, onSelect: go('journals') },
+    { key: 'commitments', label: c.boundedCount ? 'Outstanding PO commitments (lower bound)' : 'Outstanding PO commitments', value: c.low, color: PAY_COLORS.commitments, onSelect: go('commitments') },
+    typeof pos.available === 'number' ? { key: 'available', label: pos.available < 0 ? 'Over budget' : 'Available budget', value: pos.available, color: PAY_COLORS.available, onSelect: go('available') } : null
+  ].filter(Boolean);
+  const naSegments = typeof pos.available === 'number' ? [] : [{ label: 'Available budget', reason: pos.available.reason }];
+  const caption = ['Components sit end to end and never overlap: paid + unpaid + other posted = posted actuals; payments in process are drawn inside unpaid.',
+    c.boundedCount ? `Commitments at the lower bound; ${c.boundedCount} mixed, partly billed PO${c.boundedCount === 1 ? '' : 's'} could add up to ${C(c.high - c.low)}.` : null,
+    typeof pos.available === 'number' ? null : 'Approved budget is N/A, so there is no budget frame and available budget is not drawn.'].filter(Boolean).join(' ');
+  return { segments, naSegments, caption };
+}
+function paymentMonitoring(ctx) {
+  const v = ctx.view, p = v.payments;
+  if (!p) return null;
+  const t = p.totals, c = p.commitments, d = ctx.state.docLoad;
+  const count = (n, word) => (n ? `${num(n)} ${word}${n === 1 ? '' : 's'}` : null);
+  const waiting = [count(t.unknownLoading, 'bill'), count(c.unresolvedLoading, 'PO')].filter(Boolean);
+  const failed = [count(t.unknownFailed, 'bill'), count(c.unresolvedFailed, 'PO')].filter(Boolean);
+  const loadText = [waiting.length ? `settlement fields still loading for ${waiting.join(' and ')}` : `settlement fields of ${num(d.loaded)} open document${d.loaded === 1 ? '' : 's'} loaded`,
+    failed.length ? `unavailable for ${failed.join(' and ')} (middleware errors; shown as not loaded, never as paid or unpaid)` : null].filter(Boolean).join(' · ');
+  const head = el('div', { class: 'pay-head' },
+    el('div', {}, el('h2', { id: 'pay-title', text: 'IT Budget & Payment Monitoring' }), el('p', { class: 'panel-sub', text: `${payScope(v)} · CAD equivalent, ledger sign · ${loadText}` })),
+    el('button', { type: 'button', class: 'btn small', text: 'Open payment report', onclick: () => ctx.openReport(paymentSpec(ctx)) }));
+  const cards = el('div', { class: 'pay-kpis' }, ...paymentKpis(p).map(k => kpiCard(k, { onDetails: () => ctx.openReport(paymentSpec(ctx, k.id)) })));
+  const allocation = panel(ctx, {
+    id: 'pay-allocation', icon: 'chart', title: 'Budget Allocation & Payment Status', subtitle: 'Paid, unpaid, other posted, outstanding commitments and available budget, without overlap · select a part for its records',
+    chart: () => allocationBar({ ...allocationParts(ctx), format: C }),
+    table: () => {
+      const { segments, naSegments } = allocationParts(ctx);
+      const rows = segments.flatMap(s => [Object.assign([s.label, { text: cad(s.value), value: s.value }], { s }), ...(s.sub ? [[`  of which ${s.sub.label}`, { text: cad(s.sub.value), value: s.sub.value }]] : [])]);
+      rows.push(['Posted actuals (KPI)', { text: cad(t.actual), value: t.actual }], ...(c.boundedCount ? [['Outstanding commitments, upper bound', { text: cad(c.high), value: c.high }]] : []), ...naSegments.map(n => [n.label, NA_LABEL]));
+      return { headers: ['Component', 'CAD equivalent'], numeric: [1], rows, onRow: cells => cells.s?.onSelect?.() };
+    },
+    trend: 'Payment status is a position at the time of loading; the middleware exposes no payment history by month.', map: NO_MAP,
+    details: () => paymentSpec(ctx)
+  });
+  const statusRows = () => {
+    const rows = p.statusTotals.map(s => s.key === 'scheduled'
+      ? Object.assign([chipCell('na', s.label), '—', NA_LABEL, NA_LABEL, { text: SCHEDULED_NA.reason, cls: 'muted' }], { s })
+      : Object.assign([chipCell(s.tone, s.label), num(s.count), { text: cad(s.cad), value: s.cad }, { text: cad(s.itUnpaid), value: s.itUnpaid }, s.key === 'unknown' ? { text: 'Not yet classified: never counted as paid or unpaid', cls: 'muted' } : ''], { s }));
+    const overdue = p.invoices.filter(i => i.overdue);
+    rows.push(Object.assign([chipCell('critical', 'Overdue'), num(overdue.length), { text: cad(overdue.reduce((s, i) => s + (i.cad ?? 0), 0)), value: null }, { text: cad(t.overdue), value: t.overdue }, { text: 'Unpaid past the due date; overlaps the statuses above', cls: 'muted' }], { id: 'overdue' }));
+    if (t.onHold) rows.push(Object.assign([chipCell('warning', 'On payment hold'), num(t.onHold), '—', '—', { text: 'NetSuite payment hold', cls: 'muted' }], { id: 'hold' }));
+    if (p.pending.length) rows.push(Object.assign([chipCell('na', 'Awaiting approval (not posted)'), num(p.pending.length), { text: cad(t.pendingCad), value: t.pendingCad }, '—', { text: `${num(t.pendingPastDue)} past due; not in actuals`, cls: 'muted' }], { id: 'pending' }));
+    return rows;
+  };
+  const statusId = { paid: 'paid', inProcess: 'inProcess', partial: 'partial', unpaid: 'unpaidOnly', unknown: 'unknown' };
+  const status = panel(ctx, {
+    id: 'pay-status', icon: 'list', title: 'Payment Status of Posted IT Invoices', subtitle: 'From bill status, amount paid, amount unpaid and unposted payments · select a status for its invoices',
+    table: () => ({ headers: ['Status', 'Bills', 'IT amount (CAD)', 'IT unpaid (CAD)', 'Basis'], numeric: [1, 2, 3], rows: statusRows(),
+      onRow: cells => { const id = cells.id ?? statusId[cells.s?.key]; if (id) ctx.openReport(paymentSpec(ctx, id)); } }),
+    trend: 'Payment status is a position at the time of loading; the middleware exposes no payment history by month.', map: NO_MAP,
+    footer: () => el('p', { class: 'caption', text: 'Payment status applies to posted vendor bills. Journals and credits have no payment of their own. Settlement date: NetSuite close date of a bill paid in full; dates of partial payments are not exposed.' }),
+    details: () => paymentSpec(ctx, 'unpaid')
+  });
+  const openInvoices = p.invoices.filter(i => i.itUnpaid > 0.005 || i.status === 'unknown')
+    .sort((a, b) => Number(b.overdue) - Number(a.overdue) || (b.itUnpaid ?? 0) - (a.itUnpaid ?? 0));
+  const invoices = panel(ctx, {
+    id: 'pay-invoices', icon: 'table', title: 'Unpaid and In-Process IT Invoices', wide: true,
+    subtitle: 'Posted IT vendor bills with an unpaid balance (overdue first) · select a bill for its GL lines and settlement fields',
+    table: () => ({
+      headers: ['Invoice', 'Vendor', 'Invoice date', 'Due date', 'Source status', 'Payment status', 'Invoice total', 'Paid', 'Outstanding', 'IT amount (CAD)', 'IT unpaid (CAD)', 'Allocation'], numeric: [6, 7, 8, 9, 10],
+      rows: openInvoices.map(i => Object.assign([i.tranId ?? i.id, i.vendor ?? '(not resolved)', i.tranDate ?? '—', i.dueDate ?? '—', String(i.sourceStatus ?? '—').replace('AP Invoice : ', ''),
+        chipCell(i.overdue ? 'critical' : PAYMENT_STATUS[i.status]?.tone ?? 'na', (PAYMENT_STATUS[i.status]?.label ?? '—') + (i.overdue ? ` · ${i.daysOverdue} d overdue` : '')),
+        typeof i.total === 'number' ? { text: money(i.total, i.currency ?? 'CAD'), value: i.total } : '—', typeof i.paid === 'number' ? { text: money(i.paid, i.currency ?? 'CAD'), value: i.paid } : '—',
+        typeof i.unpaid === 'number' ? { text: money(i.unpaid, i.currency ?? 'CAD'), value: i.unpaid } : '—', { text: cad(i.cad), value: i.cad }, { text: cad(i.itUnpaid), value: i.itUnpaid },
+        i.allocation === 'pro-rata' ? 'Pro-rata' : i.allocation === 'exact' ? 'Exact' : 'Not loaded'], { i })),
+      empty: 'No posted IT vendor bills with an unpaid balance in the current scope.',
+      onRow: cells => ctx.openTransaction({ transactionId: cells.i.id, tranId: cells.i.tranId, recordType: 'vendorbill' })
+    }),
+    trend: 'Point-in-time list.', map: NO_MAP,
+    footer: () => el('div', { class: 'panel-foot' }, el('button', { type: 'button', class: 'link-btn', text: `All ${num(p.invoices.length)} posted IT vendor bills, paid and unpaid →`, onclick: () => ctx.openReport(paymentSpec(ctx, 'invoices')) })),
+    details: () => paymentSpec(ctx, 'invoices')
+  });
+  return el('section', { class: 'pay-section stack', 'aria-labelledby': 'pay-title' }, head, cards, el('div', { class: 'row two' }, allocation, status), invoices);
 }
 
 // ---------- 2. Budget Monitoring ----------
@@ -474,66 +608,80 @@ function planningPanel(ctx) {
 export function renderBudget(root, ctx) {
   const v = ctx.view;
   const budget = v.sources.budget;
-  const c = v.commitments;
+  const pc = v.payments?.commitments ?? null;
+  const pos = v.payments?.position ?? null;
   const priorAcc = v.prior.summary?.accounts ?? [];
   const ref = ctx.state.workbook?.reference;
   const plan = planningTotal(ctx);
   const accounts = v.mapping.accounts.map(a => {
     const found = v.actual.accounts.find(x => x.key === a.number);
-    const commit = c.pendingReceipt.rows.filter(r => r.accountNumber === a.number).reduce((s, r) => s + (itCad(r) ?? 0), 0);
+    // Each account's in-scope PO lines, bounded against everything else on the same PO (see poCommitments).
+    const cm = poCommitments(ctx.state.poRows.filter(r => r.accountNumber === a.number), { documents: ctx.state.documents, filters: ctx.state.filters, vendors: ctx.state.vendors });
+    const commit = cm.low, commitHigh = cm.high, commitOpen = cm.exactCount + cm.boundedCount + cm.unresolved;
     const planned = plan ? ref.lines.filter(l => l.account === a.number).reduce((s, l) => s + (l.values[plan.key] ?? 0), 0) : null;
-    return { ...a, actual: found?.cad ?? 0, lines: found?.lines ?? 0, commit, planned, prior: v.prior.state === 'available' ? (priorAcc.find(x => x.key === a.number)?.cad ?? 0) : null };
+    return { ...a, actual: found?.cad ?? 0, lines: found?.lines ?? 0, commit, commitHigh, commitOpen, commitUnresolved: cm.unresolved, planned, prior: v.prior.state === 'available' ? (priorAcc.find(x => x.key === a.number)?.cad ?? 0) : null };
   });
   const openAccount = a => open(ctx, { title: 'IT Budget Lines', start: [crumb('account', accountKey(v, a.number), `${a.number} · ${a.category}`)], path: ['account', 'product', 'vendor', 'transaction'],
-    formula: 'Per IT account: Actual = Σ posted CAD (ledger sign); Commitments = Σ open PO lines pending receipt; Remaining = Budget − Actual − Commitments (budget N/A).' });
+    formula: 'Per IT account: Actual = Σ posted CAD (ledger sign); Outstanding commitments = unbilled amount of approved, open IT POs on the account (bounded where a PO is mixed and partly billed); Remaining = Budget − Actual; Available = Remaining − Commitments (budget N/A).' });
   const banner = el('section', { class: 'card banner na-banner' }, icon('budget', 22),
     el('div', {}, el('strong', { text: `Budgets: ${NA_LABEL}` }),
       el('p', { text: (budget ? `Live check of ${budget.path}: ${budget.httpStatus ? 'HTTP ' + budget.httpStatus + ' — ' : ''}${budget.reason} ` : '') + BUDGET_NA.needs + ` The transaction feed carries ${v.budgetEntries.list.length} IT budget transaction${v.budgetEntries.list.length === 1 ? '' : 's'} (${v.budgetEntries.approved} approved), listed below but not used. Until an approved budget is available, budget, remaining budget, utilization and budget alerts stay N/A; actuals and commitments are live.` })));
   const lines = panel(ctx, {
     id: 'budget-lines', icon: 'table', title: 'IT Budget Lines', subtitle: 'One line per mapped IT GL account · CAD equivalent · select an account to drill down',
     chart: (cx, body) => columnChart({ width: body.clientWidth, labels: accounts.map(a => a.number), format: C,
-      series: [{ name: 'Actual', color: COLORS.CARMINE, values: accounts.map(a => a.actual) }, { name: 'Commitments (pending receipt)', color: '#257de0', values: accounts.map(a => a.commit) }], naSeries: ['Budget — N/A'],
+      series: [{ name: 'Actual', color: COLORS.CARMINE, values: accounts.map(a => a.actual) }, { name: 'Outstanding commitments (lower bound)', color: '#257de0', values: accounts.map(a => a.commit) }], naSeries: ['Budget — N/A'],
       onSelect: i => openAccount(accounts[i]) }),
     table: () => ({
-      headers: ['IT account', 'Category', 'Approved budget', ...(plan ? [`Planning ref. ${plan.label} (unverified)`] : []), 'Actual', 'Commitments', 'Remaining', 'Utilization', 'Same period last year', 'Change'], numeric: plan ? [3, 4, 5, 8, 9] : [3, 4, 7, 8],
-      rows: [...accounts.map(a => Object.assign([a.number, a.category, NA_LABEL, ...(plan ? [a.planned ? { text: cad(a.planned), value: a.planned } : '—'] : []), { text: cad(a.actual), value: a.actual }, { text: cad(a.commit), value: a.commit }, NA_LABEL, NA_LABEL,
+      headers: ['IT account', 'Category', 'Approved budget', ...(plan ? [`Planning ref. ${plan.label} (unverified)`] : []), 'Actual', 'Outstanding commitments', 'Remaining', 'Utilization', 'Same period last year', 'Change'], numeric: plan ? [3, 4, 5, 8, 9] : [3, 4, 7, 8],
+      rows: [...accounts.map(a => Object.assign([a.number, a.category, NA_LABEL, ...(plan ? [a.planned ? { text: cad(a.planned), value: a.planned } : '—'] : []), { text: cad(a.actual), value: a.actual }, commitCell(a.commit, a.commitHigh, a.commitUnresolved), NA_LABEL, NA_LABEL,
         a.prior === null ? 'N/A' : { text: cad(a.prior), value: a.prior }, a.prior ? signedPct((a.actual - a.prior) / Math.abs(a.prior)) : '—'], { a })),
-      ['Total', '', NA_LABEL, ...(plan ? [{ text: cad(plan.value), value: plan.value, title: 'All workbook lines, including those without a GL account' }] : []), { text: cad(v.actual.cad), value: v.actual.cad }, { text: cad(c.pendingReceipt.cad), value: c.pendingReceipt.cad }, NA_LABEL, NA_LABEL,
+      ['Total', '', NA_LABEL, ...(plan ? [{ text: cad(plan.value), value: plan.value, title: 'All workbook lines, including those without a GL account' }] : []), { text: cad(v.actual.cad), value: v.actual.cad }, pc ? commitCell(pc.low, pc.high, pc.unresolved) : NA_LABEL, NA_LABEL, NA_LABEL,
         v.prior.state === 'available' ? { text: cad(v.prior.summary.cad), value: v.prior.summary.cad } : 'N/A', signedPct(v.change)]],
       onRow: cells => (cells.a ? openAccount(cells.a) : open(ctx, { title: 'IT Budget Lines', formula: 'All mapped IT accounts.' }))
     }),
     trend: (cx, body) => multiples(cx, body, accounts.map((a, i) => ({ key: a.number, label: `${a.number} · ${a.category}`, cad: a.actual, color: catColor(i), a })), r => itAccount(r).number, item => openAccount(item.a)),
     map: NO_MAP,
     footer: plan ? () => el('p', { class: 'caption', text: `Planning reference column: workbook lines that name the GL account (${plan.label}); lines without a GL account appear only in the total. Unverified planning figures, not the approved budget.` }) : undefined,
-    details: cx => detailsSpec(cx, { title: 'IT Budget Lines', formula: 'Per IT account: Actual = Σ posted CAD; Commitments = Σ open PO lines pending receipt; Remaining = Budget − Actual − Commitments (budget N/A).' })
+    details: cx => detailsSpec(cx, { title: 'IT Budget Lines', formula: 'Per IT account: Actual = Σ posted CAD; Outstanding commitments = unbilled amount of approved, open IT POs on the account; Remaining = Budget − Actual; Available = Remaining − Commitments (budget N/A).' })
   });
-  const commitSpec = () => kpiSpec(ctx, v.kpis.find(k => k.id === 'commitments'));
+  const commitSpec = () => paymentSpec(ctx, 'commitments');
+  const low = pc?.low ?? 0, committed = (v.actual.cad ?? 0) + low;
+  const naOr = (value, label) => (typeof value === 'number' ? { text: cad(value), value } : label);
   const waterfall = panel(ctx, {
-    id: 'commit-waterfall', icon: 'chart', title: 'Commitments Waterfall', subtitle: 'Actual + open commitments = committed spend · available balance needs a budget',
+    id: 'commit-waterfall', icon: 'chart', title: 'Commitments Waterfall', subtitle: 'Posted actuals + outstanding PO commitments = committed spend · available balance needs a budget',
     chart: () => {
       const items = [
-        { label: 'Actual expenditure', cad: v.actual.cad ?? 0, share: undefined, go: () => open(ctx, { title: 'Actual Expenditure', formula: v.kpis.find(k => k.id === 'actual').formula }) },
-        { label: '+ Commitments (POs pending receipt)', cad: c.pendingReceipt.cad, color: '#257de0', go: () => ctx.openReport(commitSpec()) },
-        { label: '= Committed spend', cad: (v.actual.cad ?? 0) + c.pendingReceipt.cad, color: COLORS.INK, noSelect: true }
+        { label: 'Posted actuals', cad: v.actual.cad ?? 0, share: undefined, go: () => ctx.openReport(paymentSpec(ctx, 'actual')) },
+        { label: '+ Outstanding PO commitments' + (pc?.boundedCount ? ' (lower bound)' : ''), cad: low, color: '#257de0', go: () => ctx.openReport(commitSpec()) },
+        { label: '= Committed spend', cad: committed, color: COLORS.INK, noSelect: true }
       ];
-      return el('div', {}, hbarList({ items, format: C, caption: `Partially received PO lines excluded: ${c.partial.lines} (gross ${C(c.partial.cad)}).`, onSelect: i => i.go() }),
-        el('div', { class: 'na-row' }, el('span', { text: 'Approved budget' }), naBlock(BUDGET_NA, true)), el('div', { class: 'na-row' }, el('span', { text: 'Available balance' }), naBlock(BUDGET_NA, true)));
+      const notes = [pc?.boundedCount ? `Upper bound of commitments: ${C(pc.high)} (${pc.boundedCount} mixed, partly billed PO${pc.boundedCount === 1 ? '' : 's'}).` : null,
+        pc?.unresolved ? `${pc.unresolved} open PO${pc.unresolved === 1 ? '' : 's'} loading or unavailable, not counted.` : null, pc?.pendingApproval.length ? `${pc.pendingApproval.length} PO${pc.pendingApproval.length === 1 ? '' : 's'} awaiting approval are not commitments.` : null].filter(Boolean);
+      return el('div', {}, hbarList({ items, format: C, caption: notes.join(' ') || null, onSelect: i => i.go() }),
+        el('div', { class: 'na-row' }, el('span', { text: 'Approved budget' }), typeof pos?.budget === 'number' ? el('strong', { text: cad(pos.budget) }) : naBlock(pos?.budget ?? BUDGET_NA, true)),
+        el('div', { class: 'na-row' }, el('span', { text: 'Available balance' }), typeof pos?.available === 'number' ? el('strong', { text: cad(pos.available) }) : naBlock(pos?.available ?? BUDGET_NA, true)));
     },
-    table: () => ({ headers: ['Step', 'CAD equivalent'], numeric: [1], rows: [['Actual expenditure', { text: cad(v.actual.cad), value: v.actual.cad }], ['Commitments (pending receipt)', { text: cad(c.pendingReceipt.cad), value: c.pendingReceipt.cad }], ['Committed spend', { text: cad((v.actual.cad ?? 0) + c.pendingReceipt.cad), value: (v.actual.cad ?? 0) + c.pendingReceipt.cad }], ['Approved budget', NA_LABEL], ['Available balance', NA_LABEL]] }),
+    table: () => ({ headers: ['Step', 'CAD equivalent'], numeric: [1], rows: [['Posted actuals', { text: cad(v.actual.cad), value: v.actual.cad }], ['Outstanding PO commitments' + (pc?.boundedCount ? ' (lower bound)' : ''), { text: cad(low), value: low }],
+      ...(pc?.boundedCount ? [['Outstanding PO commitments (upper bound)', { text: cad(pc.high), value: pc.high }]] : []), ['Committed spend', { text: cad(committed), value: committed }],
+      ['Approved budget', naOr(pos?.budget, NA_LABEL)], ['Remaining = approved budget − posted actuals', naOr(pos?.remaining, NA_LABEL)], ['Available = remaining − commitments', naOr(pos?.available, NA_LABEL)]] }),
     trend: 'Commitments are a point-in-time balance; no monthly history is available.', map: NO_MAP,
     details: () => commitSpec()
   });
+  const poGroups = pc ? [...pc.outstanding.map(g => [g, 'Outstanding commitment']), ...pc.pendingApproval.map(g => [g, 'Not a commitment: awaiting approval'])] : [];
   const poPanel = panel(ctx, {
-    id: 'po-lines', icon: 'list', title: 'Open IT Purchase-Order Lines', subtitle: 'From GET purchase-order lines on IT accounts since the data start · select a line for the full purchase order', wide: true,
-    table: () => {
-      const rows = [...c.pendingReceipt.rows.map(r => [r, 'Included (pending receipt)']), ...c.partial.rows.map(r => [r, 'Excluded: partially received']), ...c.pendingApproval.rows.map(r => [r, 'Excluded: PO not approved'])];
-      return {
-        headers: ['PO', 'Date', 'Vendor', 'IT account', 'Status', 'Amount (base)', 'CAD equivalent', 'Commitment treatment'], numeric: [5, 6],
-        rows: rows.map(([r, t]) => Object.assign([r.tranId ?? '—', r.tranDate, vendorName(ctx, r), `${r.accountNumber} · ${itAccount(r)?.category ?? ''}`, String(r.status ?? '').replace('Purchase Order : ', ''), { text: money(r.amount, r.baseCurrency), value: r.amount }, { text: money(itCad(r), 'CAD'), value: itCad(r) }, t], { row: r })),
-        empty: 'No open IT purchase-order lines in the current scope.', onRow: cells => ctx.openTransaction(cells.row)
-      };
-    },
+    id: 'po-lines', icon: 'list', title: 'Open IT Purchase Orders & Outstanding Commitments', wide: true,
+    subtitle: 'One row per purchase order with IT lines · outstanding = unbilled amount of the IT lines · select a PO for all its lines, billing and contract fields',
+    table: () => ({
+      headers: ['PO', 'Date', 'Vendor', 'Status', 'Contract', 'PO total (base)', 'Unbilled, whole PO (base)', 'IT lines (CAD)', 'Outstanding IT (CAD)', 'Basis', 'Treatment'], numeric: [5, 6, 7, 8],
+      rows: poGroups.map(([g, t]) => Object.assign([g.tranId ?? g.id, g.tranDate ?? '—', g.vendor ?? '(not resolved)', String(g.status ?? '').replace('Purchase Order : ', ''),
+        [g.contract?.code, g.contract?.title].filter(Boolean).join(' · ') || '—',
+        typeof g.baseTotal === 'number' ? { text: money(g.baseTotal, g.baseCurrency ?? 'CAD'), value: g.baseTotal } : '—', typeof g.unbilledBase === 'number' ? { text: money(g.unbilledBase, g.baseCurrency ?? 'CAD'), value: g.unbilledBase } : '—',
+        { text: cad(g.lineCad), value: g.lineCad }, t.startsWith('Not') ? '—' : commitCell(g.low, g.high, g.low === null ? 1 : 0), { text: g.basis ?? '—', title: g.note ?? '' }, t], { g })),
+      empty: 'No approved, open IT purchase orders in the current scope.',
+      onRow: cells => ctx.openTransaction({ transactionId: cells.g.id, tranId: cells.g.tranId, recordType: 'purchaseorder' })
+    }),
     trend: 'Point-in-time list.', map: NO_MAP,
+    footer: () => el('p', { class: 'caption', text: `${pc ? `${pc.settled.length} other IT PO${pc.settled.length === 1 ? '' : 's'} are fully billed, closed or rejected: no outstanding commitment. ` : ''}Received and billed quantities per line, and bill-to-PO links, are not exposed by the middleware; mixed, partly billed POs are therefore bounded.` }),
     details: () => commitSpec()
   });
   const be = v.budgetEntries;
@@ -551,8 +699,10 @@ export function renderBudget(root, ctx) {
     details: () => budgetSpec(ctx, { label: 'Budget transactions', formula: 'Budget records (record type containing “budget”) on mapped IT accounts, grouped by transaction. They are not GL postings, never count as spend and are not summed across transactions.' }, true)
   });
   const gaugeCard = el('section', { class: 'card panel' }, el('div', { class: 'panel-head' }, el('h3', { class: 'panel-title' }, icon('gauge', 16), el('span', { text: 'Available Balance' }))),
-    el('div', { class: 'gauge-wrap center' }, gauge({ value: BUDGET_NA, label: 'Available budget balance', naText: 'Budget data required' })), el('p', { class: 'na-reason', text: 'Available balance = approved budget − actual − commitments. ' + BUDGET_NA.needs }));
-  root.replaceChildren(banner, workbookCard(ctx), ...(ref ? [planningPanel(ctx)] : []), el('div', { class: 'row two-one' }, lines, el('div', { class: 'stack' }, waterfall, gaugeCard)), heatPanel(ctx, 'account'), poPanel, entriesPanel);
+    el('div', { class: 'gauge-wrap center' }, gauge({ value: typeof pos?.utilization === 'number' ? pos.utilization : BUDGET_NA, label: typeof pos?.utilization === 'number' ? 'Budget utilization (posted actuals)' : 'Available budget balance', naText: 'Budget data required' })),
+    el('p', { class: 'na-reason', text: 'Available balance = approved budget − posted actuals − outstanding PO commitments. ' + (typeof pos?.available === 'number' ? '' : BUDGET_NA.needs) }),
+    el('button', { type: 'button', class: 'link-btn', text: 'View details →', onclick: () => ctx.openReport(paymentSpec(ctx, 'available')) }));
+  root.replaceChildren(banner, ...(v.payments ? [paymentMonitoring(ctx)] : []), workbookCard(ctx), ...(ref ? [planningPanel(ctx)] : []), el('div', { class: 'row two-one' }, lines, el('div', { class: 'stack' }, waterfall, gaugeCard)), heatPanel(ctx, 'account'), poPanel, entriesPanel);
 }
 
 // ---------- 3. Transaction Explorer ----------
@@ -756,6 +906,11 @@ export function alertSpec(ctx, a) {
   const base = { title: a.title, measure: 'Exception analysis', rules: [a.rule], recommendation: RECOMMENDATIONS[a.rule], formula: `Rule: ${rule?.label ?? a.rule}.`, compare: null };
   const impactOf = rows => { const t = totals(rows); return [['Rule', rule?.label ?? a.rule], ['Severity', a.severity], ['Evidence', a.detail], ['Affected lines', num(t.lines)], ['Affected transactions', num(t.transactions)],
     ['Affected IT accounts', [...new Set(rows.map(r => r.accountNumber))].sort().join(', ') || '—'], ['Financial impact (CAD, ledger sign)', cad(t.cad)], ['Lines without a CAD equivalent', num(t.missingCad)]]; };
+  // Payment exceptions open the payment report at the matching invoice or PO list (vendor, invoice, due date, amounts).
+  if (a.rule === 'partialPo') return paymentSpec(ctx, 'commitments');
+  if (a.rule === 'overdueInvoice') return paymentSpec(ctx, 'overdue');
+  if (a.rule === 'paymentHold') return { ...paymentSpec(ctx, 'unpaid'), start: [PAY_START.hold] };
+  if (a.rule === 'pendingPastDue') return { ...paymentSpec(ctx, 'overdue'), start: [PAY_START.pending] };
   if (a.lineKeys.length) {
     const imp = exceptionImpact(a.lineKeys, [...ctx.state.rows, ...ctx.state.priorRows, ...ctx.state.poRows]);
     return detailsSpec(ctx, { ...base, supporting: imp.rows, path: ['account', 'treatment', 'vendor', 'transaction'], amountLabel: 'Affected amount (CAD, ledger sign)', scope: 'Records named by the exception (any loaded period)', impact: impactOf(imp.rows) });
@@ -770,7 +925,6 @@ export function alertSpec(ctx, a) {
     return detailsSpec(ctx, { ...base, supporting: v.actualRows, start: [crumb('vendor', a.vendor)], path: ['vendor', 'product', 'month', 'transaction'], compare: priorCompare(v), impact: impactOf(rows) });
   }
   if (a.rule === 'yoy') return detailsSpec(ctx, { ...base, path: ['category', 'vendor', 'treatment', 'transaction'], compare: priorCompare(v), impact: impactOf(v.actualRows) });
-  if (a.rule === 'partialPo') return detailsSpec(ctx, { ...base, supporting: v.commitments.partial.rows, path: ['vendor', 'account', 'transaction'], amountLabel: 'Gross amount of partially received PO lines (CAD)', impact: impactOf(v.commitments.partial.rows) });
   if (a.rule === 'vendorUnresolved') {
     const rows = v.fyActualRows.filter(r => /^vendor(bill|credit)$/.test(r.recordType ?? '') && !vendorOf(r, ctx.state.vendors).name);
     return detailsSpec(ctx, { ...base, supporting: rows, path: ['account', 'transaction'], scope: fyScope(v), impact: impactOf(rows) });

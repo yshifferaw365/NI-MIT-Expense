@@ -236,6 +236,35 @@ export function hbarList({ items, format, limit = 10, caption, onSelect = null }
   return el('div', {}, list, el('p', { class: 'caption', text: caption ?? (rest.length ? `Top ${limit} of ${items.length}; the other ${rest.length} total ${format(rest.reduce((s, i) => s + i.cad, 0))}.` : `All ${items.length} shown.`) }));
 }
 
+/**
+ * Budget allocation bar (HTML). Components are laid end to end with widths proportional to their value, so none
+ * overlaps another. segments: [{ key, label, value, color, sub?: { label, value }, onSelect? }]; a sub-amount (e.g.
+ * payments in process within unpaid) is drawn as texture inside its parent, never as an extra segment. Negative
+ * components are listed with their value but not drawn. naSegments: [{ label, reason }] are dashed placeholders.
+ */
+export function allocationBar({ segments, naSegments = [], format, caption }) {
+  const drawn = segments.filter(s => typeof s.value === 'number' && s.value > 0);
+  const total = drawn.reduce((t, s) => t + s.value, 0);
+  if (!drawn.length && !naSegments.length) return empty('No amounts in the current scope.');
+  const bar = el('div', { class: 'alloc-bar', role: 'list', 'aria-label': 'Budget allocation components' }, ...drawn.map(s => {
+    const share = total ? s.value / total : 0;
+    const node = el('div', { class: 'alloc-seg', role: 'listitem', tabindex: 0, style: `flex:${share.toFixed(6)} 1 0;--c:${s.color}`, 'aria-label': `${s.label}: ${format(s.value)}` });
+    if (s.sub?.value > 0) node.append(el('i', { class: 'alloc-sub', style: `width:${Math.min(100, s.sub.value / s.value * 100).toFixed(2)}%` }));
+    bindTip(node, () => hinted([s.label, format(s.value), `${pct(share, 1)} of the components drawn`, s.sub?.value > 0 ? `of which ${s.sub.label}: ${format(s.sub.value)}` : null], Boolean(s.onSelect)));
+    return selectable(node, s.onSelect);
+  }), ...naSegments.map(n => el('div', { class: 'alloc-na', role: 'listitem', title: n.reason, text: n.label })));
+  const keyItems = segments.flatMap(s => {
+    const value = typeof s.value === 'number' ? format(s.value) : 'N/A';
+    const li = el('li', {}, el('i', { class: 'swatch' + (s.value < 0 ? ' neg' : ''), style: `--c:${s.color}` }), el('span', { class: 'al-label', text: s.label }), el('strong', { text: value }),
+      s.value < 0 ? el('span', { class: 'al-note', text: 'net credit, not drawn' }) : null);
+    const out = [selectable(li, s.onSelect)];
+    if (s.sub) out.push(el('li', { class: 'al-sub' }, el('i', { class: 'swatch sub', style: `--c:${s.color}` }), el('span', { class: 'al-label', text: 'of which ' + s.sub.label }), el('strong', { text: format(s.sub.value) })));
+    return out;
+  });
+  const naItems = naSegments.map(n => el('li', { class: 'is-na', title: n.reason }, el('i', { class: 'swatch' }), el('span', { class: 'al-label', text: n.label }), el('strong', { text: 'N/A — Data Required' })));
+  return el('div', { class: 'chart alloc' }, bar, el('ul', { class: 'alloc-legend' }, ...keyItems, ...naItems), caption ? el('p', { class: 'caption', text: caption }) : null);
+}
+
 export function sparkline(values, { width = 120, height = 30, color = CARMINE } = {}) {
   const pts = values.map((v, i) => [i, v]).filter(p => typeof p[1] === 'number');
   if (pts.length < 2) return el('span', { class: 'spark-empty' });

@@ -110,7 +110,7 @@ A read-only IT view on the same server and token, at `/it`. The Corporate Financ
 
 - **Modules** (one tab each, with global filters for fiscal year, period, subsidiary, IT category, GL account, project, region, source document and search):
   - **Executive Overview:** Executive Summary, Management Attention, seven KPI cards, Budget vs Actual by month, spend by IT category, top 10 vendors (Pareto), cumulative burn, heatmap, alerts, latest transactions, plus forecast, utilization and data-health side panels.
-  - **Budget Monitoring:** one line per IT account, the commitments waterfall, the account × month heatmap, open IT purchase-order lines, and the budget records found in the transaction feed.
+  - **Budget Monitoring:** the *IT Budget & Payment Monitoring* section (below), one line per IT account, the commitments waterfall, the account × month heatmap, open IT purchase orders with their outstanding commitment, and the budget records found in the transaction feed.
   - **Transaction Explorer:** searchable, sortable and paged ledger. Each line opens the full transaction report, and *Analyse selection* breaks the current selection down.
   - **Spending Analytics:** category treemap, vendors, vendor concentration year over year, spend by software / service (only where evidenced), and spend by project, subsidiary, region (with map), source document and currency.
   - **Trends & Forecast:** monthly versus prior year, a period drill-down (year → quarter → month → category → transactions), a run-rate projection labelled as arithmetic, cumulative spend, seasonality and anomaly markers.
@@ -131,6 +131,35 @@ A read-only IT view on the same server and token, at `/it`. The Corporate Financ
   - A journal whose IT lines net to zero is shown as a *correction / reclassification*. It is not a purchase and is never assigned to a product. Its stated purpose is the journal header memo.
   - The product or service is shown only where the evidence supports it: a genuine NetSuite item, or a unique, unconfirmed planning-workbook suggestion. Otherwise it reads *Unidentified product/service — supporting evidence required*, with the evidence needed.
   - The middleware has no created-from field, so a linked purchase order is reported as not provided rather than guessed.
+- **IT Budget & Payment Monitoring** (`public/it/payments.mjs`, unit-tested with synthetic fixtures). Ten KPI cards: Approved Budget, Actual Expenditure (posted), Paid Expenditure, Unpaid Posted Invoices, Payments in Process, Outstanding PO Commitments, Remaining Budget, Available Budget, Budget Utilization and Overdue Invoices. Also an allocation bar, the payment status of posted IT invoices, and the list of unpaid invoices.
+  - **Formulas:**
+    - *Remaining* = approved budget − posted actuals.
+    - *Available* = remaining − outstanding commitments.
+    - *Utilization* = posted actuals ÷ approved budget.
+    - Paid and unpaid split posted vendor bills. *Payments in process* are part of unpaid, never a further deduction.
+    - A cash payment only settles a payable. It is never added to expenditure.
+  - **Payment status** comes from the bill itself:
+    - *Paid / Settled* is NetSuite's *Paid In Full* status, or an unpaid amount of zero.
+    - For open bills, the amount paid, amount unpaid and amount paid by not-yet-posted payments set the status: *Partially Paid*, *Unpaid* or *Payment in Process*.
+    - *Overdue* means an unpaid balance past the header due date.
+    - A partly paid bill's IT share is allocated pro-rata and labelled so, because payments apply to whole bills.
+    - *Scheduled for Payment* is *N/A — Data Required*: no payment-run or scheduled-date field is exposed.
+  - **Outstanding commitments** are the unbilled amount (`amountunbilled`) of approved, open IT purchase orders, IT share in CAD at the PO's own rate:
+    - Billed amounts leave the PO's unbilled balance and enter posted actuals, so nothing is counted twice.
+    - POs awaiting approval are not commitments. Fully billed, closed and rejected POs carry none.
+    - A PO that mixes IT and other lines and is partly billed is bounded (low–high), because per-line received and billed quantities are not exposed.
+  - **View Details** on every card opens the payment report at the matching level, with:
+    - the formula and reporting period;
+    - the budget position, reconciliation to posted actuals and payment status;
+    - vendor, invoice and PO references;
+    - invoice total, paid, outstanding and in-process amounts in the bill's currency, with the IT share in CAD;
+    - due date, settlement date and source status;
+    - related journal entries, bills awaiting approval, and CSV / Excel export.
+    Selecting a bill or PO opens its transaction report, which adds its settlement or commitment fields.
+  - **Settlement data:** `/api/documents?transactionId=…` (1–20 ids) makes one read-only `GET /api/v1/transactions/:id` per id, three at a time, and returns only whitelisted settlement and commitment fields. Raw NetSuite dates are used only after checking them against the ISO transaction date.
+    - Open bills and open POs load in the background after the ledger.
+    - Settlement dates of bills already paid in full load on request.
+  - **Not exposed by the middleware:** which payment settled which bill, partial-payment dates, bill-to-PO links and per-line received or billed quantities. The report states each of these rather than inferring it.
 - **Planning workbook (session only).** Budget Monitoring can import the IT budget review workbook (`.xlsx`) as a dated planning reference:
   - The file is parsed in the browser (`public/it/workbook.mjs`, no dependencies). It is never uploaded to the server, stored in the browser or committed. Reloading the page or *Remove* discards it.
   - The `Summary` and `Line Analysis` sheets define the group → licence / activity → line structure. Column roles and the fiscal year of each figure are detected, then confirmed or corrected before use. Subtotal rows are kept apart, and the Summary totals are checked against the sum of the lines.
@@ -139,16 +168,18 @@ A read-only IT view on the same server and token, at `/it`. The Corporate Financ
   - IT lines: `/api/lines?accountNumber=5151,…,5156`, in 500-line cursor pages, newest month first, two requests at a time. The 502 and 504 responses the middleware sometimes returns are retried with backoff. The current fiscal year loads first, then open IT purchase orders since the data start (2025-03-31), then the prior fiscal year for comparisons.
   - Vendor names come from transaction headers (`/api/transactions?transactionId=…`, 100 ids per request), never from memo text.
   - A transaction report fetches every GL line of that one transaction (`/api/lines?transactionId=…`, all accounts, so offsetting lines are visible) and its header. Results are kept in the tab's memory only.
+  - Settlement and commitment fields of open bills and POs: `/api/documents?transactionId=…` (above).
   - `/api/sources` checks whether the middleware budget endpoint is readable with the key and returns status only. `/api/meta` returns the environment and user labels.
 - **IT mapping** (`public/it/mapping.mjs`, versioned): GL accounts 5151–5156 under *Expense : Information Technology*. Each line's account name is re-checked against that parent at run time, and mismatches raise a critical alert. Vendor names never identify IT spend. The mapping awaits Finance sign-off.
 - **Calculation rules** (`public/it/model.mjs`, unit-tested with synthetic fixtures):
   - *Actual expenditure* is posted, non-voided GL lines on the mapped IT expense accounts, across all source documents. Purchase orders, unapproved documents and budget records do not post, so nothing is counted twice.
   - *CAD equivalent* takes its magnitude from the middleware's `cadAmount` and its sign from the ledger `amount` (debit − credit, checked server-side). CAD-base lines use `amount` itself. The middleware's `cadAmount` is unsigned on journal-entry credit lines. Data Health lists every line where the sign came from the ledger, and lines without a CAD equivalent are reported, never converted.
-  - *Commitments* are open IT purchase-order lines pending receipt. Partially received lines are listed but not quantified, because received and billed quantities are not in the middleware.
+  - *Commitments* are the unbilled amount of approved, open IT purchase orders (see IT Budget & Payment Monitoring). The figure is bounded, not guessed, where a mixed PO is partly billed.
   - *Budget records* in the transaction feed (record types containing "budget") are never spend. They are listed per transaction and never summed, and are not used as the approved budget while pending approval.
   - The *fiscal year* is assumed to run April–March. Comparisons are with the same period last year, and show N/A (not zero) for periods before the data start.
 - **N/A — Data Required** (shown with the reason, never as zero):
-  - Approved budget, remaining budget, utilization, variance and budget alerts: the middleware budget endpoint answers 403 for this key (missing `budget:read`). Grant that scope, or confirm an approved budget source.
+  - Approved budget, remaining budget, available budget, utilization, variance and budget alerts: the middleware budget endpoint answers 403 for this key (missing `budget:read`). This is a source-access limitation. The dashboard does not widen its own access: the middleware owner would grant that read scope, or Finance would confirm another approved budget source.
+  - Scheduled for payment: no payment-run or scheduled-payment field is exposed.
   - Year-end forecast: no approved forecast source. The run-rate projection is arithmetic only.
   - Cost centre and expense category: empty on every middleware line.
   - Reconciliation to a Finance control total: none is available.
