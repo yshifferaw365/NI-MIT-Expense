@@ -1,4 +1,4 @@
-# NI-MIT Finance Explorer
+# NI-MIT Executive Finance Dashboard
 
 **Architecture:** NI middleware (HTTPS GET) -> tiny protected backend (in memory) -> finance dashboard.
 
@@ -72,14 +72,36 @@ Observations:
 - `cadAmount` (CAD equivalent) was present on every sampled expense posting, with consistent implied exchange rates; it is absent on payable mainlines.
 - `costCentre`, `expenseCategory`, `fundCode`, `areaOfWork`, `activityCode` and `budgetLine` were null on every sampled line.
 
-### Finance Explorer (`server/dashboard-server.mjs` + `public/`)
+### Executive Finance Dashboard (`server/dashboard-server.mjs` + `public/`)
 
-The Finance Explorer is a read-only dashboard of live vendor-bill lines with KPIs, spending charts and filters.
+A read-only executive view of live vendor-bill lines. Every figure is a sum or count of lines returned by the middleware in this browser tab; nothing is estimated, stored or invented.
 
-- **Backend.** `GET /api/lines` requires `Authorization: Bearer <DASHBOARD_ACCESS_TOKEN>`. It forwards only validated `recordType`, `fromDate`, `toDate`, `limit` (10/25/50/100) and `cursor` to one middleware GET. It returns whitelisted fields plus a `source` block (method, path, time, latency) so each response shows where it came from. The middleware key never reaches the browser. The server logs only status, line counts and timings.
-- **Page.** It loads the chosen date range in sequential 100-line cursor pages up to the chosen amount (maximum 3,000 lines), and "Load more" continues.
-  - KPIs, charts and filters (search, account, subsidiary, base currency, expense postings only) work on the loaded lines in browser memory.
-  - Charts use the middleware's own `cadAmount` so subsidiaries are comparable. Base-currency totals are shown separately and never added across currencies.
+- **Backend.** `GET /api/lines` requires `Authorization: Bearer <DASHBOARD_ACCESS_TOKEN>`.
+  - It forwards only validated `recordType`, `fromDate`, `toDate`, `limit` (10/25/50/100) and `cursor` to one middleware GET.
+  - It returns whitelisted fields plus a `source` block (method, path, time, latency), so each response shows where it came from.
+  - The middleware key never reaches the browser. The server logs only status, line counts and timings.
+- **Loading.** The reporting period (month to date, last full month, last 3 or 6 months, or custom) is split into calendar months.
+  - Each month is loaded as its own chain of 100-line cursor pages, newest month first, two months at a time.
+  - The month's first-page `meta.total` gives exact progress. Up to 25,000 lines are loaded per run; **Load more** resumes any unfinished month.
+  - Sections update while data arrives. A month is flagged *partial* until it is fully loaded, and when the period covers only part of it.
+- **Sections** (`public/executive.mjs` holds the calculations; `public/app.js` renders them):
+  - **Executive summary:** total expense postings in CAD equivalent, with plain-language highlights.
+  - **Management attention:** rule-based findings, most severe first.
+    - Open bills older than 60 days and bills pending approval over 30 days (action).
+    - Month-over-month change of 20% or more, single-vendor share of 20% or more, and lines without a CAD equivalent (review).
+    - Postings of CAD 50,000 or more, rejected bills and credits (note).
+    - Thresholds are listed in `THRESHOLDS` and stated in each item.
+  - **Key indicators:** last full month with change and sparkline, posted bills and average bill, active vendors and top-5 concentration, expense lines and median line, open bills, and bills pending approval.
+  - **Monthly spending trend:** by month, or by day for periods of up to 62 days. Partial months are shown lighter.
+  - **Expense by account, vendor and subsidiary:** top 10 ranked bars with a remainder total.
+  - **Currency-separated reporting:** each base currency on its own, with CAD equivalent, share and lines lacking a CAD equivalent.
+  - **Transaction explorer:** line-type filter, sortable columns and paging.
+  - Every chart has a table view, and hover or keyboard focus shows exact values.
+- **Calculation rules.**
+  - *Expense postings* are posted, non-voided expense lines of vendor bills. Payable headers, tax and summary lines are excluded.
+  - Pending-approval and rejected bills do not post, and are reported separately.
+  - Cross-subsidiary totals use only the middleware's `cadAmount`, or `amount` when the base currency is CAD. No exchange rate is applied in the dashboard.
+  - Global filters (search, subsidiary, base currency, expense account) apply to every section.
 - **Not included:** no database, cache, background job or demo data. Only GET is served.
 
 ## Private cloud preview (GitHub Codespaces)
@@ -93,13 +115,13 @@ The dashboard runs inside a codespace. The codespace's forwarded port is **priva
    - `DASHBOARD_ACCESS_TOKEN`: a passphrase you choose, at least 32 characters.
 
    Actions secrets cannot be read or copied, so they must be entered once here, or added under **Settings → Secrets and variables → Codespaces**.
-3. When the codespace opens, the `dashboard` terminal runs `npm run dashboard`. Port 8080 opens in a new browser tab; if a pop-up blocker stops it, use the **Ports** tab → *Finance Explorer (private)* → globe icon. The terminal also prints the private preview URL.
-4. Enter your `DASHBOARD_ACCESS_TOKEN`, choose the dates and select **Load live records**.
+3. When the codespace opens, the `dashboard` terminal runs `npm run dashboard`. Port 8080 opens in a new browser tab; if a pop-up blocker stops it, use the **Ports** tab → *Executive Finance Dashboard (private)* → globe icon. The terminal also prints the private preview URL.
+4. Enter your `DASHBOARD_ACCESS_TOKEN`, choose the reporting period and select **Load live data**.
 
 Keep the port visibility **Private**: never switch it to Public or Organization. Stop the codespace when you are done; it also stops automatically when idle.
 
 To run elsewhere, configure `MIDDLEWARE_BASE_URL`, `MIDDLEWARE_API_KEY` and `DASHBOARD_ACCESS_TOKEN` as hosted secrets and run `npm run dashboard` (`HOST`/`PORT` optional; default `127.0.0.1:8080`) behind the organization's SSO.
 
-IM/IT-specific totals need the middleware owner to confirm which accounts, departments or cost centres represent IM/IT spending.
+IM/IT-specific totals need the middleware owner to confirm which accounts, departments or cost centres represent IM/IT spending. The dashboard already reads `costCentre` and `expenseCategory`, and reports in *Management attention* while they are empty.
 
 **No**: POST/PUT/PATCH/DELETE to middleware, credential exposure, production tests without approval, financial raw-data logging, database, background job, ETL, fake data in dashboard, deployment or merge without review.

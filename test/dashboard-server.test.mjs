@@ -146,9 +146,12 @@ test('serves the read-only page with a restrictive CSP', async () => {
     const page = await fetch(base + '/');
     assert.equal(page.status, 200);
     assert.match(page.headers.get('content-security-policy'), /script-src 'self'/);
-    assert.ok((await page.text()).includes('NI-MIT | Finance Explorer'));
-    assert.equal((await fetch(base + '/app.js')).status, 200);
-    assert.equal((await fetch(base + '/analytics.mjs')).status, 200);
+    assert.ok((await page.text()).includes('NI-MIT | Executive Finance Dashboard'));
+    for (const asset of ['/app.js', '/analytics.mjs', '/executive.mjs']) {
+      const response = await fetch(base + asset);
+      assert.equal(response.status, 200, asset);
+      assert.match(response.headers.get('content-type'), /text\/javascript/);
+    }
   });
 });
 

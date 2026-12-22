@@ -49,7 +49,8 @@ export function parseLinesQuery(searchParams) {
 const STATIC_FILES = {
   '/': { file: new URL('../public/index.html', import.meta.url), type: 'text/html; charset=utf-8' },
   '/app.js': { file: new URL('../public/app.js', import.meta.url), type: 'text/javascript; charset=utf-8' },
-  '/analytics.mjs': { file: new URL('../public/analytics.mjs', import.meta.url), type: 'text/javascript; charset=utf-8' }
+  '/analytics.mjs': { file: new URL('../public/analytics.mjs', import.meta.url), type: 'text/javascript; charset=utf-8' },
+  '/executive.mjs': { file: new URL('../public/executive.mjs', import.meta.url), type: 'text/javascript; charset=utf-8' }
 };
 
 // Only fields confirmed on real /api/v1/transactions/lines records are exposed.
@@ -67,6 +68,8 @@ export function toDashboardRow(line) {
     accountNumber: line.account?.number ?? null,
     accountName: line.account?.name ?? null,
     accountType: line.account?.type ?? null,
+    costCentre: line.costCentre?.name ?? null,           // empty in the middleware today; used to report
+    expenseCategory: line.expenseCategory?.name ?? null, // whether IM/IT spend can be isolated
     entity: line.entity?.name ?? null,
     memo: line.memo ?? null,
     currency: line.currency?.name ?? null,

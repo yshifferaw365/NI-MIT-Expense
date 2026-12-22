@@ -1,5 +1,5 @@
 {
-  "name": "NI-MIT Finance Explorer (private preview)",
+  "name": "NI-MIT Executive Finance Dashboard (private preview)",
   "image": "mcr.microsoft.com/devcontainers/javascript-node:24-bookworm",
   "hostRequirements": { "cpus": 2 },
 
@@ -21,7 +21,7 @@
   // as a PRIVATE port: only you, signed in to GitHub, can open the preview URL.
   "forwardPorts": [8080],
   "portsAttributes": {
-    "8080": { "label": "Finance Explorer (private)", "protocol": "http", "onAutoForward": "openBrowser" }
+    "8080": { "label": "Executive Finance Dashboard (private)", "protocol": "http", "onAutoForward": "openBrowser" }
   },
   "otherPortsAttributes": { "onAutoForward": "ignore" },
 
