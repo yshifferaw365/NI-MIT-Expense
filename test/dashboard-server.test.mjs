@@ -105,5 +105,10 @@ test('serves the read-only page with a restrictive CSP', async () => {
     assert.match(page.headers.get('content-security-policy'), /script-src 'self'/);
     assert.match(await page.text(), /IM\/IT Finance Explorer/);
     assert.equal((await fetch(base + '/app.js')).status, 200);
+    assert.equal((await fetch(base + '/analytics.mjs')).status, 200);
   });
+});
+
+test('expense posting guards are mapped from confirmed middleware line flags', () => {
+  assert.deepEqual({ isTaxLine: toDashboardRow(syntheticLine).isTaxLine, isSummaryLine: toDashboardRow(syntheticLine).isSummaryLine, voided: toDashboardRow(syntheticLine).voided }, { isTaxLine: false, isSummaryLine: false, voided: false });
 });
