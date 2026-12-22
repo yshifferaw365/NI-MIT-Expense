@@ -1,0 +1,33 @@
+{
+  "name": "NI-MIT Finance Explorer (private preview)",
+  "image": "mcr.microsoft.com/devcontainers/javascript-node:24-bookworm",
+  "hostRequirements": { "cpus": 2 },
+
+  // Codespaces asks for these when the codespace is created and stores them as
+  // encrypted, user-owned Codespaces secrets. They are never written to the repository.
+  "secrets": {
+    "MIDDLEWARE_BASE_URL": {
+      "description": "NI middleware HTTPS base URL (the same value as the Actions secret MIDDLEWARE_BASE_URL)."
+    },
+    "MIDDLEWARE_API_KEY": {
+      "description": "Read-only NI middleware key with transaction:read scope (the same value as the Actions secret MIDDLEWARE_API_KEY)."
+    },
+    "DASHBOARD_ACCESS_TOKEN": {
+      "description": "A private passphrase of at least 32 characters that you choose. You type it into the dashboard to load data."
+    }
+  },
+
+  // The dashboard listens on 127.0.0.1:8080 inside the codespace. Codespaces forwards it
+  // as a PRIVATE port: only you, signed in to GitHub, can open the preview URL.
+  "forwardPorts": [8080],
+  "portsAttributes": {
+    "8080": { "label": "Finance Explorer (private)", "protocol": "http", "onAutoForward": "openBrowser" }
+  },
+  "otherPortsAttributes": { "onAutoForward": "ignore" },
+
+  "postAttachCommand": { "dashboard": "npm run dashboard" },
+
+  "customizations": {
+    "codespaces": { "openFiles": ["README.md"] }
+  }
+}

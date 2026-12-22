@@ -56,22 +56,50 @@ Each line has the following fields:
 - **Segments:** `project`, `costCentre`, `expenseCategory`, `fundCode`, `areaOfWork`, `activityCode`, `restriction`, `region`, `budgetLine`, `location`, `item` (each `{id,name}`)
 - **Amounts:** `amount` (signed, in `baseCurrency`, equal to `glAmount`), `foreignAmount` (in `currency{id,name}`), `cadAmount`, `debit`, `credit`, `quantity`, `rate`, `glPosting`, `memo`
 
-Observations from the first pages:
+Query parameters confirmed against the live API (unknown parameters are silently ignored):
+
+- `limit`: page size; this repository never asks for more than 100.
+- `recordType`: for example `vendorbill`.
+- `fromDate` / `toDate`: `YYYY-MM-DD`, on `tranDate`.
+- `cursor`: the previous page's `meta.nextCursor`. Results are ordered by `tranDate` ascending.
+- `meta.total` is sent on the first page only; cursor pages return `total: null`.
+
+Observations:
 
 - With no filter, the first page is non-posting `opportunity` records with zero amounts.
-- `recordType=vendorbill` is honoured. A bill's mainline is a negative Accounts Payable credit; its expense lines are positive debits.
+- The earliest vendor-bill lines are mostly 2025-03-31 cutover entries (`Cutover AP`). Use a date range to see operational bills.
+- A bill's mainline is a negative Accounts Payable credit carrying the vendor (`entity`); its expense lines are positive debits without a vendor, so the dashboard links them to the vendor through `transactionId`.
+- `cadAmount` (CAD equivalent) was present on every sampled expense posting, with consistent implied exchange rates; it is absent on payable mainlines.
 - `costCentre`, `expenseCategory`, `fundCode`, `areaOfWork`, `activityCode` and `budgetLine` were null on every sampled line.
-- `glPosting=true` and unknown parameters are silently ignored.
 
-### Minimal dashboard (`server/dashboard-server.mjs` + `public/`)
+### Finance Explorer (`server/dashboard-server.mjs` + `public/`)
 
-The dashboard is one read-only table of 10 live lines (vendor bills by default) using the confirmed fields above.
+The Finance Explorer is a read-only dashboard of live vendor-bill lines with KPIs, spending charts and filters.
 
-- `GET /api/lines[?recordType=vendorbill]` requires `Authorization: Bearer <DASHBOARD_ACCESS_TOKEN>`. It calls the middleware server-side with `limit=10` and returns only whitelisted fields. The middleware key never reaches the browser.
-- No database, cache, background job or demo data. Only GET is served.
-- Configure `MIDDLEWARE_BASE_URL`, `MIDDLEWARE_API_KEY` and `DASHBOARD_ACCESS_TOKEN` (32+ random characters) as hosted secrets, then run `npm run dashboard` (`HOST`/`PORT` optional; default `127.0.0.1:8080`).
-- The shared token is a minimum gate. When hosted, put the service behind the organization's SSO as well.
+- **Backend.** `GET /api/lines` requires `Authorization: Bearer <DASHBOARD_ACCESS_TOKEN>`. It forwards only validated `recordType`, `fromDate`, `toDate`, `limit` (10/25/50/100) and `cursor` to one middleware GET. It returns whitelisted fields plus a `source` block (method, path, time, latency) so each response shows where it came from. The middleware key never reaches the browser. The server logs only status, line counts and timings.
+- **Page.** It loads the chosen date range in sequential 100-line cursor pages up to the chosen amount (maximum 3,000 lines), and "Load more" continues.
+  - KPIs, charts and filters (search, account, subsidiary, base currency, expense postings only) work on the loaded lines in browser memory.
+  - Charts use the middleware's own `cadAmount` so subsidiaries are comparable. Base-currency totals are shown separately and never added across currencies.
+- **Not included:** no database, cache, background job or demo data. Only GET is served.
 
-Add charts, KPI filters, paging (`meta.nextCursor`) and IM/IT-specific filters only after the real table works and the middleware owner documents the supported filters (for example, by account or department).
+## Private cloud preview (GitHub Codespaces)
+
+The dashboard runs inside a codespace. The codespace's forwarded port is **private**: only you, signed in to GitHub, can open its URL. Nothing is deployed publicly.
+
+1. Open **Code → Codespaces → Create codespace on main**, or go to `https://codespaces.new/yshifferaw365/NI-MIT-Expense?quickstart=1`.
+2. On the creation page, Codespaces asks for the recommended secrets. Enter them there; they are stored as your encrypted Codespaces secrets, not in the repository.
+   - `MIDDLEWARE_BASE_URL`: same value as the Actions secret.
+   - `MIDDLEWARE_API_KEY`: same value as the Actions secret.
+   - `DASHBOARD_ACCESS_TOKEN`: a passphrase you choose, at least 32 characters.
+
+   Actions secrets cannot be read or copied, so they must be entered once here, or added under **Settings → Secrets and variables → Codespaces**.
+3. When the codespace opens, the `dashboard` terminal runs `npm run dashboard`. Port 8080 opens in a new browser tab; if a pop-up blocker stops it, use the **Ports** tab → *Finance Explorer (private)* → globe icon. The terminal also prints the private preview URL.
+4. Enter your `DASHBOARD_ACCESS_TOKEN`, choose the dates and select **Load live records**.
+
+Keep the port visibility **Private**: never switch it to Public or Organization. Stop the codespace when you are done; it also stops automatically when idle.
+
+To run elsewhere, configure `MIDDLEWARE_BASE_URL`, `MIDDLEWARE_API_KEY` and `DASHBOARD_ACCESS_TOKEN` as hosted secrets and run `npm run dashboard` (`HOST`/`PORT` optional; default `127.0.0.1:8080`) behind the organization's SSO.
+
+IM/IT-specific totals need the middleware owner to confirm which accounts, departments or cost centres represent IM/IT spending.
 
 **No**: POST/PUT/PATCH/DELETE to middleware, credential exposure, production tests without approval, financial raw-data logging, database, background job, ETL, fake data in dashboard, deployment or merge without review.
