@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { buildMiddlewareRequest, probeMiddleware, summarizeShape } from '../scripts/middleware-preflight.mjs';
+import { buildMiddlewareRequest, parsePageQuery, probeMiddleware, summarizeShape } from '../scripts/middleware-preflight.mjs';
 
 const config = {
   MIDDLEWARE_BASE_URL: 'https://middleware.example.invalid',
@@ -17,33 +17,45 @@ test('only HTTPS read-only GET with server-side key', () => {
 });
 
 test('refuses to call API without bounded page query', () => {
-  assert.throws(() => buildMiddlewareRequest({ ...config, MIDDLEWARE_PAGE_QUERY: '' }), /No request was sent/);
+  for (const pageQuery of ['', '?', 'limit=10', '?recordType=vendorbill', '?limit=0', '?limit=5000']) {
+    assert.throws(() => buildMiddlewareRequest({ ...config, MIDDLEWARE_PAGE_QUERY: pageQuery }), /No request was sent/);
+  }
+});
+
+test('keeps a documented filter alongside the limit', () => {
+  assert.deepEqual(parsePageQuery('?limit=10&recordType=vendorbill'), { limit: '10', recordType: 'vendorbill' });
 });
 
 test('refuses insecure middleware URL', () => {
   assert.throws(() => buildMiddlewareRequest({ ...config, MIDDLEWARE_BASE_URL: 'http://example.org' }), /HTTPS/);
 });
 
-test('reports fields and row count without financial values', async () => {
+test('reports fields, row count and timings without financial values', async () => {
   const result = await probeMiddleware(config, async (_url, options) => {
     assert.equal(options.method, 'GET');
-    return new Response(JSON.stringify({ data: { lines: [{ amount: 9231, costCentre: 'A1' }] } }), {
+    assert.equal(options.headers['ni-middleware-key'], config.MIDDLEWARE_API_KEY);
+    return new Response(JSON.stringify({ data: [{ amount: 9231, account: { name: 'Hidden Ltd', number: '6100' } }], meta: { total: 77 } }), {
       headers: { 'content-type': 'application/json' }
     });
   });
-  assert.deepEqual(result, {
+  const { responseHeadersMs, totalMs, ...rest } = result;
+  assert.ok(Number.isInteger(responseHeadersMs) && Number.isInteger(totalMs));
+  assert.deepEqual(rest, {
     httpStatus: 200,
+    requestPath: '/api/v1/transactions/lines',
+    timeoutMs: 60000,
     recordsInReturnedPage: 1,
-    firstRecordFields: ['amount', 'costCentre'],
-    topLevelFields: ['data']
+    firstRecordFields: ['account.name', 'account.number', 'amount'],
+    topLevelFields: ['data', 'meta']
   });
-  assert.ok(!JSON.stringify(result).includes('9231'));
+  const printed = JSON.stringify(result);
+  assert.ok(!printed.includes('9231') && !printed.includes('Hidden') && !printed.includes('example.invalid'));
 });
 
 test('403 does not expose response body or key', async () => {
   await assert.rejects(
     probeMiddleware(config, async () => new Response('private backend details', { status: 403 })),
-    error => error.message.includes('403') && !error.message.includes('private')
+    error => error.message.includes('403') && !error.message.includes('private') && !error.message.includes(config.MIDDLEWARE_API_KEY)
   );
 });
 

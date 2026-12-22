@@ -5,8 +5,14 @@ on:
   workflow_dispatch:
     inputs:
       page_query:
-        description: 'API-documented bounded page query (example: ?limit=10 ONLY if the API supports it)'
+        description: 'Bounded page query: ?limit=10 (optionally &recordType=vendorbill)'
         required: true
+        default: '?limit=10'
+        type: string
+      timeout_ms:
+        description: 'Middleware response timeout in ms (the lines endpoint takes ~10 s server-side)'
+        required: true
+        default: '60000'
         type: string
 
 permissions:
@@ -15,7 +21,7 @@ permissions:
 jobs:
   one-read-only-get:
     runs-on: ubuntu-latest
-    timeout-minutes: 2
+    timeout-minutes: 5
     steps:
       - uses: actions/checkout@v6
       - uses: actions/setup-node@v6
@@ -36,4 +42,5 @@ jobs:
           MIDDLEWARE_BASE_URL: ${{ secrets.MIDDLEWARE_BASE_URL }}
           MIDDLEWARE_API_KEY: ${{ secrets.MIDDLEWARE_API_KEY }}
           MIDDLEWARE_PAGE_QUERY: ${{ inputs.page_query }}
+          MIDDLEWARE_TIMEOUT_MS: ${{ inputs.timeout_ms }}
         run: npm run middleware:preflight
