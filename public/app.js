@@ -116,9 +116,37 @@ function renderSource() {
     `last response ${new Date(last.fetchedAt).toLocaleTimeString()} · average ${averageSeconds.toFixed(1)} s · ` +
     'held in this browser tab only, nothing stored.');
 }
+// Explain the scope of live data already loaded; no additional API calls or inferred spending.
+function updateExecutivePanels(summary) {
+  const loaded = state.rows.length;
+  const total = Number.isFinite(state.total) ? state.total : null;
+  const range = state.query ? state.query.fromDate + ' to ' + state.query.toDate : 'selected reporting period';
+  const scope = total !== null
+    ? loaded.toLocaleString() + ' of ' + total.toLocaleString() + ' matching lines loaded'
+    : loaded.toLocaleString() + ' lines loaded';
+  setText('executiveSummary',
+    'For ' + range + ', ' + scope + '. Current filters show ' +
+    summary.expenses.length.toLocaleString() + ' qualifying expense posting lines and ' +
+    summary.bills.toLocaleString() + ' distinct vendor-bill transactions. ' +
+    'KPIs and charts summarize the loaded lines only, not the full organization.');
+  const warnings = [];
+  if (state.hasMore || (total !== null && loaded < total)) {
+    const remaining = total !== null ? 'Approximately ' + Math.max(total - loaded, 0).toLocaleString() + ' matching lines remain.' : 'More matching lines are available.';
+    warnings.push('Partial reporting coverage: ' + remaining + ' Use Load more or narrow the date range.');
+  }
+  if (summary.cadCoverage.withCad < summary.cadCoverage.expenses) {
+    warnings.push('CAD equivalents are missing for ' +
+      (summary.cadCoverage.expenses - summary.cadCoverage.withCad).toLocaleString() +
+      ' displayed expense postings; cross-subsidiary amounts are incomplete.');
+  }
+  warnings.push('IM/IT spending is not separately classified until the account or cost-centre mapping is verified.');
+  setText('managementAttention', warnings.join(' '));
+}
+
 function render() {
   if (!state.rows.length) return;
   const summary = deriveSnapshot(state.rows, currentFilters());
+  updateExecutivePanels(summary);
   const shown = $('expensesOnly').checked ? summary.expenses : summary.visible;
   renderRows(shown);
   setText('recordCount', shown.length + ' of ' + state.rows.length.toLocaleString() + ' loaded lines shown' +
@@ -176,6 +204,8 @@ function resetView(message) {
   Object.assign(state, { rows: [], total: null, nextCursor: null, hasMore: false, requests: [], query: null });
   tbody.replaceChildren();
   setText('recordCount', 'No records loaded');
+  setText('executiveSummary', 'Load financial records to see a verified summary of the selected period and loaded transaction coverage.');
+  setText('managementAttention', 'Full reporting coverage and IM/IT expense mapping must be verified before figures are treated as official financial results.');
   for (const id of ['kpiLines', 'kpiExpenses', 'kpiBills', 'kpiAccounts', 'kpiSubsidiaries']) setText(id, '—');
   for (const id of ['accountsChart', 'trendChart', 'vendorsChart', 'subsidiariesChart', 'currencyTotals']) $(id).replaceChildren();
   if (message) setStatus(message, true);
