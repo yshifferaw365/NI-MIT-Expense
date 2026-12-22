@@ -2,7 +2,8 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { isNA } from '../public/it/model.mjs';
 import {
-  APPROVED_BUDGET_NA, SCHEDULED_NA, budgetPosition, classifyInvoice, documentsNeeded, invoiceSettlement, paymentPosition, planningPosition, poCommitments
+  APPROVED_BUDGET_NA, SCHEDULED_NA, budgetPosition, classifyInvoice, commitmentDisplay, commitmentStatus, commitmentValue, documentsNeeded, invoiceSettlement, paymentPosition,
+  planningPosition, poCommitments, settlementStatus
 } from '../public/it/payments.mjs';
 
 // Synthetic fixtures only: invented documents, vendors and amounts.
@@ -79,6 +80,56 @@ test('PO commitments: unbilled amounts, exact where determinable and bounded whe
   assert.deepEqual(c.pendingApproval.map(g => g.id), ['P4'], 'unapproved POs are not commitments');
   assert.deepEqual(c.settled.map(g => g.id), ['P5']);
   assert.deepEqual([c.exact, c.low, c.high, c.exactCount, c.boundedCount, c.unresolved], [900, 1070, 1500, 2, 2, 1]);
+});
+
+test('unresolved purchase orders are never shown as zero: loading, unavailable, partial, zero and complete are distinct', () => {
+  const rows = ['Q1', 'Q2', 'Q3'].map((id, i) => ({ ...line({ recordType: 'purchaseorder', transactionId: id, tranId: id, status: 'Purchase Order : Pending Receipt', glPosting: false }), lineKey: id + '-1', amount: 100 * (i + 1), cadAmount: 100 * (i + 1) }));
+  const full = id => [id, { amountUnbilled: Number(id.slice(1)) * 100, baseTotal: Number(id.slice(1)) * 100, lines: [{ lineKey: id + '-1', amount: Number(id.slice(1)) * 100, mainline: false }] }];
+  // 1. nothing read yet: loading, and the value is Loading, not 0
+  const loading = poCommitments(rows, { documents: new Map() });
+  assert.deepEqual([loading.total, loading.resolvedCount, loading.low, loading.high], [3, 0, null, null]);
+  const ls = commitmentStatus(loading);
+  assert.equal(ls.state, 'loading');
+  assert.equal(commitmentValue(loading, ls).loading, true);
+  // 2. every balance unreadable: unavailable (N/A), never 0
+  const failed = poCommitments(rows, { documents: new Map(rows.map(r => [r.transactionId, { error: 'HTTP_502' }])) });
+  const fs = commitmentStatus(failed);
+  assert.equal(fs.state, 'unavailable');
+  assert.ok(isNA(commitmentValue(failed, fs)));
+  assert.equal(failed.low, null);
+  // 3. some read: partial, counting only what was read
+  const partial = poCommitments(rows, { documents: new Map([full('Q1'), ['Q2', { error: 'HTTP_502' }]]) });
+  const ps = commitmentStatus(partial);
+  assert.equal(ps.state, 'partial');
+  assert.match(ps.text, /1 of 3 open POs read; 1 loading, 1 unreadable/);
+  assert.equal(commitmentValue(partial, ps), 100);
+  // 4. all read: complete; and genuinely nothing unbilled is a verified zero
+  const done = poCommitments(rows, { documents: new Map([full('Q1'), full('Q2'), full('Q3')]) });
+  assert.deepEqual([commitmentStatus(done).state, commitmentValue(done)], ['complete', 600]);
+  const billed = poCommitments(rows, { documents: new Map(['Q1', 'Q2', 'Q3'].map(id => [id, { amountUnbilled: 0, baseTotal: 100, lines: [{ lineKey: id + '-1', amount: 100 }] }])) });
+  assert.deepEqual([commitmentStatus(billed).state, commitmentValue(billed)], ['zero', 0]);
+  // 5. purchase-order lines not loaded at all: loading, not "no POs"
+  assert.equal(commitmentStatus(poCommitments([], {}), { poLoaded: false }).state, 'loading');
+  // Before any PO line arrives the partial sum is 0: it must still read as loading, never as CAD 0.
+  const none = poCommitments([], {}), early = commitmentStatus(none, { poLoaded: false });
+  assert.equal(none.low, 0);
+  assert.equal(commitmentValue(none, early).loading, true);
+  assert.deepEqual([commitmentDisplay(none, String, early).text, commitmentDisplay(none, String, early).drawable], ['Loading…', false]);
+  assert.equal(commitmentValue(none, commitmentStatus(none, { poLoaded: true })), 0, 'all PO lines loaded and none open: a genuine zero');
+  assert.equal(commitmentStatus(poCommitments([], {}), { poLoaded: true }).state, 'zero');
+});
+
+test('settlement figures are loading or partial while bills are unclassified, never a silent zero', () => {
+  const bills = [line({ transactionId: 'S1' }), line({ transactionId: 'S2' })];
+  const view = { actualRows: bills, actual: { cad: 200 }, today: TODAY };
+  const headers = new Map([['S1', header('AP Invoice : Open')], ['S2', header('AP Invoice : Open')]]);
+  const none = paymentPosition(view, { headers, documents: new Map() });
+  assert.equal(settlementStatus(none, none.totals.paid).state, 'loading');
+  const half = paymentPosition(view, { headers, documents: new Map([['S1', doc(100, 0)]]) });
+  assert.equal(settlementStatus(half, half.totals.paid).state, 'partial');
+  const all = paymentPosition(view, { headers, documents: new Map([['S1', doc(100, 0)], ['S2', doc(0, 100)]]) });
+  assert.equal(settlementStatus(all, all.totals.paid).state, 'complete');
+  assert.equal(settlementStatus(all, all.totals.inProcess).state, 'zero', 'a classified zero is a verified zero');
 });
 
 test('remaining = budget − posted actuals; available = remaining − commitments; payments never deducted again', () => {

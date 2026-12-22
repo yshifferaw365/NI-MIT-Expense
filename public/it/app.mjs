@@ -324,6 +324,14 @@ const ctx = {
   openTransaction: row => ctx.openReport({ kind: 'transaction', transactionId: String(row.transactionId), label: `${row.tranId ?? 'Transaction'} · ${recordLabel(row.recordType)}` }),
   fetchTransaction,
   loadDocuments,
+  /** Asks the middleware again (read-only GET) for documents whose settlement or unbilled fields could not be read. */
+  retryDocuments: async (onProgress = () => {}) => {
+    const failed = [...state.documents.values()].filter(d => d.error).map(d => String(d.transactionId));
+    for (const id of failed) { state.documents.delete(id); state.docRetries.delete(id); }
+    state.docLoad.failed = Math.max(0, state.docLoad.failed - failed.length);
+    render();
+    return loadDocuments(failed, onProgress);
+  },
   /** Settlement fields of one document (cached for the session). */
   fetchDocument: async id => { await loadDocuments([id]); return state.documents.get(String(id)) ?? null; },
   /** Shared context for drill dimensions: headers, transaction index (all loaded lines), planning workbook. */

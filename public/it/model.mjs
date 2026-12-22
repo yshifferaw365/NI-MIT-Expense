@@ -40,7 +40,50 @@ export const THRESHOLDS = Object.freeze({
   staleHours: 72          // newest modification seen in the loaded lines
 });
 
-export const BUDGET_NA = na('The middleware budget endpoint exists, but the dashboard key is not authorized for it.', 'Grant the dashboard middleware key the budget:read scope.');
+export const BUDGET_NA = na('The middleware budget endpoint refuses the dashboard key (HTTP 403, missing scope budget:read). This is a source-access limitation, not a zero budget.',
+  'The middleware owner grants the dashboard key the read-only budget:read scope, or Finance confirms another authoritative approved-budget source.');
+/** A value that is still loading: shown as “Loading…”, never as zero or N/A. */
+export const loadingValue = reason => Object.freeze({ na: true, loading: true, reason, needs: null });
+
+// ---------- data states ----------
+// Every KPI carries one of these, so loading, partial, unavailable, genuine zero and calculation errors are never confused.
+export const STATES = Object.freeze({
+  loading: { label: 'Loading', tone: 'info' },
+  partial: { label: 'Partial', tone: 'warning' },
+  unavailable: { label: 'Data required', tone: 'na' },
+  zero: { label: 'Zero · complete data', tone: 'ok' },
+  complete: { label: 'Complete', tone: 'ok' },
+  error: { label: 'Check calculation', tone: 'critical' }
+});
+export const dataStatus = (state, text) => Object.freeze({ state, text, ...STATES[state] });
+/** Status of the approved budget source from the live availability check. */
+export function budgetStatus(sources = {}) {
+  const b = sources.budget;
+  if (!b) return dataStatus('loading', 'Checking the budget source…');
+  if (b.httpStatus === 403) return dataStatus('unavailable', 'Budget endpoint answers HTTP 403: the key lacks budget:read.');
+  if (b.available) return dataStatus('unavailable', 'Budget endpoint readable; its fields are not yet confirmed for use.');
+  return dataStatus('unavailable', `Budget source unavailable: ${b.reason ?? 'no response'}`);
+}
+/**
+ * Completeness and reconciliation of posted actuals: months loaded, loaded lines against the middleware's reported
+ * totals, lines without a CAD equivalent, and (when given) the difference between components and the total.
+ */
+export function ledgerStatus(view, { componentDifference = null } = {}) {
+  const h = view.health ?? {}, m = h.completeness ?? { loadedMonths: 0, months: 0 }, r = h.reconciliation ?? { checkedChains: 0, difference: 0 };
+  const rowsIn = view.actualRows ?? [];
+  if (!view.health) { // a view without load tracking (e.g. a synthetic scope): only the component check applies
+    if (typeof componentDifference === 'number' && Math.abs(componentDifference) >= 0.01) return dataStatus('error', `Components differ from the total by ${formatCad(componentDifference)}.`);
+    return rowsIn.length ? dataStatus('complete', 'Components reconcile to the total.') : dataStatus('zero', 'No posted IT lines in scope.');
+  }
+  if (!m.loadedMonths && !rowsIn.length) return dataStatus('loading', 'Loading ledger lines…');
+  if (r.checkedChains && r.difference !== 0) return dataStatus('error', `Loaded lines differ from the middleware's reported totals by ${r.difference} line${Math.abs(r.difference) === 1 ? '' : 's'}.`);
+  if (typeof componentDifference === 'number' && Math.abs(componentDifference) >= 0.01) return dataStatus('error', `Components differ from the total by ${formatCad(componentDifference)}.`);
+  if (!view.loadComplete) return dataStatus('partial', `${m.loadedMonths} of ${m.months} fiscal-year months loaded.`);
+  const missing = view.actual?.missingCad ?? 0;
+  if (missing) return dataStatus('partial', `All months loaded; ${missing} line${missing === 1 ? '' : 's'} without a CAD equivalent excluded (CAD impact N/A).`);
+  if (!rowsIn.length || view.actual?.cad === 0) return dataStatus('zero', 'No posted IT lines in scope; every month is loaded.');
+  return dataStatus('complete', r.checkedChains ? `All ${m.months} months loaded; line counts match the middleware's totals.` : `All ${m.months} months loaded.`);
+}
 export const FORECAST_NA = na('No approved forecast is available from the middleware.', 'Provide an approved IT forecast source.');
 export const COST_CENTRE_NA = na('Cost centre is empty on every line returned by the middleware.', 'Populate cost centre in NetSuite or confirm the IT cost-centre list.');
 
@@ -451,8 +494,8 @@ export function buildItView(input) {
     budgetEntries: budgetEntries(scoped, mapping),
     loadComplete, load, sources
   };
-  view.kpis = kpis(view);
   view.health = dataHealth(view, { rows: scoped, actualRows: fyActualRows, poRows, vendors, mapping });
+  view.kpis = kpis(view);
   view.alerts = alerts(view);
   view.summary = executiveSummary(view);
   return view;
@@ -486,34 +529,37 @@ export function budgetEntries(rows, mapping = IT_MAPPING) {
 
 // ---------- KPIs ----------
 function kpis(view) {
-  const { actual, change, commitments: c, projection, prior, range } = view;
+  const { actual, change, projection, prior, range } = view;
   const priorLabel = prior.state === 'available' ? `vs same period last year (${formatCad(prior.summary.cad, { compact: true })})`
     : prior.state === 'loading' ? 'Prior-year comparison loading…' : 'Prior year: N/A before data start';
+  const budget = budgetStatus(view.sources);
+  const needsBudget = dataStatus('unavailable', 'Needs the approved budget (budget source: HTTP 403).');
+  const ledger = ledgerStatus(view);
+  const runRate = projection && !projection.complete ? { label: 'Run-rate projection (arithmetic, not a forecast)', value: projection.projection }
+    : projection?.complete ? null : { label: 'Run-rate projection (arithmetic, not a forecast)', text: view.loadComplete ? 'N/A for this period' : 'Loading…' };
   return [
     {
-      id: 'budget', label: 'Approved Budget', icon: 'budget', value: BUDGET_NA,
-      note: BUDGET_NA.reason + (view.budgetEntries.list.length ? ` The transaction feed holds ${view.budgetEntries.list.length} IT budget transaction${view.budgetEntries.list.length === 1 ? '' : 's'}, ${view.budgetEntries.approved ? `${view.budgetEntries.approved} approved` : 'none approved'}.` : ''),
-      formula: 'Σ approved IT budget for the fiscal year (by IT account or cost centre).'
+      id: 'budget', label: 'Approved Budget', icon: 'budget', value: BUDGET_NA, status: budget,
+      note: 'Source-access limitation, not a zero budget.' + (view.budgetEntries.list.length ? ` ${view.budgetEntries.list.length} IT budget transaction${view.budgetEntries.list.length === 1 ? '' : 's'} in the feed, ${view.budgetEntries.approved ? `${view.budgetEntries.approved} approved` : 'none approved'}; not used.` : ''),
+      formula: 'Σ approved IT budget for the fiscal year (by IT account or cost centre), from an authorised budget source.'
     },
     {
-      id: 'actual', label: 'Actual Expenditure', icon: 'actual', value: actual.cad, change, changeLabel: priorLabel,
+      id: 'actual', label: 'Actual Expenditure', icon: 'actual', value: ledger.state === 'loading' ? loadingValue('Ledger lines are loading.') : ledger.state === 'zero' ? 0 : actual.cad, change, changeLabel: priorLabel,
+      status: ledger, partial: ledger.state === 'partial',
       note: `${actual.lines.toLocaleString()} posted GL lines · ${range.label}`,
-      formula: 'Σ CAD equivalent of posted, non-voided GL lines on mapped IT accounts dated in the period. Purchase orders and unapproved documents do not post and are excluded.'
+      formula: 'Σ CAD equivalent of posted, non-voided GL lines on mapped IT accounts dated in the period (ledger sign). Purchase orders and unapproved documents do not post and are excluded.'
     },
+    // Replaced by the purchase-order commitment model once settlement documents are applied (payments.mjs).
+    { id: 'commitments', label: 'Outstanding PO Commitments', icon: 'commit', value: loadingValue('Open purchase-order balances are loading.'), status: dataStatus('loading', 'Loading open purchase orders…'),
+      formula: 'Σ unbilled amount of approved, open IT purchase orders (IT share, CAD).' },
+    { id: 'remaining', label: 'Remaining Budget', icon: 'remaining', value: BUDGET_NA, status: needsBudget, formula: 'Approved budget − posted actuals. Outstanding commitments are deducted separately, in Available Budget (Budget Monitoring).' },
+    { id: 'utilization', label: 'Budget Utilization', icon: 'gauge', value: BUDGET_NA, status: needsBudget, formula: 'Posted actuals ÷ approved budget.' },
     {
-      id: 'commitments', label: 'Commitments', icon: 'commit', value: c.pendingReceipt.lines || c.partial.lines ? c.pendingReceipt.cad : 0,
-      note: `${c.pendingReceipt.lines} open PO line${c.pendingReceipt.lines === 1 ? '' : 's'} pending receipt` + (c.partial.lines ? ` · ${c.partial.lines} partially received not included` : ''),
-      partial: c.partial.lines > 0,
-      formula: 'Σ CAD equivalent of open (not closed) IT purchase-order lines whose PO is pending receipt. Partially received POs are excluded because the middleware does not provide received or billed quantities.'
+      id: 'forecast', label: 'Approved Forecast (Year-End)', icon: 'forecast', value: FORECAST_NA, status: dataStatus('unavailable', 'No approved forecast source.'),
+      secondary: runRate,
+      formula: 'Approved year-end forecast: no source is available. The run-rate projection beneath is a separate arithmetic figure (fiscal-year actual ÷ days elapsed × days in the fiscal year), not a forecast.'
     },
-    { id: 'remaining', label: 'Remaining Budget', icon: 'remaining', value: BUDGET_NA, formula: 'Approved budget − posted actuals. Outstanding commitments are deducted separately, in Available Budget (Budget Monitoring).' },
-    { id: 'utilization', label: 'Budget Utilization', icon: 'gauge', value: BUDGET_NA, formula: 'Posted actuals ÷ approved budget.' },
-    {
-      id: 'forecast', label: 'Forecast (Year-End)', icon: 'forecast', value: FORECAST_NA,
-      secondary: projection && !projection.complete ? { label: 'Run-rate projection', value: projection.projection } : null,
-      formula: 'Approved year-end forecast. The run-rate projection shown beneath is arithmetic only: fiscal-year actual ÷ days elapsed × days in the fiscal year.'
-    },
-    { id: 'variance', label: 'Variance (Budget − Forecast)', icon: 'variance', value: BUDGET_NA, formula: 'Approved budget − year-end forecast.' }
+    { id: 'variance', label: 'Variance (Budget − Forecast)', icon: 'variance', value: BUDGET_NA, status: dataStatus('unavailable', 'Needs the approved budget and an approved forecast.'), formula: 'Approved budget − approved year-end forecast.' }
   ];
 }
 
@@ -566,7 +612,6 @@ function alerts(view) {
   if (signed.length) push('cadSign', 'info', `CAD sign taken from the ledger on ${signed.length} line${signed.length === 1 ? '' : 's'}`, 'The middleware cadAmount is unsigned on these journal credit lines; the dashboard uses its magnitude with the sign of debit − credit.', keys(signed));
   if (health.vendors.unresolved) push('vendorUnresolved', 'info', `${health.vendors.unresolved} bill line${health.vendors.unresolved === 1 ? '' : 's'} with an unresolved vendor`, 'Vendor lookup did not return an entity for these transactions.');
   if (actual.large.length) push('large', 'info', `${actual.large.length} IT posting${actual.large.length === 1 ? '' : 's'} of ${formatCad(THRESHOLDS.largeCad, { compact: true })} or more`, `Largest: ${actual.large[0].tranId ?? '—'} · ${formatCad(itCad(actual.large[0]), { compact: true })}.`, keys(actual.large));
-  if (view.commitments.partial.lines) push('partialPo', 'info', `${view.commitments.partial.lines} partially received IT PO line${view.commitments.partial.lines === 1 ? '' : 's'}`, `Gross ${formatCad(view.commitments.partial.cad, { compact: true })}; the outstanding part cannot be determined from the middleware.`);
   if (health.freshness.ageHours !== null && health.freshness.ageHours > THRESHOLDS.staleHours) push('stale', 'warning', 'Source data may be stale', `Newest modification in the loaded lines is about ${Math.round(health.freshness.ageHours)} hours old.`);
   push('costCentre', 'info', 'Cost-centre rules unavailable', COST_CENTRE_NA.reason);
   push('overBudget', 'info', 'Budget-based alerts unavailable', BUDGET_NA.reason + ' ' + BUDGET_NA.needs);
@@ -621,20 +666,19 @@ function dataHealth(view, { rows, actualRows, poRows, vendors, mapping }) {
 
 // ---------- executive summary ----------
 function executiveSummary(view) {
-  const { actual, range, fy, prior, change, commitments: c, projection } = view;
+  const { actual, range, fy, prior, change, projection } = view;
   if (actual.cad === null) return { headline: 'No posted IT expenditure in the selected scope.', points: [] };
   const points = [];
   const priorText = prior.state === 'available'
     ? `, ${change === null ? 'with no spend' : `${change >= 0 ? 'up' : 'down'} ${Math.round(Math.abs(change) * 100)}%`} on the same period last year (${formatCad(prior.summary.cad, { compact: true })})`
     : '';
   const headline = `IT spend is ${formatCad(actual.cad, { compact: true })} for ${fyLabel(fy)} ${range.label.toLowerCase()}${priorText}.`;
-  points.push('Budget, utilization and remaining budget are N/A: the dashboard key is not authorized for middleware budget data (budget:read).');
+  points.push('Approved budget, remaining budget, utilization and variance are N/A — Data Required: the budget endpoint answers HTTP 403 for the dashboard key (budget:read). This is a source-access limitation, not a zero budget.');
   const topCategory = [...actual.categories].sort((a, b) => b.cad - a.cad)[0];
   if (topCategory) points.push(`Largest IT category: ${topCategory.label}, ${formatCad(topCategory.cad, { compact: true })} (${Math.round(topCategory.share * 100)}%).`);
   const top = view.pareto.items[0];
   if (top) points.push(`Top vendor: ${top.label} (${Math.round(top.share * 100)}% of vendor-attributed spend). ${view.pareto.toEighty ? `${view.pareto.toEighty} vendors make up 80% of vendor-attributed spend.` : ''}`.trim());
-  points.push(`Open commitments: ${formatCad(c.pendingReceipt.cad, { compact: true })} on ${c.pendingReceipt.lines} IT PO line${c.pendingReceipt.lines === 1 ? '' : 's'} pending receipt${c.partial.lines ? `; ${c.partial.lines} partially received line${c.partial.lines === 1 ? '' : 's'} cannot be quantified` : ''}.`);
-  if (projection && !projection.complete) points.push(`Run-rate projection (arithmetic, not a forecast): ${formatCad(projection.projection, { compact: true })} for the full fiscal year.`);
+  if (projection && !projection.complete) points.push(`Run-rate projection (arithmetic, not an approved forecast): ${formatCad(projection.projection, { compact: true })} for the full fiscal year. Approved forecast: N/A.`);
   if (!view.loadComplete) points.push('Figures are partial until every month has loaded.');
   return { headline, points };
 }

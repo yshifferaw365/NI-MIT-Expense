@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
+import { readdirSync, readFileSync } from 'node:fs';
 import { createDashboardHandler, parseLinesQuery, toDashboardRow } from '../server/dashboard-server.mjs';
 
 // Synthetic only: the middleware is replaced by an in-test function; no real call is made.
@@ -251,7 +252,14 @@ test('serves the IT dashboard and its modules with the same restrictive CSP', as
       assert.match(page.headers.get('content-security-policy'), /script-src 'self'/);
       assert.ok((await page.text()).includes('NI-MIT | IT Budget & Transaction Dashboard'));
     }
-    for (const asset of ['app', 'model', 'mapping', 'charts', 'ui', 'views', 'drill', 'workbook', 'report', 'payments']) {
+    // Every module the IT pages import must be served, or the dashboard fails to start in the browser.
+    const dir = new URL('../public/it/', import.meta.url);
+    const imported = new Set(['app']);
+    for (const file of readdirSync(dir).filter(f => f.endsWith('.mjs'))) {
+      for (const m of readFileSync(new URL(file, dir), 'utf8').matchAll(/from '\.\/([a-z]+)\.mjs'/g)) imported.add(m[1]);
+    }
+    assert.ok(imported.has('evidence') && imported.has('payments'));
+    for (const asset of imported) {
       const response = await fetch(`${base}/it/${asset}.mjs`);
       assert.equal(response.status, 200, asset);
       assert.match(response.headers.get('content-type'), /text\/javascript/);

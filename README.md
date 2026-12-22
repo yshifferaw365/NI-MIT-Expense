@@ -160,6 +160,30 @@ A read-only IT view on the same server and token, at `/it`. The Corporate Financ
     - Open bills and open POs load in the background after the ledger.
     - Settlement dates of bills already paid in full load on request.
   - **Not exposed by the middleware:** which payment settled which bill, partial-payment dates, bill-to-PO links and per-line received or billed quantities. The report states each of these rather than inferring it.
+- **KPI data states** (`dataStatus` in `public/it/model.mjs`, `commitmentStatus` and `settlementStatus` in `public/it/payments.mjs`). Every KPI card and report headline shows its exact value, or why there is none, with one of six states:
+  - *Loading*: the source is still being read. Shown as *Loading…*, never as zero.
+  - *Partial*: some months, bills or purchase orders are not read yet or could not be read; the figure covers the rest and says what is missing.
+  - *Data required*: no authoritative source (approved budget, forecast). Shown as *N/A — Data Required* with the reason.
+  - *Zero · complete data*: everything was read and the amount really is zero.
+  - *Complete*: all months loaded and line counts match the middleware's totals.
+  - *Check calculation*: line counts or components do not reconcile.
+  - Outstanding PO commitments stay *Loading…* until open purchase orders are read, and *N/A* when the middleware cannot return their unbilled amounts. Unread POs are counted as unread, never as zero. *Retry* asks the middleware again for documents it could not return.
+  - Approved Forecast (Year-End) is *N/A*. The run-rate projection is shown separately, labelled as arithmetic.
+- **Management Attention evidence** (`public/it/evidence.mjs`, unit-tested with synthetic fixtures). Each warning opens a full evidence report:
+  - *Possible duplicate bills:* each group with its vendor, date and amount, every bill with its transaction ID, date, GL accounts and CAD, and the potential exposure (the bills after the first-entered one). Exposure is labelled *unverified*. Nothing is deducted, removed or excluded from any total.
+  - *Spending anomalies:* the month's actual, the three trailing months and their average, the CAD difference and % deviation, the contribution of each category, vendor and GL account, and the largest transactions.
+  - *Pending approval:* the total pending amount (partial where a document has no CAD equivalent), each document's vendor, accounts, status, approval status and age, age buckets, and pending by vendor and account. Posted expenditure is reported separately.
+  - *Missing CAD equivalents:* the affected lines and transactions, original amounts by base and transaction currency (never converted), affected GL accounts, the exception list and a reconciliation of the scope. The CAD impact is *Unavailable*, not zero.
+- **Every report** also carries:
+  - a financial headline;
+  - *Recommended management action*;
+  - *Data completeness and reconciliation*: months loaded, line counts against the middleware, CAD coverage, the breakdown sum check, vendor resolution, settlement fields, commitments and payment components;
+  - *Source evidence*, with the live result of the budget-endpoint check (HTTP 403 means the key is not authorized to read budgets: an access limitation, not a zero budget).
+
+  The payment report breaks the current figure down by category, account, vendor, product / service, month or transaction:
+  - paid, unpaid and in-process shares are applied per bill line;
+  - commitments are recomputed per group;
+  - selecting a row narrows every table in the report.
 - **Planning workbook (session only).** Budget Monitoring can import the IT budget review workbook (`.xlsx`) as a dated planning reference:
   - The file is parsed in the browser (`public/it/workbook.mjs`, no dependencies). It is never uploaded to the server, stored in the browser or committed. Reloading the page or *Remove* discards it.
   - The `Summary` and `Line Analysis` sheets define the group → licence / activity → line structure. Column roles and the fiscal year of each figure are detected, then confirmed or corrected before use. Subtotal rows are kept apart, and the Summary totals are checked against the sum of the lines.

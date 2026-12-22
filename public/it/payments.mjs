@@ -15,7 +15,7 @@
 //  - Remaining = approved budget − posted actuals; Available = remaining − outstanding commitments.
 //  - A value without an authoritative source is N/A — Data Required, never zero.
 import { IT_MAPPING } from './mapping.mjs';
-import { BUDGET_NA, NA_LABEL, applyFilters, daysBetween, formatCad, isNA, itAccount, itCad, na, poState, stageOf, vendorOf } from './model.mjs';
+import { BUDGET_NA, NA_LABEL, applyFilters, budgetStatus, dataStatus, daysBetween, formatCad, isNA, itAccount, itCad, ledgerStatus, loadingValue, na, poState, stageOf, vendorOf } from './model.mjs';
 
 const CENT = 0.005;
 const round2 = x => Math.round(x * 100) / 100 + 0;
@@ -175,14 +175,60 @@ export function poCommitments(poRows, { documents = new Map(), filters = {}, ven
   const resolved = outstanding.filter(g => g.low !== null);
   const exactList = resolved.filter(g => g.exact), bounded = resolved.filter(g => !g.exact), unresolved = outstanding.filter(g => g.low === null);
   const cmpDate = (a, b) => String(b.tranDate).localeCompare(String(a.tranDate));
+  // With no PO resolved the amount is unknown, not zero: the bounds are null until a balance is read.
+  const none = outstanding.length > 0 && !resolved.length;
   return {
     outstanding: outstanding.sort(cmpDate), pendingApproval: pendingApproval.sort(cmpDate), settled: settled.sort(cmpDate),
-    exact: round2(sum(exactList, g => g.low)), low: round2(sum(resolved, g => g.low)), high: round2(sum(resolved, g => g.high)),
+    total: outstanding.length, resolvedCount: resolved.length,
+    exact: none ? null : round2(sum(exactList, g => g.low)), low: none ? null : round2(sum(resolved, g => g.low)), high: none ? null : round2(sum(resolved, g => g.high)),
     exactCount: exactList.length, boundedCount: bounded.length, unresolved: unresolved.length,
     unresolvedLoading: unresolved.filter(g => g.basis === 'loading').length, unresolvedFailed: unresolved.filter(g => g.basis !== 'loading').length,
     unresolvedLineCad: round2(sum(unresolved, g => g.lineCad)),
     pendingApprovalCad: round2(sum(pendingApproval, g => g.lineCad))
   };
+}
+
+/**
+ * Data state of the outstanding commitment: loading, partial (some open POs unresolved: not counted, never zero),
+ * unavailable (no balance could be read), zero (every open PO resolved to nothing unbilled) or complete.
+ */
+export function commitmentStatus(c, { poLoaded = true } = {}) {
+  const loadingPos = c.unresolvedLoading ?? 0, failedPos = c.unresolvedFailed ?? 0;
+  if (!poLoaded && !c.total) return dataStatus('loading', 'Loading open purchase-order lines…');
+  if (!c.total) return poLoaded ? dataStatus('zero', 'No approved, open IT purchase orders in scope.') : dataStatus('loading', 'Loading open purchase-order lines…');
+  if (!c.resolvedCount) {
+    return loadingPos ? dataStatus('loading', `Loading unbilled balances: 0 of ${c.total} open POs read.`)
+      : dataStatus('unavailable', `The unbilled balances of ${c.total} open POs could not be read (middleware errors). Shown as N/A, not zero; retry the load.`);
+  }
+  if (c.unresolved) return dataStatus('partial', `${c.resolvedCount} of ${c.total} open POs read; ${[loadingPos ? `${loadingPos} loading` : null, failedPos ? `${failedPos} unreadable` : null].filter(Boolean).join(', ')}: not counted.`);
+  if (!poLoaded) return dataStatus('partial', 'Purchase-order lines are still loading.');
+  if (c.boundedCount) return dataStatus('complete', `All ${c.total} open POs read; ${c.boundedCount} bounded (range shown).`);
+  if (c.low === 0) return dataStatus('zero', `All ${c.total} open POs read: nothing unbilled.`);
+  return dataStatus('complete', `All ${c.total} open POs read; every amount exact.`);
+}
+/** The commitment figure for display: a number, or Loading / N/A with the reason. Never zero for unresolved POs. */
+export function commitmentValue(c, st = commitmentStatus(c)) {
+  // While purchase orders are still loading the figure is unknown, even if the partial sum happens to be zero.
+  if (st.state === 'loading') return loadingValue(st.text);
+  if (c.low === null || st.state === 'unavailable') return na(st.text, 'Retry the load; the middleware answered with errors.');
+  return c.low;
+}
+/** One display rule for the commitment wherever it appears: Loading…, N/A, a range, or the exact amount; partial is labelled. */
+export function commitmentDisplay(c, format, st = commitmentStatus(c)) {
+  if (st.state === 'loading' || st.state === 'unavailable' || c.low === null || c.low === undefined) return { text: st.state === 'loading' ? 'Loading…' : NA_LABEL, value: null, status: st, drawable: false };
+  const text = (c.boundedCount && Math.abs(c.high - c.low) >= 0.01 ? `${format(c.low)} – ${format(c.high)}` : format(c.low)) + (st.state === 'partial' ? ' (partial)' : '');
+  return { text, value: c.low, status: st, drawable: true };
+}
+/** Data state of the bill settlement split (paid, unpaid, in process, overdue). */
+export function settlementStatus(p, value) {
+  const t = p.totals, ledger = p.ledger;
+  if (ledger.state === 'loading' || ledger.state === 'error') return ledger;
+  const known = p.invoices.length - t.unknownCount;
+  if (t.unknownLoading && !known) return dataStatus('loading', `Loading settlement fields: 0 of ${p.invoices.length} bills read.`);
+  if (t.unknownLoading || t.unknownFailed) return dataStatus('partial', `${known} of ${p.invoices.length} bills classified; ${[t.unknownLoading ? `${t.unknownLoading} loading` : null, t.unknownFailed ? `${t.unknownFailed} unreadable` : null].filter(Boolean).join(', ')}: excluded, not zero.`);
+  if (ledger.state === 'partial') return ledger;
+  if (value === 0) return dataStatus('zero', `None: all ${p.invoices.length} posted bills classified.`);
+  return dataStatus('complete', `All ${p.invoices.length} posted bills classified from source fields.`);
 }
 
 /** Remaining, available and utilization. budget is a number or N/A; commitments carries {low, high}. */
@@ -248,9 +294,13 @@ export function paymentPosition(view, { headers = new Map(), documents = new Map
     return { key, ...PAYMENT_STATUS[key], invoices: list, count: list.length, cad: total(list), itUnpaid: round2(sum(list, i => i.itUnpaid)), itPaid: round2(sum(list, i => i.itPaid)) };
   });
   const position = budgetPosition({ budget, actual, commitments });
+  const reconciliationDifference = actual === null ? null : round2(actual - reconciled);
+  const poLoaded = view.load?.po ? view.load.po.done !== false : true;
   return {
+    ledger: ledgerStatus(view, { componentDifference: unknown.length ? null : reconciliationDifference }), budgetStatus: budgetStatus(view.sources),
+    commitmentStatus: commitmentStatus(commitments, { poLoaded }), poLoaded,
     today, invoices, credits, journals, others, pending, commitments, statusTotals, reconciliation, reconciled,
-    reconciliationDifference: actual === null ? null : round2(actual - reconciled),
+    reconciliationDifference,
     totals: {
       actual, billsCad, paid, unpaid, inProcess, overdue, overdueCount: overdueList.length,
       unknownCount: unknown.length, unknownCad: total(unknown), unknownLoading: unknown.filter(i => !i.doc).length, unknownFailed: unknown.filter(i => i.doc).length, proRata: known.filter(i => i.allocation === 'pro-rata').length,
@@ -287,16 +337,12 @@ export function documentsNeeded({ rows = [], priorRows = [], poRows = [], header
   return [...want].filter(id => /^\d{1,12}$/.test(id));
 }
 
-/** The commitments figure, or N/A when no open PO balance could be established (loading, or unreadable). */
-const commitmentValueOf = c => (c.unresolved && !c.exactCount && !c.boundedCount
-  ? na(c.unresolvedLoading ? 'Open purchase-order balances are still loading.' : 'The unbilled amounts of the open purchase orders could not be read from the middleware.', 'Retry the load; the middleware answered with errors.')
-  : c.low);
 /** Overview commitments KPI from the PO commitment model (replaces "pending receipt lines only"). */
 export function commitmentKpiText(c) {
   const parts = [`${c.exactCount + c.boundedCount} open IT PO${c.exactCount + c.boundedCount === 1 ? '' : 's'} with an unbilled balance`];
   if (c.boundedCount) parts.push(`${c.boundedCount} mixed, partly billed: up to ${formatCad(c.high - c.low, { compact: true })} more`);
   if (c.unresolvedLoading) parts.push(`${c.unresolvedLoading} still loading`);
-  if (c.unresolvedFailed) parts.push(`${c.unresolvedFailed} unavailable (not counted)`);
+  if (c.unresolvedFailed) parts.push(`${c.unresolvedFailed} unreadable (not counted)`);
   return parts.join(' · ');
 }
 /**
@@ -307,9 +353,9 @@ export function applyPayments(view, payments) {
   view.payments = payments;
   const c = payments.commitments;
   view.kpis = view.kpis.map(k => k.id !== 'commitments' ? k : {
-    ...k, label: 'Outstanding PO Commitments', value: commitmentValueOf(c),
-    secondary: c.boundedCount ? { label: 'Upper bound', value: c.high } : null,
-    note: commitmentKpiText(c), partial: c.unresolved > 0 || c.boundedCount > 0,
+    ...k, label: 'Outstanding PO Commitments', value: commitmentValue(c, payments.commitmentStatus), status: payments.commitmentStatus,
+    secondary: c.boundedCount && c.high !== null ? { label: 'Upper bound', value: c.high } : null,
+    note: commitmentKpiText(c), partial: payments.commitmentStatus.state === 'partial',
     formula: 'Σ unbilled amount of approved, open IT purchase orders (NetSuite amountunbilled), IT share in CAD. Billed amounts are already posted actuals, so nothing is counted twice. Where a PO mixes IT and other lines and is partly billed, the IT share is bounded; the lower bound is shown with the upper bound beneath.'
   });
   const alerts = view.alerts.filter(a => a.rule !== 'partialPo');
@@ -324,6 +370,12 @@ export function applyPayments(view, payments) {
   if (c.boundedCount) alerts.push({ rule: 'partialPo', severity: 'info', lineKeys: keysOf(c.outstanding.filter(g => g.low !== null && !g.exact)), title: `${c.boundedCount} open IT PO${c.boundedCount === 1 ? '' : 's'} bounded, not exact`, detail: `Mixed IT and non-IT lines, partly billed: outstanding IT share between ${formatCad(round2(c.low - c.exact), { compact: true })} and ${formatCad(round2(c.high - c.exact), { compact: true })}.` });
   const order = { critical: 0, warning: 1, info: 2, ok: 3 };
   view.alerts = alerts.sort((a, b) => order[a.severity] - order[b.severity]);
+  if (view.summary?.points) {
+    const cs = payments.commitmentStatus;
+    const text = cs.state === 'loading' || cs.state === 'unavailable' ? `Outstanding PO commitments: ${cs.state === 'loading' ? 'loading' : NA_LABEL} (${cs.text})`
+      : `Outstanding PO commitments: ${c.boundedCount && formatCad(c.low, { compact: true }) !== formatCad(c.high, { compact: true }) ? `${formatCad(c.low, { compact: true })}–${formatCad(c.high, { compact: true })}` : c.boundedCount ? `about ${formatCad(c.low, { compact: true })} (bounded: ${formatCad(c.low)}–${formatCad(c.high)})` : formatCad(c.low, { compact: true })} unbilled on ${plural(c.resolvedCount, 'open IT PO')}${cs.state === 'partial' ? ` (partial: ${cs.text})` : ''}.`;
+    view.summary = { ...view.summary, points: [...view.summary.points.slice(0, 3), text, ...view.summary.points.slice(3)] };
+  }
   return view;
 }
 const plural = (n, word) => `${n.toLocaleString('en-CA')} ${word}${n === 1 ? '' : 's'}`;
@@ -332,38 +384,41 @@ export function paymentKpis(p) {
   const t = p.totals, c = p.commitments, pos = p.position, plan = p.planning;
   const waiting = (t.unknownLoading ? ` · ${plural(t.unknownLoading, 'bill')} awaiting settlement fields` : '') + (t.unknownFailed ? ` · ${plural(t.unknownFailed, 'bill')} without readable settlement fields` : '');
   const unpaidBills = p.invoices.filter(i => i.itUnpaid > CENT).length;
-  const commitmentValue = commitmentValueOf(c);
+  const cs = p.commitmentStatus;
+  const settled = value => (settlementStatus(p, value).state === 'loading' ? loadingValue('Settlement fields are loading.') : value);
+  const st = value => settlementStatus(p, value);
+  const needsBudget = dataStatus('unavailable', isNA(pos.budget) ? 'Needs the approved budget (budget source: HTTP 403, budget:read missing).' : 'Needs the approved budget.');
   return [
-    { id: 'budget', label: 'Approved Budget', icon: 'budget', value: pos.budget, note: isNA(pos.budget) ? 'Source-access limitation: budget endpoint answers HTTP 403 (missing budget:read).' : null,
+    { id: 'budget', label: 'Approved Budget', icon: 'budget', value: pos.budget, status: typeof pos.budget === 'number' ? dataStatus('complete', 'Authorised budget source.') : p.budgetStatus, note: isNA(pos.budget) ? 'Source-access limitation: budget endpoint answers HTTP 403 (missing budget:read).' : null,
       secondary: plan ? { label: `Planning reference (workbook, unverified) ${plan.label}`, value: plan.value } : null,
       formula: 'Σ approved IT budget for the fiscal year, from an authorised budget source.' },
-    { id: 'actual', label: 'Actual Expenditure (posted)', icon: 'actual', value: t.actual,
+    { id: 'actual', label: 'Actual Expenditure (posted)', icon: 'actual', value: p.ledger.state === 'loading' ? loadingValue('Ledger lines are loading.') : p.ledger.state === 'zero' ? 0 : t.actual, status: p.ledger, partial: p.ledger.state === 'partial',
       note: `${plural(p.invoices.length, 'vendor bill')} · ${plural(p.journals.length, 'journal')} · ${plural(p.credits.length, 'vendor credit')}`,
       formula: 'Σ CAD equivalent of posted, non-voided GL lines on mapped IT accounts dated in the period (ledger sign). Purchase orders and unapproved documents do not post.' },
-    { id: 'paid', label: 'Paid Expenditure', icon: 'paid', value: t.paid, partial: t.unknownCount > 0,
+    { id: 'paid', label: 'Paid Expenditure', icon: 'paid', value: settled(t.paid), status: st(t.paid), partial: st(t.paid).state === 'partial',
       note: `${plural(p.invoices.filter(i => i.itPaid > CENT).length, 'bill')} settled${t.proRata ? ` · ${t.proRata} pro-rata` : ''}${waiting}`,
       formula: 'Σ IT amount of posted vendor bills × share settled. “Paid In Full” bills (source status) count in full; for open bills the share is amount paid ÷ bill total from the source document. Cash payments are not themselves expenditure.' },
-    { id: 'unpaid', label: 'Unpaid Posted Invoices', icon: 'clock', value: t.unpaid, partial: t.unknownCount > 0,
+    { id: 'unpaid', label: 'Unpaid Posted Invoices', icon: 'clock', value: settled(t.unpaid), status: st(t.unpaid), partial: st(t.unpaid).state === 'partial',
       note: `${plural(unpaidBills, 'bill')} with an unpaid balance${t.onHold ? ` · ${t.onHold} on hold` : ''}${waiting}`,
       formula: 'Σ IT amount of posted vendor bills × (amount unpaid ÷ bill total). Includes payments in process.' },
-    { id: 'inProcess', label: 'Payments in Process', icon: 'process', value: t.inProcess, partial: t.unknownCount > 0,
+    { id: 'inProcess', label: 'Payments in Process', icon: 'process', value: settled(t.inProcess), status: st(t.inProcess), partial: st(t.inProcess).state === 'partial',
       note: 'Part of unpaid: payments entered but not yet posted',
       formula: 'Σ IT amount × (amount paid by not-yet-posted payments ÷ bill total), capped at the unpaid balance. A subset of unpaid posted invoices, never an additional deduction.' },
-    { id: 'commitments', label: 'Outstanding PO Commitments', icon: 'commit', value: commitmentValue, partial: c.unresolved > 0 || c.boundedCount > 0,
-      secondary: c.boundedCount ? { label: 'Upper bound', value: c.high } : null, note: commitmentKpiText(c),
+    { id: 'commitments', label: 'Outstanding PO Commitments', icon: 'commit', value: commitmentValue(c, cs), status: cs, partial: cs.state === 'partial',
+      secondary: c.boundedCount && c.high !== null ? { label: 'Upper bound', value: c.high } : null, note: commitmentKpiText(c),
       formula: 'Σ unbilled amount (NetSuite amountunbilled) of approved, open IT purchase orders, IT share in CAD at the PO’s own CAD rate. Billed amounts are posted actuals, so nothing is counted twice.' },
-    { id: 'remaining', label: 'Remaining Budget', icon: 'remaining', value: pos.remaining,
+    { id: 'remaining', label: 'Remaining Budget', icon: 'remaining', value: pos.remaining, status: isNA(pos.remaining) ? needsBudget : dataStatus('complete', 'Approved budget − posted actuals.'),
       secondary: plan ? { label: 'Against planning reference (unverified)', value: plan.remaining } : null,
       note: isNA(pos.remaining) ? 'Approved budget − posted actuals: needs the approved budget.' : null,
       formula: 'Approved budget − posted actuals.' },
-    { id: 'available', label: 'Available Budget', icon: 'gauge', value: pos.available,
+    { id: 'available', label: 'Available Budget', icon: 'gauge', value: pos.available, status: isNA(pos.available) ? needsBudget : cs.state === 'complete' || cs.state === 'zero' ? dataStatus('complete', 'Remaining − outstanding commitments.') : cs,
       secondary: plan && plan.available !== null ? { label: 'Against planning reference (unverified)', value: plan.available } : null,
       note: isNA(pos.available) ? 'Remaining − outstanding commitments: needs the approved budget.' : typeof pos.availableHigh === 'number' && pos.availableHigh !== pos.available ? `Up to ${formatCad(pos.availableHigh, { compact: true })} if bounded POs resolve low` : null,
       formula: 'Remaining budget − outstanding PO commitments. Paid, unpaid and in-process amounts are already inside posted actuals and are not deducted again.' },
-    { id: 'utilization', label: 'Budget Utilization', icon: 'gauge', value: pos.utilization, format: 'pct',
+    { id: 'utilization', label: 'Budget Utilization', icon: 'gauge', value: pos.utilization, format: 'pct', status: isNA(pos.utilization) ? needsBudget : p.ledger,
       note: isNA(pos.utilization) ? 'Posted actuals ÷ approved budget: needs the approved budget.' : null,
       formula: 'Posted actuals ÷ approved budget. Committed utilization adds outstanding commitments to the numerator.' },
-    { id: 'overdue', label: 'Overdue Invoices', icon: 'alert', value: t.overdue, partial: t.unknownCount > 0,
+    { id: 'overdue', label: 'Overdue Invoices', icon: 'alert', value: settled(t.overdue), status: st(t.overdue), partial: st(t.overdue).state === 'partial',
       note: `${plural(t.overdueCount, 'bill')} past due${t.pendingPastDue ? ` · +${t.pendingPastDue} awaiting approval past due` : ''}`,
       formula: 'Σ IT unpaid amount of posted vendor bills whose due date (source header) is before today.' }
   ];
