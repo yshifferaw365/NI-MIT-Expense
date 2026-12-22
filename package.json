@@ -1,0 +1,10 @@
+{
+  "name": "ni-mit-expense",
+  "private": true,
+  "type": "module",
+  "engines": { "node": ">=20" },
+  "scripts": {
+    "test": "node --test",
+    "middleware:preflight": "node scripts/middleware-preflight.mjs"
+  }
+}
