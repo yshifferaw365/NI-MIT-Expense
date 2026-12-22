@@ -12,7 +12,8 @@ const RECORD_TYPE_PATTERN = /^[a-z]{1,40}$/; // NetSuite record types, e.g. vend
 
 const STATIC_FILES = {
   '/': { file: new URL('../public/index.html', import.meta.url), type: 'text/html; charset=utf-8' },
-  '/app.js': { file: new URL('../public/app.js', import.meta.url), type: 'text/javascript; charset=utf-8' }
+  '/app.js': { file: new URL('../public/app.js', import.meta.url), type: 'text/javascript; charset=utf-8' },
+  '/analytics.mjs': { file: new URL('../public/analytics.mjs', import.meta.url), type: 'text/javascript; charset=utf-8' }
 };
 
 // Only fields confirmed on real /api/v1/transactions/lines records are exposed.
@@ -36,6 +37,9 @@ export function toDashboardRow(line) {
     baseCurrency: line.baseCurrency ?? null,
     amount: line.amount ?? null,
     isMainline: line.isMainline ?? null,
+    isTaxLine: line.isTaxLine ?? null,
+    isSummaryLine: line.isSummaryLine ?? null,
+    voided: line.voided ?? null,
     glPosting: line.glPosting ?? null
   };
 }
