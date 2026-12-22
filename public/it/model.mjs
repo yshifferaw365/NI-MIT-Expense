@@ -506,8 +506,8 @@ function kpis(view) {
       partial: c.partial.lines > 0,
       formula: 'Σ CAD equivalent of open (not closed) IT purchase-order lines whose PO is pending receipt. Partially received POs are excluded because the middleware does not provide received or billed quantities.'
     },
-    { id: 'remaining', label: 'Remaining Budget', icon: 'remaining', value: BUDGET_NA, formula: 'Approved budget − actual expenditure − commitments.' },
-    { id: 'utilization', label: 'Budget Utilization', icon: 'gauge', value: BUDGET_NA, formula: '(Actual expenditure + commitments) ÷ approved budget.' },
+    { id: 'remaining', label: 'Remaining Budget', icon: 'remaining', value: BUDGET_NA, formula: 'Approved budget − posted actuals. Outstanding commitments are deducted separately, in Available Budget (Budget Monitoring).' },
+    { id: 'utilization', label: 'Budget Utilization', icon: 'gauge', value: BUDGET_NA, formula: 'Posted actuals ÷ approved budget.' },
     {
       id: 'forecast', label: 'Forecast (Year-End)', icon: 'forecast', value: FORECAST_NA,
       secondary: projection && !projection.complete ? { label: 'Run-rate projection', value: projection.projection } : null,
@@ -536,7 +536,10 @@ export const RULES = Object.freeze([
   { id: 'vendorUnresolved', label: 'Bill lines whose vendor could not be resolved' },
   { id: 'large', label: `Single IT posting of ${formatCad(THRESHOLDS.largeCad)} or more` },
   { id: 'stale', label: `Newest modification older than ${THRESHOLDS.staleHours} hours` },
-  { id: 'partialPo', label: 'Partially received IT purchase orders (outstanding amount unknown)' }
+  { id: 'partialPo', label: 'Open IT purchase orders whose outstanding amount can only be bounded' },
+  { id: 'overdueInvoice', label: 'Posted IT invoices past their due date with an unpaid balance' },
+  { id: 'paymentHold', label: 'Unpaid IT invoices on payment hold' },
+  { id: 'pendingPastDue', label: 'IT invoices awaiting approval past their due date' }
 ]);
 
 function alerts(view) {

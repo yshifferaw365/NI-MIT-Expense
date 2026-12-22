@@ -251,7 +251,7 @@ test('serves the IT dashboard and its modules with the same restrictive CSP', as
       assert.match(page.headers.get('content-security-policy'), /script-src 'self'/);
       assert.ok((await page.text()).includes('NI-MIT | IT Budget & Transaction Dashboard'));
     }
-    for (const asset of ['app', 'model', 'mapping', 'charts', 'ui', 'views', 'drill', 'workbook', 'report']) {
+    for (const asset of ['app', 'model', 'mapping', 'charts', 'ui', 'views', 'drill', 'workbook', 'report', 'payments']) {
       const response = await fetch(`${base}/it/${asset}.mjs`);
       assert.equal(response.status, 200, asset);
       assert.match(response.headers.get('content-type'), /text\/javascript/);
@@ -272,4 +272,90 @@ test('drill-down: all GL lines of validated transactions, with item and line det
   assert.equal(new URL(calls[0].url).searchParams.get('transactionId'), '101,102');
   const row = toDashboardRow({ ...syntheticLine, item: { id: '7', name: '5154 Synthetic item' }, quantity: 2, rate: 5, lineSequence: 3, accountingLineType: 'EXPENSE', restriction: { id: '1', name: '----' } });
   assert.deepEqual([row.item, row.quantity, row.rate, row.lineSequence, row.accountingLineType, row.restriction], ['5154 Synthetic item', 2, 5, 3, 'EXPENSE', null]);
+});
+
+// Same shape as a real /api/v1/transactions/:id record; values are synthetic.
+const syntheticDocument = (id, overrides = {}) => ({
+  data: {
+    transactionId: id, tranId: 'SYN-' + id, recordType: 'vendorbill', tranDate: '2000-02-03', dueDate: '2000-03-04',
+    status: { id: 'A', name: 'AP Invoice : Open' }, approvalStatus: { id: '2', name: 'Approved' }, currency: { id: 'c', name: 'USD' },
+    exchangeRate: 1.3, createdBy: { id: '9', name: 'Synthetic Person' }, lastModifiedBy: { id: '9', name: 'Synthetic Person' },
+    fields: {
+      trandate: '02/03/2000', closedate: '02/20/2000', status: 'A', foreigntotal: '-100.50', foreignamountpaid: '40', foreignamountunpaid: '60.50',
+      foreignamountpaidnopost: '10', total: '-130.65', amountunbilled: '-55', daysoverduesearch: '7', paymenthold: 'F', exchangerate: '1.3',
+      createdby: 'Synthetic Person', nextapprover: '42', billingaddress: 'Synthetic street', custbody_ni_approved_by_user: 'Synthetic Person',
+      custbody_ns_po_contract_code: 'C-1', custbody_ns_po_contract_title: 'Synthetic contract'
+    },
+    lineCount: 2,
+    lines: [
+      { lineKey: id + '-0', isMainline: true, isTaxLine: false, isClosed: false, account: { number: '2000', type: 'Accounts Payable' }, amount: -130.65, cadAmount: null, baseCurrency: 'CAD', memo: 'Synthetic memo', entity: { name: 'Synthetic vendor' } },
+      { lineKey: id + '-1', isMainline: false, isTaxLine: false, isClosed: false, account: { number: '0000', type: 'Expense' }, amount: 130.65, cadAmount: 130.65, baseCurrency: 'CAD', memo: 'Synthetic memo', entity: { name: null } }
+    ],
+    ...overrides
+  }
+});
+
+test('settlement documents: one GET per validated id, whitelisted fields only, raw dates verified', async () => {
+  const calls = [];
+  const fetchFn = async url => {
+    calls.push(url);
+    const id = new URL(url).pathname.split('/').at(-1);
+    if (id === '13') return new Response('{}', { status: 403 });
+    if (id === '12') return Response.json(syntheticDocument(id, { recordType: 'purchaseorder', tranDate: '2000-03-02' })); // raw date order disagrees
+    return Response.json(syntheticDocument(id));
+  };
+  await withServer(fetchFn, async base => {
+    const auth = { headers: { Authorization: `Bearer ${TOKEN}` } };
+    assert.equal((await fetch(base + '/api/documents?transactionId=' + Array.from({ length: 21 }, (_, i) => i + 1).join(','), auth)).status, 400);
+    assert.equal((await fetch(base + '/api/documents?transactionId=1;2', auth)).status, 400);
+    assert.equal((await fetch(base + '/api/documents?transactionId=11')).status, 401);
+    const body = await (await fetch(base + '/api/documents?transactionId=11,12,13,11', auth)).json();
+    const byId = new Map(body.rows.map(r => [String(r.transactionId), r]));
+    const bill = byId.get('11');
+    assert.equal(bill.total, 100.5);
+    assert.equal(bill.amountPaid, 40);
+    assert.equal(bill.amountUnpaid, 60.5);
+    assert.equal(bill.amountPaidNotPosted, 10);
+    assert.equal(bill.baseTotal, 130.65);
+    assert.equal(bill.closeDate, '2000-02-20');
+    assert.equal(bill.datesVerified, true);
+    assert.equal(bill.dueDate, '2000-03-04');
+    assert.equal(bill.paymentHold, false);
+    assert.equal(bill.amountUnbilled, null, 'unbilled amount is only read for purchase orders');
+    assert.equal(bill.contract, null);
+    const po = byId.get('12');
+    assert.equal(po.datesVerified, false);
+    assert.equal(po.closeDate, null, 'a raw date is never used when its format cannot be confirmed');
+    assert.equal(po.amountUnbilled, 55, 'the unbilled amount arrives with the credit sign of the PO total; its magnitude is used');
+    assert.deepEqual(po.contract, { code: 'C-1', title: 'Synthetic contract', type: null });
+    assert.equal(byId.get('13').error, 'HTTP_403');
+    const serialized = JSON.stringify(body);
+    for (const secret of ['Synthetic Person', 'Synthetic street', 'Synthetic memo', 'Synthetic vendor', 'nextapprover', 'createdBy']) assert.equal(serialized.includes(secret), false, secret);
+    assert.deepEqual(Object.keys(bill.lines[1]).sort(), ['accountNumber', 'accountType', 'amount', 'baseCurrency', 'cadAmount', 'closed', 'lineKey', 'mainline', 'tax']);
+  });
+  assert.equal(calls.length, 3, 'duplicate ids are requested once');
+  for (const url of calls) assert.match(new URL(url).pathname, /^\/api\/v1\/transactions\/\d+$/);
+});
+
+test('settlement documents: transient 502s are retried with backoff, permanent errors are not', async () => {
+  const calls = new Map();
+  const fetchFn = async url => {
+    const id = new URL(url).pathname.split('/').at(-1);
+    calls.set(id, (calls.get(id) ?? 0) + 1);
+    if (id === '21' && calls.get(id) === 1) return new Response('{}', { status: 502 });
+    if (id === '22') return new Response('{}', { status: 504 });
+    if (id === '23') return new Response('{}', { status: 404 });
+    return Response.json(syntheticDocument(id));
+  };
+  await withServer(fetchFn, async base => {
+    const body = await (await fetch(base + '/api/documents?transactionId=21,22,23', { headers: { Authorization: `Bearer ${TOKEN}` } })).json();
+    const byId = new Map(body.rows.map(r => [String(r.transactionId), r]));
+    assert.equal(byId.get('21').error, undefined, 'recovered after one retry');
+    assert.equal(byId.get('21').amountPaid, 40);
+    assert.equal(byId.get('22').error, 'HTTP_504', 'reported after the retries are spent');
+    assert.equal(byId.get('23').error, 'HTTP_404');
+  });
+  assert.equal(calls.get('21'), 2);
+  assert.equal(calls.get('22'), 3, 'one request plus two retries');
+  assert.equal(calls.get('23'), 1, 'a permanent error is not retried');
 });

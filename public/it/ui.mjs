@@ -76,6 +76,7 @@ const ICONS = {
   trend: 'M3 17l6-6 4 4 7-8', map: 'M9 4l6 2 6-2v16l-6 2-6-2-6 2V6zM9 4v16M15 6v16', download: 'M12 4v11M7 10l5 5 5-5M5 20h14',
   expand: 'M4 9V4h5M20 9V4h-5M4 15v5h5M20 15v5h-5', info: 'M12 8h.01M11 12h1v5h1M12 3a9 9 0 1 0 0 18 9 9 0 0 0 0-18z',
   refresh: 'M20 11a8 8 0 1 0-2.3 5.7M20 4v7h-7', bookmark: 'M6 3h12v18l-6-4-6 4z', user: 'M12 12a4 4 0 1 0 0-8 4 4 0 0 0 0 8zM4 21a8 8 0 0 1 16 0',
+  paid: 'M12 3a9 9 0 1 0 0 18 9 9 0 0 0 0-18zM8 12l3 3 5-6', clock: 'M12 3a9 9 0 1 0 0 18 9 9 0 0 0 0-18zM12 7v5l3 2', process: 'M4 12a8 8 0 0 1 14-5.3M20 12a8 8 0 0 1-14 5.3M18 3v4h-4M6 21v-4h4',
   close: 'M6 6l12 12M18 6L6 18', search: 'M11 4a7 7 0 1 0 0 14 7 7 0 0 0 0-14zM21 21l-5-5', filter: 'M3 5h18l-7 8v6l-4 2v-8z'
 };
 export function icon(name, size = 16) {
@@ -191,7 +192,9 @@ export function panel(ctx, spec) {
 
 // ---------- KPI card ----------
 export function kpiCard(kpi, { spark, onDetails } = {}) {
-  const value = isNA(kpi.value) ? naBlock(kpi.value, true) : el('div', { class: 'kpi-value', text: cad(kpi.value, true), title: cad(kpi.value) });
+  const value = isNA(kpi.value) ? naBlock(kpi.value, true)
+    : kpi.format === 'pct' ? el('div', { class: 'kpi-value', text: pct(kpi.value, 1) })
+      : el('div', { class: 'kpi-value', text: cad(kpi.value, true), title: cad(kpi.value) });
   const change = typeof kpi.change === 'number'
     ? el('div', { class: 'kpi-change ' + (kpi.change >= 0 ? 'up' : 'down') }, el('strong', { text: signedPct(kpi.change) }), el('span', { text: ' ' + kpi.changeLabel }))
     : kpi.changeLabel ? el('div', { class: 'kpi-change muted', text: kpi.changeLabel }) : null;

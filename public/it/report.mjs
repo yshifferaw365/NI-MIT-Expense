@@ -11,7 +11,8 @@ import {
   priorKey, productOf, recordLabel, totals, transactionAnalysis, treatmentOf, treatmentSummary
 } from './drill.mjs';
 import { measureLabel, writeXlsx } from './workbook.mjs';
-import { hbarList, smallMultiples } from './charts.mjs';
+import { allocationBar, hbarList, smallMultiples } from './charts.mjs';
+import { PAYMENT_DATE_NOTE, PAYMENT_STATUS, SCHEDULED_NA, classifyInvoice } from './payments.mjs';
 import { cellValue, chip, dataTable, downloadCsv, el, icon, money, num, pct, signedPct } from './ui.mjs';
 
 const fmt = v => (typeof v === 'number' && Number.isFinite(v) ? money(v, 'CAD') : '—');
@@ -134,6 +135,7 @@ function draw() {
       });
     }
     else if (R.spec.kind === 'planning') drawPlanning(body);
+    else if (R.spec.kind === 'payments') drawPayments(body);
     else drawLines(body);
   } catch (error) {
     body.append(el('p', { class: 'empty', text: 'This report could not be drawn: ' + error.message }));
@@ -484,6 +486,8 @@ async function drawTransaction(body, crumb, seq) {
       ['Subsidiaries', a.subsidiaries.join(', ')], ['Linked purchase order', 'Not provided by the middleware (no created-from field)']
     ]))));
 
+  if (/^(vendorbill|purchaseorder)$/.test(a.recordType ?? '') && /^\d{1,12}$/.test(String(a.transactionId || crumb.id))) body.append(settlementSection({ ...a, transactionId: a.transactionId || crumb.id, lines: data.lines }, h, seq));
+
   const accRows = a.accounts.map(x => [`${x.accountNumber ?? '—'}`, x.accountName ?? '—', x.it ? { node: chip('ok', x.category), text: x.category } : { node: chip('na', 'Not IT: offset'), text: 'Not IT: offset' },
     x.lines, { text: x.currencies.length === 1 ? money(x.debit, x.currencies[0]) : num(Math.round(x.debit)), value: x.debit }, { text: x.currencies.length === 1 ? money(x.credit, x.currencies[0]) : num(Math.round(x.credit)), value: x.credit, cls: x.credit < 0 ? 'negative' : '' },
     { text: x.currencies.length === 1 ? money(x.net, x.currencies[0]) : num(Math.round(x.net)), value: x.net, cls: x.net < 0 ? 'negative' : '' }, amountCell(x.cadNet)]);
@@ -617,6 +621,308 @@ function methodologySectionPlanning(ref, fyTag) {
     'Actual transactions are linked only by a unique vendor-name match (plus GL account where given); ambiguous matches and journals stay unlinked.',
     'The workbook stays in this browser tab: it is not uploaded, stored or committed, and closing the tab discards it.'
   ]));
+}
+
+// ---------- IT budget, payment and availability ----------
+const PAY_COLORS = { paid: '#257de0', unpaid: '#A4343A', other: '#6a4ce2', commitments: '#f2a600', available: '#00b894', unknown: '#8a9bab' };
+const INVOICE_FILTERS = {
+  all: ['All posted IT vendor bills', () => true],
+  paid: ['Paid / Settled', i => i.itPaid > 0.005],
+  outstanding: ['Unpaid balance', i => i.itUnpaid > 0.005],
+  inProcess: ['Payment in Process', i => i.itInProcess > 0.005],
+  partial: ['Partially Paid', i => i.status === 'partial'],
+  unpaid: ['Unpaid (no payment yet)', i => i.status === 'unpaid'],
+  overdue: ['Overdue', i => i.overdue],
+  hold: ['On payment hold', i => i.hold && i.itUnpaid > 0.005],
+  unknown: ['Settlement not loaded', i => i.status === 'unknown']
+};
+const STATUS_FILTER = { paid: 'paid', inProcess: 'inProcess', partial: 'partial', unpaid: 'unpaid', unknown: 'unknown' };
+const naText = value => `${NA_LABEL}. ${value.reason}`;
+const valueText = value => (value && typeof value === 'object' && value.na ? NA_LABEL : fmt(value));
+const statusCell = i => {
+  const meta = PAYMENT_STATUS[i.status] ?? PAYMENT_STATUS.unknown;
+  const text = meta.label + (i.overdue ? ` · overdue ${i.daysOverdue} d` : '') + (i.hold ? ' · on hold' : '');
+  return { node: chip(i.overdue ? 'critical' : meta.tone, text), text };
+};
+const docMoney = (value, currency) => (typeof value === 'number' ? money(value, currency ?? 'CAD') : '—');
+const commitmentText = g => (g.low === null ? (g.basis === 'loading' ? 'Loading…' : `${NA_LABEL} (${g.doc?.error ?? 'not readable'})`) : g.exact ? fmt(g.low) : `${fmt(g.low)} – ${fmt(g.high)}`);
+
+function positionRows(p) {
+  const t = p.totals, c = p.commitments, pos = p.position, plan = p.planning;
+  const rows = [
+    ['Approved budget', valueText(pos.budget), typeof pos.budget === 'number' ? 'Authorised budget source' : pos.budget.reason],
+    ['Posted actuals (period)', fmt(t.actual), 'Σ posted, non-voided IT GL lines in the period, ledger sign'],
+    ['Remaining = approved budget − posted actuals', valueText(pos.remaining), typeof pos.remaining === 'number' ? '' : 'Needs the approved budget'],
+    ['Outstanding PO commitments', c.boundedCount ? `${fmt(c.low)} – ${fmt(c.high)}` : fmt(c.low), `${c.exactCount} exact, ${c.boundedCount} bounded${c.unresolved ? `, ${c.unresolved} loading or unavailable` : ''}`],
+    ['Available = remaining − outstanding commitments', typeof pos.available === 'number' ? (pos.availableHigh !== pos.available ? `${fmt(pos.available)} – ${fmt(pos.availableHigh)}` : fmt(pos.available)) : NA_LABEL, typeof pos.available === 'number' ? '' : 'Needs the approved budget'],
+    ['Utilization = posted actuals ÷ approved budget', typeof pos.utilization === 'number' ? pct(pos.utilization, 1) : NA_LABEL, typeof pos.utilization === 'number' ? '' : 'Needs the approved budget'],
+    ['  Paid (part of posted actuals)', fmt(t.paid), 'Settled share of posted vendor bills'],
+    ['  Unpaid (part of posted actuals)', fmt(t.unpaid), 'Unpaid share of posted vendor bills'],
+    ['    of which payments in process', fmt(t.inProcess), 'Subset of unpaid; never deducted again'],
+    ['    of which overdue', fmt(t.overdue), `${plural(t.overdueCount, 'bill')} past the due date`]
+  ];
+  if (plan) rows.push(['Planning reference (workbook, unverified) ' + plan.label, fmt(plan.value), 'Dated planning file, not the approved budget'],
+    ['  Planning reference − posted actuals', fmt(plan.remaining), 'Comparison only'],
+    ['  … − outstanding commitments', plan.available === null ? 'Loading…' : fmt(plan.available), 'Comparison only']);
+  return rows;
+}
+
+function allocationSection(p) {
+  const t = p.totals, c = p.commitments, pos = p.position;
+  const other = round(p.reconciliation.filter(r => ['credits', 'journals', 'other'].includes(r.key)).reduce((s, r) => s + r.cad, 0));
+  const segments = [
+    { key: 'paid', label: 'Paid (settled bills)', value: t.paid, color: PAY_COLORS.paid, onSelect: () => push({ pay: 'invoices', key: 'paid', label: 'Paid / Settled' }) },
+    { key: 'unpaid', label: 'Unpaid posted invoices', value: t.unpaid, color: PAY_COLORS.unpaid, sub: { label: 'payments in process', value: t.inProcess }, onSelect: () => push({ pay: 'invoices', key: 'outstanding', label: 'Unpaid balance' }) },
+    t.unknownCount ? { key: 'unknown', label: 'Bills, settlement not loaded', value: t.unknownCad, color: PAY_COLORS.unknown, onSelect: () => push({ pay: 'invoices', key: 'unknown', label: 'Settlement not loaded' }) } : null,
+    { key: 'other', label: 'Other posted: journals, credits, other', value: other, color: PAY_COLORS.other, onSelect: () => push({ pay: 'documents', key: 'journals', label: 'Related journal entries' }) },
+    { key: 'commitments', label: c.boundedCount ? 'Outstanding PO commitments (lower bound)' : 'Outstanding PO commitments', value: c.low, color: PAY_COLORS.commitments, onSelect: () => push({ pay: 'commitments', key: 'outstanding', label: 'Outstanding PO commitments' }) },
+    typeof pos.available === 'number' ? { key: 'available', label: pos.available < 0 ? 'Over budget' : 'Available budget', value: pos.available, color: PAY_COLORS.available } : null
+  ].filter(Boolean);
+  const na = typeof pos.available === 'number' ? [] : [{ label: 'Available budget', reason: pos.available.reason }];
+  const caption = [
+    'Components are laid end to end and never overlap: paid + unpaid + other posted = posted actuals; payments in process are drawn inside unpaid.',
+    c.boundedCount ? `Commitments are drawn at the lower bound; ${plural(c.boundedCount, 'mixed, partly billed PO')} could add up to ${fmt(round(c.high - c.low))}.` : null,
+    typeof pos.available === 'number' ? null : `Approved budget: ${NA_LABEL} — so the bar has no budget frame and available budget is not drawn.`
+  ].filter(Boolean).join(' ');
+  return section('Budget allocation and payment status', allocationBar({ segments, naSegments: na, format: fmt, caption }));
+}
+
+function reconciliationSection(p) {
+  const actual = p.totals.actual;
+  const rows = p.reconciliation.map(r => Object.assign([r.label, num(r.documents), amountCell(r.cad), typeof actual === 'number' && actual ? pct(r.cad / actual, 1) : '—'], { r }));
+  rows.push(['Σ components', '', amountCell(p.reconciled), ''], ['Posted actuals (KPI)', '', amountCell(actual), ''], ['Difference', '', amountCell(p.reconciliationDifference), p.reconciliationDifference === 0 ? 'Reconciled' : 'Check']);
+  R.exportTables.push({ name: 'Reconciliation', headers: ['Component', 'Documents', 'CAD (ledger sign)', 'Share of actuals'], rows });
+  const target = r => ({ paid: { pay: 'invoices', key: 'paid', label: 'Paid / Settled' }, unpaid: { pay: 'invoices', key: 'outstanding', label: 'Unpaid balance' }, unknown: { pay: 'invoices', key: 'unknown', label: 'Settlement not loaded' },
+    credits: { pay: 'documents', key: 'credits', label: 'Vendor credits' }, journals: { pay: 'documents', key: 'journals', label: 'Related journal entries' }, other: { pay: 'documents', key: 'other', label: 'Other posted documents' } })[r.key];
+  return section('Reconciliation to posted actuals', dataTable({ headers: ['Component', 'Documents', 'CAD (ledger sign)', 'Share of actuals'], numeric: [1, 2, 3], rows, onRow: cells => cells.r && push(target(cells.r)) }),
+    el('p', { class: 'caption', text: 'Every posted IT dollar falls in exactly one component. Payment status applies to vendor bills only: journals (accruals, allocations, reclassifications) and credits have no payment of their own.' }));
+}
+
+function statusSection(p) {
+  const rows = p.statusTotals.map(sv => sv.key === 'scheduled'
+    ? Object.assign([{ node: chip('na', sv.label), text: sv.label }, '—', NA_LABEL, NA_LABEL, NA_LABEL, sv.value.reason], { sv })
+    : Object.assign([{ node: chip(sv.tone, sv.label), text: sv.label }, num(sv.count), amountCell(sv.cad), amountCell(sv.itPaid), amountCell(sv.itUnpaid), sv.key === 'unknown' ? 'Not yet classified: never counted as paid or unpaid' : 'Source document fields'], { sv }));
+  const overdue = p.invoices.filter(i => i.overdue), held = p.invoices.filter(i => i.hold && i.itUnpaid > 0.005);
+  rows.push(Object.assign([{ node: chip('critical', 'Overdue (flag)'), text: 'Overdue (flag)' }, num(overdue.length), amountCell(round(overdue.reduce((s, i) => s + (i.cad ?? 0), 0))), '—', amountCell(p.totals.overdue), 'Unpaid balance past the due date; overlaps the statuses above'], { filter: 'overdue' }));
+  if (held.length) rows.push(Object.assign([{ node: chip('warning', 'On payment hold (flag)'), text: 'On payment hold (flag)' }, num(held.length), '—', '—', amountCell(round(held.reduce((s, i) => s + i.itUnpaid, 0))), 'NetSuite payment hold'], { filter: 'hold' }));
+  R.exportTables.push({ name: 'Payment status', headers: ['Status', 'Bills', 'IT amount (CAD)', 'IT paid (CAD)', 'IT unpaid (CAD)', 'Basis'], rows });
+  return section('Payment status of posted IT vendor bills', dataTable({ headers: ['Status', 'Bills', 'IT amount (CAD)', 'IT paid (CAD)', 'IT unpaid (CAD)', 'Basis'], numeric: [1, 2, 3, 4], rows,
+    onRow: cells => { const key = cells.filter ?? STATUS_FILTER[cells.sv?.key]; if (key) push({ pay: 'invoices', key, label: INVOICE_FILTERS[key][0] }); } }),
+  el('p', { class: 'caption', text: `${naText(SCHEDULED_NA)} ${PAYMENT_DATE_NOTE}` }));
+}
+
+const INVOICE_HEADERS = ['Invoice', 'Vendor', 'Invoice date', 'Due date', 'Source status', 'Payment status', 'Currency', 'Invoice total', 'Paid', 'Outstanding', 'Paid, not yet posted', 'IT amount (CAD)', 'IT paid (CAD)', 'IT unpaid (CAD)', 'Allocation', 'Settled date'];
+function invoiceRow(i) {
+  return Object.assign([i.tranId ?? i.id, i.vendor ?? '(not resolved)', i.tranDate ?? '—', i.dueDate ?? '—', String(i.sourceStatus ?? '—').replace('AP Invoice : ', ''), statusCell(i), i.currency ?? '—',
+    { text: docMoney(i.total, i.currency), value: i.total }, { text: docMoney(i.paid, i.currency), value: i.paid }, { text: docMoney(i.unpaid, i.currency), value: i.unpaid },
+    { text: docMoney(i.inProcess, i.currency), value: i.inProcess }, amountCell(i.cad), amountCell(i.itPaid), amountCell(i.itUnpaid),
+    i.allocation === 'pro-rata' ? { text: 'Pro-rata', title: 'Payments apply to the whole bill: IT share = IT amount × amount paid ÷ bill total' } : i.allocation === 'exact' ? 'Exact' : { text: 'Unknown', title: i.basis ?? '' },
+    i.settledDate ?? (i.status === 'paid' ? (i.doc ? '—' : 'Not loaded') : '—')], { tx: i });
+}
+function invoiceTable(list, title) {
+  const rows = list.map(invoiceRow);
+  R.exportTables.push({ name: 'Invoices', primary: true, headers: INVOICE_HEADERS, rows });
+  const pages = Math.max(1, Math.ceil(rows.length / PAGE));
+  R.page = Math.min(R.page, pages - 1);
+  return section(`${title} (${num(rows.length)})`,
+    rows.length ? dataTable({ headers: INVOICE_HEADERS, numeric: [7, 8, 9, 10, 11, 12, 13], rows: rows.slice(R.page * PAGE, (R.page + 1) * PAGE), onRow: cells => openTransactionIn({ transactionId: cells.tx.id, tranId: cells.tx.tranId, recordType: 'vendorbill' }) })
+      : el('p', { class: 'empty', text: 'No posted IT vendor bills in this selection.' }),
+    rows.length > PAGE ? el('div', { class: 'pager' }, el('span', { text: `${num(R.page * PAGE + 1)}–${num(Math.min(rows.length, (R.page + 1) * PAGE))} of ${num(rows.length)}` }),
+      el('button', { type: 'button', class: 'btn ghost small', text: '‹ Previous', disabled: R.page === 0, onclick: () => { R.page -= 1; draw(); } }),
+      el('button', { type: 'button', class: 'btn ghost small', text: 'Next ›', disabled: R.page >= pages - 1, onclick: () => { R.page += 1; draw(); } })) : null,
+    el('p', { class: 'caption', text: 'Invoice total, paid, outstanding and paid-not-posted are in the bill’s own currency, from the source document. IT amounts are the bill’s IT GL lines in CAD (ledger sign). Select a bill for all its GL lines, offsets and settlement fields.' }));
+}
+function vendorSummary(list) {
+  const by = new Map();
+  for (const i of list) {
+    const k = i.vendor ?? '(not resolved)';
+    const e = by.get(k) ?? { vendor: k, bills: 0, cad: 0, paid: 0, unpaid: 0, overdue: 0 };
+    e.bills += 1; e.cad += i.cad ?? 0; e.paid += i.itPaid ?? 0; e.unpaid += i.itUnpaid ?? 0; e.overdue += i.overdue ? i.itUnpaid ?? 0 : 0;
+    by.set(k, e);
+  }
+  const rows = [...by.values()].sort((a, b) => b.unpaid - a.unpaid || b.cad - a.cad).map(e => Object.assign([e.vendor, num(e.bills), amountCell(round(e.cad)), amountCell(round(e.paid)), amountCell(round(e.unpaid)), amountCell(round(e.overdue))], { e }));
+  R.exportTables.push({ name: 'By vendor', headers: ['Vendor', 'Bills', 'IT amount (CAD)', 'IT paid (CAD)', 'IT unpaid (CAD)', 'IT overdue (CAD)'], rows });
+  return section('By vendor', dataTable({ headers: ['Vendor', 'Bills', 'IT amount (CAD)', 'IT paid (CAD)', 'IT unpaid (CAD)', 'IT overdue (CAD)'], numeric: [1, 2, 3, 4, 5], rows: rows.slice(0, 15),
+    onRow: cells => push({ pay: 'vendor', key: cells.e.vendor, label: cells.e.vendor }) }), rows.length > 15 ? el('p', { class: 'caption', text: `Top 15 of ${rows.length} vendors by unpaid amount; all are in the export.` }) : null);
+}
+function settlementLoader(list) {
+  const missing = list.filter(i => i.status === 'paid' && !i.doc).map(i => i.id);
+  if (!missing.length) return null;
+  const note = el('span', { class: 'muted', role: 'status' });
+  const button = el('button', { type: 'button', class: 'btn ghost small', onclick: async () => {
+    button.disabled = true;
+    try {
+      await R.ctx.loadDocuments(missing, (done, total) => { note.textContent = ` Loaded ${num(done)} of ${num(total)}…`; });
+      draw();
+    } catch (error) { note.textContent = ' Could not load settlement dates: ' + error.message; button.disabled = false; }
+  } }, icon('download', 14), el('span', { text: `Load settlement dates for ${plural(missing.length, 'paid bill')}` }));
+  return el('div', { class: 'report-controls' }, button, note, el('span', { class: 'caption', text: 'One read-only GET per bill (20 per request). Paid status itself is already known from the source status.' }));
+}
+
+const COMMIT_HEADERS = ['PO', 'Date', 'Vendor', 'Status', 'Contract', 'Base currency', 'PO total (base)', 'Unbilled, whole PO (base)', 'In-scope IT lines (CAD)', 'Outstanding IT (CAD)', 'Basis'];
+function commitmentRows(list) {
+  return list.map(g => Object.assign([g.tranId ?? g.id, g.tranDate ?? '—', g.vendor ?? '(not resolved)', String(g.status ?? '—').replace('Purchase Order : ', ''),
+    [g.contract?.code, g.contract?.title].filter(Boolean).join(' · ') || '—', g.baseCurrency ?? '—',
+    { text: docMoney(g.baseTotal, g.baseCurrency), value: g.baseTotal ?? null }, { text: docMoney(g.unbilledBase, g.baseCurrency), value: g.unbilledBase ?? null },
+    amountCell(g.lineCad), { text: commitmentText(g), value: g.low }, { text: g.basis ?? '—', title: g.note ?? '' }], { tx: g }));
+}
+function commitmentsSection(c, limit = null) {
+  const list = [...c.outstanding].sort((a, b) => (b.high ?? 0) - (a.high ?? 0));
+  const rows = commitmentRows(list);
+  R.exportTables.push({ name: 'PO commitments', primary: !limit, headers: COMMIT_HEADERS, rows });
+  const shown = limit ? rows.slice(0, limit) : rows;
+  return section(`Outstanding PO commitments (${num(rows.length)} open POs)`,
+    rows.length ? dataTable({ headers: COMMIT_HEADERS, numeric: [6, 7, 8, 9], rows: shown, onRow: cells => openTransactionIn({ transactionId: cells.tx.id, tranId: cells.tx.tranId, recordType: 'purchaseorder' }) }) : el('p', { class: 'empty', text: 'No approved, open IT purchase orders in scope.' }),
+    limit && rows.length > limit ? el('button', { type: 'button', class: 'link-btn', text: `All ${rows.length} open POs →`, onclick: () => push({ pay: 'commitments', key: 'outstanding', label: 'Outstanding PO commitments' }) }) : null,
+    el('p', { class: 'caption', text: 'Outstanding = the PO’s unbilled amount (NetSuite amountunbilled, base currency) for its in-scope IT lines, in CAD at the PO’s own CAD rate. Exact when every open PO line is in scope or nothing is billed yet; otherwise bounded, because billed and received quantities per line are not exposed. Receipts do not post for these POs, so partial receipts change nothing until billed.' }));
+}
+
+function documentRows(list, kind) {
+  const c = dctx();
+  return list.map(g => {
+    const h = R.ctx.state.vendors.get(g.id) ?? null;
+    const purpose = h?.memo ?? null;
+    const reclass = kind === 'journals' && c.index.get(g.id)?.netsToZero;
+    return Object.assign([g.tranId ?? g.id, g.tranDate ?? '—', recordLabel(g.recordType), { text: purpose ?? '—', cls: 'memo', title: purpose ?? '' }, num(g.rows.length), amountCell(g.cad),
+      kind === 'journals' ? (reclass ? 'Correction / reclassification (nets to zero on IT accounts)' : g.cad < 0 ? 'Journal credit (reduces IT spend)' : 'Journal debit (accrual or allocation)') : kind === 'credits' ? 'Vendor credit (reduces payables)' : 'Posted, no payment status'], { tx: g });
+  });
+}
+function documentsSection(list, kind, title, limit = null) {
+  const sorted = [...list].sort((a, b) => Math.abs(b.cad ?? 0) - Math.abs(a.cad ?? 0));
+  const rows = documentRows(sorted, kind);
+  const headers = ['Document', 'Date', 'Type', 'Stated purpose (header memo)', 'IT lines', 'IT net (CAD)', 'Treatment'];
+  R.exportTables.push({ name: title.slice(0, 28), primary: !limit, headers, rows });
+  const shown = limit ? rows.slice(0, limit) : rows;
+  return section(`${title} (${num(rows.length)})`, rows.length ? dataTable({ headers, numeric: [4, 5], rows: shown, onRow: cells => openTransactionIn({ transactionId: cells.tx.id, tranId: cells.tx.tranId, recordType: cells.tx.recordType }) }) : el('p', { class: 'empty', text: 'None in scope.' }),
+    limit && rows.length > limit ? el('button', { type: 'button', class: 'link-btn', text: `All ${rows.length} →`, onclick: () => push({ pay: 'documents', key: kind, label: title }) }) : null);
+}
+function pendingSection(list) {
+  const rows = list.map(g => Object.assign([g.tranId ?? g.id, g.vendor ?? '(not resolved)', g.tranDate ?? '—', g.dueDate ?? '—', g.pastDue ? { node: chip('critical', `${g.daysPastDue} d past due`), text: `${g.daysPastDue} days past due` } : 'Not yet due', String(g.sourceStatus ?? '—').replace('AP Invoice : ', ''), amountCell(g.cad)], { tx: g }));
+  const headers = ['Invoice', 'Vendor', 'Invoice date', 'Due date', 'Due status', 'Source status', 'IT amount (CAD)'];
+  R.exportTables.push({ name: 'Awaiting approval', headers, rows });
+  return section(`Awaiting approval: not posted, not payable (${num(rows.length)})`, rows.length ? dataTable({ headers, numeric: [6], rows, onRow: cells => openTransactionIn({ transactionId: cells.tx.id, tranId: cells.tx.tranId, recordType: 'vendorbill' }) }) : el('p', { class: 'empty', text: 'No IT bills awaiting approval in the period.' }),
+    el('p', { class: 'caption', text: 'These bills are not in posted actuals, paid or unpaid figures until approved and posted. Their due dates are shown so that delays are visible.' }));
+}
+
+function paymentMethodology() {
+  return section('Formulas, sources and limitations', list([
+    'Remaining budget = approved budget − posted actuals. Available budget = remaining − outstanding PO commitments. Utilization = posted actuals ÷ approved budget.',
+    'Paid and unpaid split posted vendor-bill expenditure; payments in process are part of unpaid. None of them is deducted from the budget again: posted actuals already contain them.',
+    'Outstanding commitments are unbilled PO amounts. Once billed, an amount leaves the commitment and enters posted actuals, so billed POs are never counted twice. Pending-approval, closed, rejected and fully billed POs are not commitments.',
+    'Paid share: “Paid In Full” is NetSuite’s own bill status. For open bills, amount paid, amount unpaid and amount paid by not-yet-posted payments come from the bill (GET /api/v1/transactions/:id via this server). NetSuite applies payments to whole bills, so a partly paid bill’s IT share is pro-rata.',
+    `Scheduled for payment: ${naText(SCHEDULED_NA)}`,
+    PAYMENT_DATE_NOTE,
+    'Bill-to-PO links (created-from) and per-line billed or received quantities are not exposed by the middleware. Commitments therefore use the PO’s own unbilled amount, bounded where a PO mixes IT and other lines and is partly billed.',
+    `Approved budget: ${naText(R.ctx.view.payments?.position.budget?.na ? R.ctx.view.payments.position.budget : { reason: 'Authorised source.' })}`,
+    'Planning workbook (if loaded): a dated planning reference only, never the approved budget.',
+    'All amounts are CAD equivalents from the middleware with the ledger sign; nothing is converted with an assumed exchange rate. Unavailable values are N/A, never zero.'
+  ]));
+}
+
+/** The KPI's formula and the reporting period, shown at every level of the payment report. */
+const formulaFacts = () => section('Formula and reporting period', facts([['Formula', R.spec.formula ?? '—'], ['Reporting period', scopeText()], ['Data as of', formatDate(R.ctx.view.today)]]));
+function drawPayments(body) {
+  R.exportTables = [];
+  const v = R.ctx.view, p = v.payments;
+  const top = R.crumbs.at(-1) ?? null;
+  body.append(el('header', { class: 'report-head' }, el('p', { class: 'eyebrow', text: 'IT Budget & Payment Monitoring' + (R.spec.measure ? ' · ' + R.spec.measure : '') }),
+    el('h2', { id: 'report-title', text: top ? top.label : R.spec.title }), el('p', { class: 'report-scope', text: scopeText() + ' · CAD equivalent, ledger sign' })));
+  if (!p) { body.append(el('p', { class: 'empty', text: 'The payment position appears once lines are loaded.' })); R.exports = { name: R.spec.title, scope: [['Status', 'Not loaded']], tables: [] }; return; }
+  const t = p.totals, c = p.commitments, pos = p.position;
+  const notes = [
+    !v.loadComplete ? 'Ledger lines are still loading: every figure is partial.' : null,
+    t.unknownLoading ? `${plural(t.unknownLoading, 'bill')} still await settlement fields.` : null,
+    t.unknownFailed ? `${plural(t.unknownFailed, 'bill')}: settlement fields could not be read from the middleware (the error is shown on each bill).` : null,
+    t.unknownCount ? `Bills without settlement fields (${fmt(t.unknownCad)} IT) are shown as “Settlement not loaded”, never as paid or unpaid.` : null,
+    c.unresolvedLoading ? `${plural(c.unresolvedLoading, 'open PO')}: unbilled amount still loading.` : null,
+    c.unresolvedFailed ? `${plural(c.unresolvedFailed, 'open PO')}: unbilled amount could not be read; not counted in commitments.` : null
+  ].filter(Boolean);
+  for (const n of notes) body.append(el('p', { class: 'warn-note', text: n }));
+  body.append(strip([
+    ['Approved budget', valueText(pos.budget), typeof pos.budget === 'number' ? null : 'HTTP 403: budget:read missing', typeof pos.budget === 'number' ? '' : 'warn'],
+    ['Posted actuals', fmt(t.actual)], ['Paid', fmt(t.paid)], ['Unpaid', fmt(t.unpaid), `in process ${fmt(t.inProcess)}`],
+    ['Overdue', fmt(t.overdue), plural(t.overdueCount, 'bill'), t.overdueCount ? 'negative' : ''],
+    ['Outstanding commitments', c.boundedCount ? `${fmt(c.low)} – ${fmt(c.high)}` : fmt(c.low), plural(c.exactCount + c.boundedCount, 'open PO')],
+    ['Available budget', typeof pos.available === 'number' ? fmt(pos.available) : NA_LABEL, typeof pos.available === 'number' ? null : 'Needs the approved budget', typeof pos.available === 'number' ? (pos.available < 0 ? 'negative' : '') : 'warn']
+  ]));
+  if (!top) {
+    if (R.spec.explain?.length || R.spec.formula) body.append(section('What this figure is', list([R.spec.formula ? 'Formula: ' + R.spec.formula : null, ...(R.spec.explain ?? [])])));
+    const pr = positionRows(p);
+    R.exportTables.push({ name: 'Budget position', headers: ['Measure', 'Value (CAD)', 'Basis'], rows: pr });
+    body.append(section('Formula and budget position', dataTable({ headers: ['Measure', 'Value (CAD)', 'Basis'], numeric: [1], rows: pr })));
+    body.append(allocationSection(p));
+    body.append(el('div', { class: 'report-grid' }, reconciliationSection(p), statusSection(p)));
+    body.append(commitmentsSection(c, 10));
+    if (p.pending.length) body.append(pendingSection(p.pending));
+    body.append(documentsSection(p.journals, 'journals', 'Related journal entries', 10));
+  } else if (top.pay === 'invoices' || top.pay === 'vendor') {
+    body.append(formulaFacts());
+    const filterKey = [...R.crumbs].reverse().find(x => x.pay === 'invoices')?.key ?? 'all';
+    const vendor = [...R.crumbs].reverse().find(x => x.pay === 'vendor')?.key ?? null;
+    const list = p.invoices.filter(INVOICE_FILTERS[filterKey]?.[1] ?? (() => true)).filter(i => !vendor || (i.vendor ?? '(not resolved)') === vendor);
+    const sumOf = f => round(list.reduce((s, i) => s + (i[f] ?? 0), 0));
+    body.append(section('Selection', facts([['Filter', INVOICE_FILTERS[filterKey]?.[0] ?? 'All'], ['Vendor', vendor ?? 'All vendors'], ['Bills', num(list.length)], ['IT amount (CAD)', fmt(sumOf('cad'))],
+      ['IT paid (CAD)', fmt(sumOf('itPaid'))], ['IT unpaid (CAD)', fmt(sumOf('itUnpaid'))], ['of which in process', fmt(sumOf('itInProcess'))], ['of which overdue', fmt(sumOf('itOverdue'))],
+      ['Pro-rata allocations', num(list.filter(i => i.allocation === 'pro-rata').length)]])));
+    const loader = settlementLoader(list);
+    if (loader) body.append(loader);
+    if (!vendor) body.append(vendorSummary(list));
+    body.append(invoiceTable(list, INVOICE_FILTERS[filterKey]?.[0] ?? 'Bills'));
+  } else if (top.pay === 'commitments') {
+    body.append(formulaFacts(), commitmentsSection(c));
+    if (c.pendingApproval.length) {
+      const rows = c.pendingApproval.map(g => Object.assign([g.tranId ?? g.id, g.tranDate ?? '—', g.vendor ?? '(not resolved)', String(g.status ?? '').replace('Purchase Order : ', ''), amountCell(g.lineCad)], { tx: g }));
+      R.exportTables.push({ name: 'POs awaiting approval', headers: ['PO', 'Date', 'Vendor', 'Status', 'IT lines (CAD)'], rows });
+      body.append(section(`Purchase orders awaiting approval: not commitments (${num(rows.length)})`, dataTable({ headers: ['PO', 'Date', 'Vendor', 'Status', 'IT lines (CAD)'], numeric: [4], rows, onRow: cells => openTransactionIn({ transactionId: cells.tx.id, tranId: cells.tx.tranId, recordType: 'purchaseorder' }) })));
+    }
+    body.append(el('p', { class: 'caption', text: `${plural(c.settled.length, 'other IT PO')} in the loaded data are fully billed, closed or rejected: no outstanding commitment.` }));
+  } else if (top.pay === 'documents') {
+    body.append(formulaFacts());
+    if (top.key === 'pending') body.append(pendingSection(p.pending));
+    else body.append(documentsSection(top.key === 'credits' ? p.credits : top.key === 'other' ? p.others : p.journals, top.key, top.label));
+  }
+  body.append(paymentMethodology());
+  R.exports = {
+    name: [R.spec.title, ...R.crumbs.map(x => x.label)].join(' - '),
+    scope: [['Report', R.spec.title], ['Module', R.spec.module ?? ''], ['Level', top?.label ?? R.spec.title], ['Scope', scopeText()], ['Formula', R.spec.formula ?? ''],
+      ['Approved budget', valueText(pos.budget)], ['Posted actuals (CAD)', t.actual], ['Paid (CAD)', t.paid], ['Unpaid (CAD)', t.unpaid], ['Payments in process (CAD)', t.inProcess], ['Overdue (CAD)', t.overdue],
+      ['Outstanding commitments, low (CAD)', c.low], ['Outstanding commitments, high (CAD)', c.high], ['Remaining', valueText(pos.remaining)], ['Available', typeof pos.available === 'number' ? pos.available : NA_LABEL],
+      ['Scheduled for payment', NA_LABEL], ['Generated', new Date().toISOString()], ['Source', 'NI middleware (read-only GET) via the dashboard server']],
+    tables: R.exportTables
+  };
+}
+const round = x => Math.round(x * 100) / 100 + 0;
+
+/** Settlement or commitment fields of the transaction in the transaction report. */
+function settlementSection(a, header, seq) {
+  const isPo = a.recordType === 'purchaseorder';
+  const holder = section(isPo ? 'Commitment (purchase order)' : 'Payment and settlement', el('p', { class: 'muted', text: 'Loading settlement fields from the source document (read-only GET)…' }));
+  R.ctx.fetchDocument(a.transactionId).then(doc => {
+    if (seq !== R.seq) return;
+    const title = holder.querySelector('h3');
+    if (!doc || doc.error) { holder.replaceChildren(title, el('p', { class: 'empty', text: `Settlement fields unavailable${doc?.error ? ` (${doc.error})` : ''}.` })); return; }
+    let pairs;
+    if (isPo) {
+      const g = R.ctx.view.payments?.commitments.outstanding.find(x => x.id === String(a.transactionId));
+      const billed = typeof doc.baseTotal === 'number' && typeof doc.amountUnbilled === 'number' ? doc.baseTotal - doc.amountUnbilled : null;
+      const cur = doc.lines?.find(l => l.baseCurrency)?.baseCurrency ?? a.lines?.find(l => l.baseCurrency)?.baseCurrency ?? null;
+      pairs = [['Source status', doc.status ?? '—'], ['PO total (base currency)', docMoney(doc.baseTotal, cur)], ['Billed to date (base)', docMoney(billed, cur)], ['Unbilled, whole PO (base)', docMoney(doc.amountUnbilled, cur)],
+        ['Outstanding IT commitment (CAD)', g ? commitmentText(g) : 'Not an outstanding commitment (status)'], ['Basis', g?.note ?? '—'],
+        ['Contract', [doc.contract?.code, doc.contract?.title, doc.contract?.type].filter(Boolean).join(' · ') || 'Not provided'],
+        ['Receipts and per-line billing', 'Not exposed by the middleware: the outstanding amount comes from the PO’s unbilled total.'], ['Bills raised against this PO', 'Not linkable: the middleware has no created-from link.']];
+    } else {
+      const c = classifyInvoice(header, doc, R.ctx.view.today);
+      pairs = [['Source status', doc.status ?? header?.status ?? '—'], ['Payment status', (PAYMENT_STATUS[c.status]?.label ?? '—') + (c.overdue ? ` · overdue ${c.daysOverdue} days` : '') + (c.hold ? ' · on payment hold' : '')],
+        ['Invoice total', docMoney(doc.total, doc.currency)], ['Amount paid', docMoney(doc.amountPaid, doc.currency)], ['Outstanding balance', docMoney(doc.amountUnpaid, doc.currency)],
+        ['Paid by payments not yet posted', docMoney(doc.amountPaidNotPosted, doc.currency)], ['Due date', formatDate(c.dueDate)], ['Settled date', c.settledDate ? formatDate(c.settledDate) : c.status === 'paid' ? 'Not provided' : '—'],
+        ['Payment hold', doc.paymentHold === true ? 'Yes' : doc.paymentHold === false ? 'No' : '—'], ['Scheduled for payment', naText(SCHEDULED_NA)],
+        ['IT share of this bill (CAD)', `${fmt(a.it.cad)} · paid ${typeof c.paidShare === 'number' ? fmt(round(a.it.cad * c.paidShare)) : '—'} · unpaid ${typeof c.paidShare === 'number' ? fmt(round(a.it.cad - a.it.cad * c.paidShare)) : '—'}${c.paidShare > 0 && c.paidShare < 1 ? ' (pro-rata)' : ''}`],
+        ['Payment application', 'Which payment settled this bill is not exposed by the middleware. ' + PAYMENT_DATE_NOTE]];
+    }
+    R.exportTables.push({ name: 'Settlement', headers: ['Field', 'Value'], rows: pairs });
+    holder.replaceChildren(title, facts(pairs));
+  }).catch(error => { if (seq === R.seq) holder.replaceChildren(holder.querySelector('h3'), el('p', { class: 'empty', text: 'Settlement fields unavailable: ' + error.message })); });
+  return holder;
 }
 
 // ---------- exports ----------

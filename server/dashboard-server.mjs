@@ -61,6 +61,95 @@ export function parseLinesQuery(searchParams) {
   return { params };
 }
 
+// Settlement and commitment fields of up to 20 documents (one middleware GET /api/v1/transactions/:id each).
+const DOCUMENT_LIST_PATTERN = /^\d{1,12}(,\d{1,12}){0,19}$/;
+const DOCUMENT_CONCURRENCY = 3;
+// The middleware answers 502/503/504 intermittently under load: such per-document failures are retried with backoff.
+const TRANSIENT_CODES = new Set(['HTTP_502', 'HTTP_503', 'HTTP_504', 'NETWORK_TIMEOUT', 'NETWORK_FAILURE', 'NETWORK_CONNECT']);
+const DOCUMENT_RETRY_DELAYS_MS = [400, 1200];
+const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
+async function getDocumentWithRetry(config, id, fetchFn) {
+  for (let attempt = 0; ; attempt += 1) {
+    try {
+      return await middlewareGet(config, `${TRANSACTIONS_PATH}/${id}`, {}, fetchFn);
+    } catch (error) {
+      const transient = error instanceof MiddlewareError && TRANSIENT_CODES.has(error.code);
+      if (!transient || attempt >= DOCUMENT_RETRY_DELAYS_MS.length) throw error;
+      await sleep(DOCUMENT_RETRY_DELAYS_MS[attempt]);
+    }
+  }
+}
+export function parseDocumentsQuery(searchParams) {
+  const ids = searchParams.get('transactionId');
+  if (!ids || !DOCUMENT_LIST_PATTERN.test(ids)) return { error: 'transactionId must be 1 to 20 NetSuite internal ids, comma separated.' };
+  return { ids: [...new Set(ids.split(','))] };
+}
+
+const numberOrNull = value => {
+  if (value === '' || value === null || value === undefined) return null;
+  const n = typeof value === 'number' ? value : Number(value);
+  return Number.isFinite(n) ? n : null;
+};
+const magnitude = value => { const n = numberOrNull(value); return n === null ? null : Math.abs(n); };
+const flagOrNull = value => (value === 'T' ? true : value === 'F' ? false : null);
+// NetSuite raw body dates are MM/DD/YYYY. The format is confirmed per document against the ISO tranDate of the
+// same record before any raw date is used, so a different account date preference can never be misread.
+function rawDate(value) {
+  const m = /^(\d{1,2})\/(\d{1,2})\/(\d{4})$/.exec(typeof value === 'string' ? value : '');
+  if (!m) return null;
+  const iso = `${m[3]}-${m[1].padStart(2, '0')}-${m[2].padStart(2, '0')}`;
+  return isCalendarDate(iso) ? iso : null;
+}
+const text = (value, max = 200) => (typeof value === 'string' && value.trim() ? value.trim().slice(0, max) : null);
+
+// Whitelisted settlement fields only: no names of creators or approvers, no addresses, no line memos or entities.
+export function toDocument(data) {
+  const f = data?.fields && typeof data.fields === 'object' ? data.fields : {};
+  const datesVerified = Boolean(data?.tranDate) && rawDate(f.trandate) === data.tranDate;
+  const recordType = data?.recordType ?? null;
+  const lines = Array.isArray(data?.lines) ? data.lines : [];
+  return {
+    transactionId: data?.transactionId ?? null,
+    tranId: data?.tranId ?? null,
+    recordType,
+    status: data?.status?.name ?? null,
+    statusCode: typeof f.status === 'string' ? f.status.slice(0, 8) : null,
+    approvalStatus: data?.approvalStatus?.name ?? null,
+    tranDate: data?.tranDate ?? null,
+    dueDate: data?.dueDate ?? null,
+    closeDate: datesVerified ? rawDate(f.closedate) : null,
+    datesVerified,
+    currency: data?.currency?.name ?? null,
+    exchangeRate: numberOrNull(f.exchangerate) ?? numberOrNull(data?.exchangeRate),
+    // Transaction currency. NetSuite stores an AP document total with the payable sign; magnitudes are returned.
+    total: magnitude(f.foreigntotal),
+    amountPaid: numberOrNull(f.foreignamountpaid),
+    amountUnpaid: numberOrNull(f.foreignamountunpaid),
+    amountPaidNotPosted: numberOrNull(f.foreignamountpaidnopost),
+    // Subsidiary base currency.
+    baseTotal: magnitude(f.total),
+    // NetSuite returns a PO's total and unbilled amount with the same (credit) sign: only the magnitude is meaningful.
+    amountUnbilled: recordType === 'purchaseorder' ? magnitude(f.amountunbilled) : null,
+    daysOverdue: numberOrNull(f.daysoverduesearch),
+    paymentHold: flagOrNull(f.paymenthold),
+    contract: recordType === 'purchaseorder'
+      ? { code: text(f.custbody_ns_po_contract_code, 80), title: text(f.custbody_ns_po_contract_title), type: text(f.custbody_ns_po_contract_type, 80) }
+      : null,
+    lineCount: numberOrNull(data?.lineCount) ?? lines.length,
+    lines: lines.slice(0, 1000).map(l => ({
+      lineKey: l?.lineKey ?? null,
+      accountNumber: l?.account?.number ?? null,
+      accountType: l?.account?.type ?? null,
+      mainline: l?.isMainline === true,
+      tax: l?.isTaxLine === true,
+      closed: l?.isClosed === true,
+      amount: numberOrNull(l?.amount),
+      cadAmount: numberOrNull(l?.cadAmount),
+      baseCurrency: l?.baseCurrency ?? null
+    }))
+  };
+}
+
 // Transaction headers, used only to attribute a vendor (entity) to bill and PO lines.
 export function parseTransactionsQuery(searchParams) {
   const ids = searchParams.get('transactionId');
@@ -76,7 +165,7 @@ const STATIC_FILES = {
   // NI-MIT IT Budget & Transaction Dashboard
   '/it': { file: new URL('../public/it/index.html', import.meta.url), type: 'text/html; charset=utf-8' },
   '/it/': { file: new URL('../public/it/index.html', import.meta.url), type: 'text/html; charset=utf-8' },
-  ...Object.fromEntries(['app', 'model', 'mapping', 'charts', 'ui', 'views', 'drill', 'workbook', 'report'].map(name => [
+  ...Object.fromEntries(['app', 'model', 'mapping', 'charts', 'ui', 'views', 'drill', 'workbook', 'report', 'payments'].map(name => [
     `/it/${name}.mjs`, { file: new URL(`../public/it/${name}.mjs`, import.meta.url), type: 'text/javascript; charset=utf-8' }
   ]))
 };
@@ -209,7 +298,7 @@ export function createDashboardHandler(env, { fetchFn = fetch, readStatic = file
     const asset = STATIC_FILES[url.pathname];
     if (asset) return send(res, 200, await readStatic(asset.file), { 'Content-Type': asset.type });
 
-    if (!['/api/lines', '/api/transactions', '/api/sources', '/api/meta'].includes(url.pathname)) return send(res, 404, { error: 'Not found.' });
+    if (!['/api/lines', '/api/transactions', '/api/documents', '/api/sources', '/api/meta'].includes(url.pathname)) return send(res, 404, { error: 'Not found.' });
     if (!isAuthorized(req, expectedTokenDigest)) {
       return send(res, 401, { error: 'Unauthorized.' }, { 'WWW-Authenticate': 'Bearer' });
     }
@@ -224,6 +313,31 @@ export function createDashboardHandler(env, { fetchFn = fetch, readStatic = file
     }
     if (url.pathname === '/api/sources') {
       return send(res, 200, { budget: await checkSource(config, BUDGET_PATH, fetchFn) });
+    }
+    if (url.pathname === '/api/documents') {
+      const parsedDocs = parseDocumentsQuery(url.searchParams);
+      if (parsedDocs.error) return send(res, 400, { error: parsedDocs.error });
+      const fetchedAt = new Date().toISOString();
+      const rows = [];
+      let next = 0, totalMs = 0;
+      const worker = async () => {
+        while (next < parsedDocs.ids.length) {
+          const id = parsedDocs.ids[next++];
+          try {
+            const result = await getDocumentWithRetry(config, id, fetchFn);
+            totalMs = Math.max(totalMs, result.totalMs ?? 0);
+            if (!result.payload?.data || typeof result.payload.data !== 'object') { rows.push({ transactionId: id, error: 'Unexpected middleware response shape.' }); continue; }
+            rows.push(toDocument(result.payload.data));
+          } catch (error) {
+            rows.push({ transactionId: id, error: error instanceof MiddlewareError ? error.code : 'Request failed', httpStatus: error?.httpStatus ?? null });
+          }
+        }
+      };
+      await Promise.all(Array.from({ length: Math.min(DOCUMENT_CONCURRENCY, parsedDocs.ids.length) }, worker));
+      const failedRows = rows.filter(r => r.error), failed = failedRows.length;
+      const codes = Object.entries(failedRows.reduce((m, r) => ({ ...m, [r.error]: (m[r.error] ?? 0) + 1 }), {})).map(([code, n]) => `${code}×${n}`).join(', ');
+      console.log(`GET ${TRANSACTIONS_PATH}/:id x${parsedDocs.ids.length} -> ${parsedDocs.ids.length - failed} documents, ${failed} failed${codes ? ` (${codes})` : ''}, slowest ${totalMs} ms`);
+      return send(res, 200, { rows, source: { method: 'GET', path: TRANSACTIONS_PATH + '/:id', fetchedAt, middlewareMs: totalMs } });
     }
     if (url.pathname === '/api/transactions') {
       const parsedIds = parseTransactionsQuery(url.searchParams);

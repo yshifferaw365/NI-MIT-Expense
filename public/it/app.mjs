@@ -1,13 +1,14 @@
 // NI-MIT IT Budget & Transaction Dashboard: controller.
 // Every figure comes from read-only GET requests to this server (/api/lines, /api/transactions,
-// /api/sources, /api/meta), which forwards them to the NI middleware with the server-side key.
+// /api/documents, /api/sources, /api/meta), which forwards them to the NI middleware with the server-side key.
 // Records are held in this tab's memory only. The access token is never stored.
 import { DATA_START, IT_MAPPING } from './mapping.mjs';
 import {
   BUDGET_NA, FORECAST_NA, NA_LABEL, STAGES, buildItView, itCad, fiscalYearOf, fyLabel, isItActual, isNA, itAccount,
   itAccountNumbers, loadPlan, periodOptions, stageOf, vendorOf, formatDate
 } from './model.mjs';
-import { RENDERERS } from './views.mjs';
+import { RENDERERS, planningTotal } from './views.mjs';
+import { applyPayments, documentsNeeded, paymentPosition } from './payments.mjs';
 import { indexTransactions, readableLines, recordLabel } from './drill.mjs';
 import { closeReport, isReportOpen, openReport } from './report.mjs';
 import { dateTime, downloadCsv, el, hideTip, icon, num } from './ui.mjs';
@@ -29,6 +30,8 @@ const state = {
   token: '', connected: false, meta: null, sources: {},
   fy: CURRENT_FY, period: 'ytd', filters: blankFilters(), tab: 'overview',
   rows: [], priorRows: [], poRows: [], vendors: new Map(),
+  // Settlement and commitment fields per document (open bills, open POs, and on request), and their load progress.
+  documents: new Map(), docPending: new Map(), docRetries: new Map(), docLoad: { requested: 0, loaded: 0, failed: 0, retried: 0, busy: 0 },
   chunks: { current: [], prior: [] }, po: null, pendingIds: new Set(), vendorLoad: { requested: 0, resolved: 0, done: false },
   requests: 0, retries: 0, failures: 0, firstFetchedAt: null, lastFetchedAt: null,
   generation: 0, loading: false, error: null,
@@ -79,6 +82,7 @@ function resetData() {
   state.po = chain('po', { month: null, from: DATA_START, to: TODAY }, { recordType: 'purchaseorder' });
   state.rows = []; state.priorRows = []; state.poRows = [];
   state.vendors = new Map(); state.pendingIds = new Set(); state.vendorLoad = { requested: 0, resolved: 0, done: false };
+  state.documents = new Map(); state.docPending = new Map(); state.docRetries = new Map(); state.docLoad = { requested: 0, loaded: 0, failed: 0, retried: 0, busy: 0 };
   state.requests = 0; state.retries = 0; state.failures = 0; state.firstFetchedAt = null; state.lastFetchedAt = null;
   state.explorer.page = 0;
   transactionCache.clear();
@@ -130,6 +134,63 @@ async function vendorJob(ids) {
   }
 }
 
+// Settlement fields: open (not paid-in-full) posted bills and approved open POs, 10 documents per request.
+const DOC_BATCH = 10;
+function documentIds() {
+  return documentsNeeded({ rows: state.rows, priorRows: state.priorRows, poRows: state.poRows, headers: state.vendors, documents: state.documents })
+    .filter(id => !state.docPending.has(id))
+    .sort((a, b) => (state.docRetries.get(a) ?? 0) - (state.docRetries.get(b) ?? 0));
+}
+const DOC_RETRIES = 2;
+const TRANSIENT_DOC_ERRORS = /^(HTTP_50[234]|NETWORK_(TIMEOUT|FAILURE|CONNECT))$/;
+function documentJob(ids) {
+  const job = runDocumentJob(ids);
+  for (const id of ids) state.docPending.set(id, job);
+  return job;
+}
+async function runDocumentJob(ids) {
+  const docs = state.documents;
+  state.docLoad.busy += 1;
+  state.docLoad.requested += ids.length;
+  try {
+    const result = await getJson('/api/documents', { transactionId: ids.join(',') });
+    noteRequest(result.source);
+    if (docs !== state.documents) return;
+    const byId = new Map((result.rows ?? []).map(d => [String(d.transactionId), d]));
+    for (const id of ids) {
+      const doc = byId.get(id) ?? { transactionId: id, error: 'Not returned' };
+      // A transient middleware failure (already retried by the server) is asked again later, at most twice.
+      const tries = (state.docRetries.get(id) ?? 0) + 1;
+      if (TRANSIENT_DOC_ERRORS.test(doc.error ?? '') && tries <= DOC_RETRIES) { state.docRetries.set(id, tries); state.docLoad.retried += 1; continue; }
+      state.documents.set(id, doc);
+      if (doc.error) state.docLoad.failed += 1; else state.docLoad.loaded += 1;
+    }
+  } catch (error) {
+    // A settlement failure never stops the ledger load: the documents are marked unavailable, with the reason.
+    if (docs !== state.documents) return;
+    for (const id of ids) { state.documents.set(id, { transactionId: id, error: error.message }); state.docLoad.failed += 1; }
+  } finally {
+    if (docs === state.documents) {
+      for (const id of ids) state.docPending.delete(id);
+      state.docLoad.busy -= 1;
+    }
+  }
+}
+/** On request (e.g. settlement dates of paid bills): documents not yet loaded, 20 per request, one request at a time. */
+async function loadDocuments(ids, onProgress = () => {}) {
+  const wanted = [...new Set(ids.map(String))].filter(id => /^\d{1,12}$/.test(id) && !state.documents.has(id));
+  const inflight = [...new Set(wanted.map(id => state.docPending.get(id)).filter(Boolean))];
+  const todo = wanted.filter(id => !state.docPending.has(id));
+  for (let i = 0; i < todo.length; i += 20) {
+    await documentJob(todo.slice(i, i + 20));
+    onProgress(Math.min(todo.length, i + 20), todo.length);
+  }
+  // Ids already being fetched by the background load are waited for, not requested twice.
+  await Promise.all(inflight);
+  render();
+  return todo.length;
+}
+
 async function load({ resume }) {
   if (!state.connected) return;
   if (!resume) resetData();
@@ -149,6 +210,7 @@ async function load({ resume }) {
     const c = loadedLines() < cap ? chainOrder().find(x => !x.done && !x.busy) : null;
     if (c) return { type: 'page', chain: c };
     if (state.pendingIds.size && !chainOrder().some(x => x.busy)) return { type: 'vendors', ids: takeIds() };
+    if (!state.docLoad.busy && !state.pendingIds.size) { const ids = documentIds().slice(0, DOC_BATCH); if (ids.length) return { type: 'documents', ids }; }
     return null;
   };
   async function worker() {
@@ -157,6 +219,7 @@ async function load({ resume }) {
       if (!job) return;
       try {
         if (job.type === 'vendors') await vendorJob(job.ids);
+        else if (job.type === 'documents') await documentJob(job.ids);
         else {
           const c = job.chain;
           const page = await pageJob(c);
@@ -187,14 +250,14 @@ async function load({ resume }) {
   state.loading = false;
   document.body.classList.remove('is-loading');
   $('refresh').disabled = false;
-  const incomplete = chainOrder().some(c => !c.done) || state.pendingIds.size > 0;
+  const incomplete = chainOrder().some(c => !c.done) || state.pendingIds.size > 0 || documentIds().length > 0;
   state.vendorLoad.done = !incomplete;
   $('more').hidden = !incomplete;
   updateProgress();
   render();
   if (state.error) setStatus(state.error.message + (loadedLines() ? ' Lines already loaded are shown; “Load more” retries the rest.' : ''), true);
   else if (incomplete) setStatus(`Loaded ${num(loadedLines())} lines (up to ${num(MAX_LINES)} per load). Figures are partial: use “Load more”.`, true);
-  else setStatus(`Live middleware data loaded: ${num(state.rows.length)} IT account lines for ${fyLabel(state.fy)}, ${num(state.priorRows.length)} for the prior year and ${num(state.poRows.length)} purchase-order lines.`);
+  else setStatus(`Live middleware data loaded: ${num(state.rows.length)} IT account lines for ${fyLabel(state.fy)}, ${num(state.priorRows.length)} for the prior year, ${num(state.poRows.length)} purchase-order lines and settlement fields of ${num(state.docLoad.loaded)} open documents${state.docLoad.failed ? ` (${num(state.docLoad.failed)} unavailable)` : ''}.`);
 }
 
 function updateProgress() {
@@ -202,7 +265,7 @@ function updateProgress() {
   const done = chains.filter(c => c.done).length;
   $('progressBar').style.width = (chains.length ? Math.max(2, Math.round(done / chains.length * 100)) : 0) + '%';
   $('progress').hidden = !state.loading && done === chains.length;
-  if (state.loading) setStatus(`Loading live middleware data… ${num(loadedLines())} lines · ${done} of ${chains.length} month chains complete · ${num(state.vendorLoad.requested)} vendor headers. Figures update as lines arrive.`);
+  if (state.loading) setStatus(`Loading live middleware data… ${num(loadedLines())} lines · ${done} of ${chains.length} month chains complete · ${num(state.vendorLoad.requested)} vendor headers · ${num(state.docLoad.loaded + state.docLoad.failed)} settlement documents. Figures update as lines arrive.`);
   renderSource();
 }
 function renderSource() {
@@ -260,6 +323,9 @@ const ctx = {
   openDetails: spec => ctx.openReport(spec),
   openTransaction: row => ctx.openReport({ kind: 'transaction', transactionId: String(row.transactionId), label: `${row.tranId ?? 'Transaction'} · ${recordLabel(row.recordType)}` }),
   fetchTransaction,
+  loadDocuments,
+  /** Settlement fields of one document (cached for the session). */
+  fetchDocument: async id => { await loadDocuments([id]); return state.documents.get(String(id)) ?? null; },
   /** Shared context for drill dimensions: headers, transaction index (all loaded lines), planning workbook. */
   drillContext: () => {
     const sig = `${state.rows.length}|${state.priorRows.length}|${state.vendors.size}|${state.workbook?.reference?.importedAt ?? ''}`;
@@ -291,6 +357,7 @@ function render({ keepFocus } = {}) {
     },
     sources: state.sources
   });
+  applyPayments(view, paymentPosition(view, { headers: state.vendors, documents: state.documents, poRows: state.poRows, filters: state.filters, planning: planningTotal(ctx) }));
   renderHeader();
   populateOptions();
   const section = $('tab-' + state.tab);
