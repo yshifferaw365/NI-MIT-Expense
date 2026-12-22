@@ -192,18 +192,24 @@ export function panel(ctx, spec) {
 
 // ---------- KPI card ----------
 export function kpiCard(kpi, { spark, onDetails } = {}) {
-  const value = isNA(kpi.value) ? naBlock(kpi.value, true)
-    : kpi.format === 'pct' ? el('div', { class: 'kpi-value', text: pct(kpi.value, 1) })
-      : el('div', { class: 'kpi-value', text: cad(kpi.value, true), title: cad(kpi.value) });
+  const st = kpi.status ?? null;
+  const loading = Boolean(kpi.value?.loading);
+  const value = loading ? el('div', { class: 'kpi-value kpi-loading', text: 'Loading…', title: kpi.value.reason })
+    : isNA(kpi.value) ? naBlock(kpi.value, true)
+      : kpi.format === 'pct' ? el('div', { class: 'kpi-value', text: pct(kpi.value, 1) })
+        : el('div', { class: 'kpi-value', text: cad(kpi.value, true), title: cad(kpi.value) });
+  // The exact value is always visible beneath the compact one, so a reader can reconcile it to the report.
+  const exact = typeof kpi.value === 'number' && kpi.format !== 'pct' ? el('div', { class: 'kpi-exact', text: cad(kpi.value) }) : null;
   const change = typeof kpi.change === 'number'
     ? el('div', { class: 'kpi-change ' + (kpi.change >= 0 ? 'up' : 'down') }, el('strong', { text: signedPct(kpi.change) }), el('span', { text: ' ' + kpi.changeLabel }))
     : kpi.changeLabel ? el('div', { class: 'kpi-change muted', text: kpi.changeLabel }) : null;
-  return el('article', { class: 'card kpi' + (isNA(kpi.value) ? ' is-na' : '') + (kpi.partial ? ' is-partial' : '') },
+  const secondary = kpi.secondary ? el('div', { class: 'kpi-secondary' }, el('span', { text: kpi.secondary.label + ': ' }),
+    el('strong', { text: typeof kpi.secondary.value === 'number' ? cad(kpi.secondary.value, true) : kpi.secondary.text ?? NA_LABEL, title: typeof kpi.secondary.value === 'number' ? cad(kpi.secondary.value) : '' })) : null;
+  const status = st ? el('div', { class: 'kpi-status', title: st.text }, chip(st.tone, st.label), el('span', { text: st.text })) : null;
+  return el('article', { class: 'card kpi' + (isNA(kpi.value) && !loading ? ' is-na' : '') + (loading ? ' is-loading' : '') + (kpi.partial ? ' is-partial' : '') + (st ? ' state-' + st.state : ''), 'data-kpi': kpi.id ?? null },
     el('div', { class: 'kpi-head' }, el('span', { class: 'kpi-icon' }, icon(kpi.icon, 18)), el('span', { class: 'kpi-label', text: kpi.label })),
-    value,
-    kpi.secondary ? el('div', { class: 'kpi-secondary' }, el('span', { text: kpi.secondary.label + ': ' }), el('strong', { text: cad(kpi.secondary.value, true) })) : null,
-    change,
-    kpi.note ? el('div', { class: 'kpi-note', text: kpi.note }) : isNA(kpi.value) ? el('div', { class: 'kpi-note', text: kpi.value.reason }) : null,
+    value, exact, secondary, change, status,
+    kpi.note ? el('div', { class: 'kpi-note', text: kpi.note }) : isNA(kpi.value) && !loading ? el('div', { class: 'kpi-note', text: kpi.value.reason }) : null,
     spark ?? null,
     el('div', { class: 'kpi-foot' },
       el('span', { class: 'kpi-formula', title: kpi.formula, text: 'How calculated' }),

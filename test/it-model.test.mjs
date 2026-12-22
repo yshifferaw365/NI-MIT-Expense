@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   BUDGET_NA, anomalies, applyFilters, buildItView, fiscalYearOf, fyLabel, isItActual, isNA, loadPlan, periodRange,
-  possibleDuplicates, priorRange, queryLedger, runRate, stageOf, toCsv, poState, vendorOf, itCad, cadSignCorrected, isBudgetEntry
+  possibleDuplicates, priorRange, queryLedger, runRate, stageOf, toCsv, poState, vendorOf, itCad, cadSignCorrected, isBudgetEntry, ledgerStatus
 } from '../public/it/model.mjs';
 
 // Synthetic fixtures only. Account numbers follow the IT mapping; every other value is invented for tests.
@@ -112,8 +112,11 @@ test('commitments count only open IT PO lines pending receipt; partially receive
   const c = view().commitments;
   assert.deepEqual([c.pendingReceipt.cad, c.pendingReceipt.lines, c.pendingReceipt.pos], [500, 1, 1]);
   assert.deepEqual([c.partial.cad, c.partial.lines], [300, 1]);
+  // The Overview card never shows the line-level figure: until the PO commitment model replaces it, it is loading, not zero.
   const kpi = view().kpis.find(k => k.id === 'commitments');
-  assert.deepEqual([kpi.value, kpi.partial], [500, true]);
+  assert.equal(kpi.value.loading, true);
+  assert.ok(isNA(kpi.value));
+  assert.equal(kpi.status.state, 'loading');
 });
 
 test('budget-dependent KPIs are N/A with the reason, never zero', () => {
@@ -122,7 +125,34 @@ test('budget-dependent KPIs are N/A with the reason, never zero', () => {
   assert.equal(k.budget.value, BUDGET_NA);
   assert.match(BUDGET_NA.needs, /budget:read/);
   assert.ok(isNA(k.forecast.value));
-  assert.equal(k.forecast.secondary.label, 'Run-rate projection');
+  assert.match(k.forecast.label, /Approved Forecast/);
+  assert.match(k.forecast.secondary.label, /^Run-rate projection \(arithmetic, not a forecast\)$/);
+  assert.equal(typeof k.forecast.secondary.value, 'number', 'the run-rate is a separate figure, never the forecast value');
+  for (const id of ['remaining', 'utilization', 'variance', 'forecast']) assert.equal(k[id].status.state, 'unavailable', id);
+  assert.equal(k.budget.status.state, 'loading', 'until the live source check answers');
+  const checked = Object.fromEntries(view({ sources: { budget: { path: '/api/v1/budget', available: false, httpStatus: 403, reason: 'Not authorized' } } }).kpis.map(x => [x.id, x]));
+  assert.equal(checked.budget.status.state, 'unavailable');
+  assert.match(checked.budget.status.text, /HTTP 403/);
+  assert.ok(isNA(checked.budget.value));
+});
+
+test('KPI data states separate loading, partial, zero, complete and calculation errors', () => {
+  const complete = view();
+  const actual = complete.kpis.find(k => k.id === 'actual');
+  assert.equal(typeof actual.value, 'number');
+  assert.ok(['complete', 'partial'].includes(actual.status.state));
+  const loading = buildItView({ rows: [], priorRows: [], poRows: [], vendors, fy: 2026, period: 'ytd', today: TODAY, load: { ...load, current: load.current.map(c => ({ ...c, done: false })) } });
+  const a = loading.kpis.find(k => k.id === 'actual');
+  assert.equal(a.status.state, 'loading');
+  assert.equal(a.value.loading, true, 'nothing loaded yet is shown as loading, not as zero');
+  const partial = buildItView({ rows, priorRows, poRows, vendors, fy: 2026, period: 'ytd', today: TODAY, load: { ...load, current: [{ ...load.current[0], done: false }, ...load.current.slice(1)] } });
+  assert.equal(partial.kpis.find(k => k.id === 'actual').status.state, 'partial');
+  const mismatch = buildItView({ rows, priorRows, poRows, vendors, fy: 2026, period: 'ytd', today: TODAY, load: { ...load, current: [{ ...load.current[0], total: (load.current[0].loaded ?? 0) + 3 }, ...load.current.slice(1)] } });
+  assert.equal(mismatch.kpis.find(k => k.id === 'actual').status.state, 'error', 'loaded lines that do not match the middleware total are a calculation error');
+  const zero = buildItView({ rows: [], priorRows: [], poRows: [], vendors, fy: 2026, period: 'ytd', today: TODAY, load });
+  const z = zero.kpis.find(k => k.id === 'actual');
+  assert.deepEqual([z.value, z.status.state], [0, 'zero']);
+  assert.equal(ledgerStatus(complete, { componentDifference: 12.5 }).state, 'error');
 });
 
 test('filters scope every figure, including commitments', () => {
@@ -150,7 +180,8 @@ test('alerts are ordered by severity and cover mapping, missing CAD and pending 
   assert.equal(a[0].severity, 'critical');
   assert.equal(a[0].rule, 'mapping');
   const rules = a.map(x => x.rule);
-  for (const rule of ['missingCad', 'pending', 'yoy', 'vendor', 'partialPo', 'overBudget']) assert.ok(rules.includes(rule), rule);
+  for (const rule of ['missingCad', 'pending', 'yoy', 'vendor', 'overBudget']) assert.ok(rules.includes(rule), rule);
+  assert.equal(rules.includes('partialPo'), false, 'bounded POs are raised by the payment model, not the line model');
   const sev = { critical: 0, warning: 1, info: 2, ok: 3 };
   assert.deepEqual(a.map(x => sev[x.severity]), [...a.map(x => sev[x.severity])].sort());
   const partial = buildItView({ rows, priorRows, poRows, vendors, fy: 2026, period: 'ytd', today: TODAY, load: { ...load, current: [{ ...load.current[0], done: false }, ...load.current.slice(1)] } });

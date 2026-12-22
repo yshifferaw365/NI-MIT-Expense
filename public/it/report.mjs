@@ -12,7 +12,7 @@ import {
 } from './drill.mjs';
 import { measureLabel, writeXlsx } from './workbook.mjs';
 import { allocationBar, hbarList, smallMultiples } from './charts.mjs';
-import { PAYMENT_DATE_NOTE, PAYMENT_STATUS, SCHEDULED_NA, classifyInvoice } from './payments.mjs';
+import { PAYMENT_DATE_NOTE, PAYMENT_STATUS, SCHEDULED_NA, classifyInvoice, commitmentDisplay, poCommitments } from './payments.mjs';
 import { cellValue, chip, dataTable, downloadCsv, el, icon, money, num, pct, signedPct } from './ui.mjs';
 
 const fmt = v => (typeof v === 'number' && Number.isFinite(v) ? money(v, 'CAD') : '—');
@@ -367,7 +367,6 @@ function observationsSection() {
   const spec = R.spec, v = R.ctx.view;
   const alerts = spec.rules ? v.alerts.filter(a => spec.rules.includes(a.rule)) : [];
   const items = [];
-  if (spec.recommendation) items.push(el('li', {}, el('strong', { text: 'Recommended action: ' }), el('span', { text: spec.recommendation })));
   for (const a of alerts) items.push(el('li', {}, chip(a.severity), el('div', {}, el('strong', { text: a.title }), el('span', { text: a.detail }), RECOMMENDATIONS[a.rule] ? el('span', { class: 'muted', text: 'Recommended action: ' + RECOMMENDATIONS[a.rule] }) : null)));
   if (!items.length) return null;
   return section('Observations and recommended actions', el('ul', { class: 'alert-mini' }, ...items));
@@ -385,6 +384,175 @@ function methodologySection(dim) {
     `Completeness: ${h.completeness.loadedMonths} of ${h.completeness.months} fiscal-year months loaded${v.loadComplete ? '' : ' (figures partial)'}; prior year ${h.completeness.priorLoaded} of ${h.completeness.priorMonths} months.`,
     ...(R.spec.notes ?? [])
   ]));
+}
+
+// ---------- standard report sections: headline, warning evidence, completeness, source evidence, action ----------
+const atRoot = () => R.crumbs.length === (R.spec.start?.length ?? 0);
+const STATE_TONE = { loading: 'info', partial: 'warning', unavailable: 'na', zero: 'ok', complete: 'ok', error: 'critical' };
+/** The financial headline: the exact figure (or why there is none), its data state and the reporting period. */
+function headlineBlock(t) {
+  const spec = R.spec, v = R.ctx.view;
+  let h = atRoot() ? spec.headline : null;
+  if (!h && atRoot() && spec.kpi) {
+    const k = spec.kpi, val = k.value;
+    const value = val && typeof val === 'object' && val.na ? (val.loading ? 'Loading…' : NA_LABEL) : typeof val === 'number' ? (k.format === 'pct' ? pct(val, 1) : fmt(val)) : String(val ?? '—');
+    h = { label: k.label, value, detail: val?.na ? val.reason : k.secondary?.label && typeof k.secondary.value === 'number' ? `${k.secondary.label}: ${fmt(k.secondary.value)}` : null,
+      tone: k.status ? STATE_TONE[k.status.state] : null, state: k.status?.label, stateText: k.status?.text };
+  }
+  if (!h) {
+    const partial = !v.loadComplete || t.missingCad;
+    h = { label: spec.amountLabel ?? 'Net amount at this level (CAD, ledger sign)', value: t.cad === null ? NA_LABEL : fmt(t.cad), detail: `${plural(t.lines, 'GL line')} on ${plural(t.transactions, 'transaction')}`,
+      tone: !t.lines ? 'ok' : partial ? 'warning' : 'ok', state: !t.lines ? 'No records' : partial ? 'Partial' : 'Complete',
+      stateText: !v.loadComplete ? 'Not every fiscal-year month is loaded yet.' : t.missingCad ? `${plural(t.missingCad, 'line')} without a CAD equivalent excluded (N/A).` : null };
+  }
+  return el('div', { class: 'report-headline' },
+    el('div', {}, el('span', { class: 'kpi-label', text: h.label }), el('strong', { class: 'headline-value', text: h.value }), h.detail ? el('span', { class: 'muted', text: h.detail }) : null),
+    el('div', { class: 'headline-meta' }, h.state ? chip(h.tone ?? 'info', h.state) : null, h.stateText ? el('span', { class: 'muted', text: h.stateText }) : null,
+      el('span', { class: 'muted', text: 'Period and filters: ' + scopeText() })));
+}
+
+/** Source endpoints and live checks: what each figure is read from, and why a source is unavailable. */
+function sourceEvidence() {
+  const v = R.ctx.view, st = R.ctx.state, b = v.sources?.budget;
+  const rows = [
+    ['IT ledger lines', 'GET /api/lines (dashboard server, read-only)', `${num(st.rows.length + st.priorRows.length)} lines loaded`, chip(v.loadComplete ? 'ok' : 'warning', v.loadComplete ? 'Available' : 'Loading')],
+    ['Transaction headers (vendor, approval)', 'GET /api/transactions (read-only)', `${num(v.health?.vendors.resolved ?? 0)} vendors resolved`, chip('ok', 'Available')],
+    ['Settlement and PO unbilled fields', 'GET /api/documents (read-only)', `${num(st.docLoad.loaded)} loaded · ${num(st.docLoad.failed)} unreadable`, chip(st.docLoad.failed ? 'warning' : 'ok', st.docLoad.failed ? 'Partial' : 'Available')],
+    ['Approved budget', `GET ${b?.path ?? '/api/v1/budget'} (middleware budget endpoint)`, b ? `${b.httpStatus ? 'HTTP ' + b.httpStatus + ' — ' : ''}${b.reason ?? (b.available ? 'Readable' : 'Unavailable')}${b.checkedAt ? ' · checked ' + new Date(b.checkedAt).toLocaleString('en-CA') : ''}` : 'Checking…',
+      chip('na', b?.httpStatus === 403 ? 'Not authorized (403)' : b?.available ? 'Not yet confirmed' : 'Unavailable')],
+    ['Approved forecast', 'No source in the middleware', FORECAST_NA.reason, chip('na', 'Data required')],
+    ['Planning workbook', 'Session-only import (this browser tab)', st.workbook ? 'Loaded: dated planning reference, not the approved budget' : 'Not loaded', chip(st.workbook ? 'info' : 'na', st.workbook ? 'Reference only' : 'Not loaded')]
+  ].map(r => r.map(c => (c instanceof Node ? { node: c, text: c.textContent } : c)));
+  R.exportTables.push({ name: 'Source evidence', headers: ['Data', 'Request', 'Result', 'Status'], rows });
+  return el('div', {},
+    dataTable({ headers: ['Data', 'Request', 'Result', 'Status'], rows }),
+    el('p', { class: 'caption', text: `HTTP 403 on the budget endpoint means the dashboard's key is not authorized to read budgets (scope budget:read). It is an access limitation, not a zero budget: Approved Budget, Remaining Budget, Budget Utilization and Variance stay ${NA_LABEL}. The dashboard never requests or expands its own access; granting the read-only scope is a decision for the middleware owner.` }));
+}
+
+/** Months loaded, line-count reconciliation, CAD coverage, breakdown check, vendors, settlement and commitments. */
+function completenessSection(rows, t, b) {
+  const v = R.ctx.view, h = v.health, p = v.payments, st = R.ctx.state;
+  const checks = [];
+  const add = (label, result, tone, state) => checks.push([label, result, { node: chip(tone, state), text: state }]);
+  if (h) {
+    add('Fiscal-year months loaded', `${h.completeness.loadedMonths} of ${h.completeness.months}`, v.loadComplete ? 'ok' : 'warning', v.loadComplete ? 'Complete' : 'Partial');
+    add('Line counts against the middleware totals', `${h.reconciliation.checkedChains} month chains checked · difference ${num(h.reconciliation.difference)} lines`, h.reconciliation.difference ? 'critical' : 'ok', h.reconciliation.difference ? 'Check' : 'Reconciled');
+  }
+  add('CAD equivalents in this selection', `${num(t.lines - t.missingCad)} of ${num(t.lines)} lines`, t.missingCad ? 'warning' : 'ok', t.missingCad ? `${num(t.missingCad)} excluded (N/A)` : 'Complete');
+  if (b) {
+    const sum = Math.round(b.items.reduce((s, i) => s + (i.cad ?? 0), 0) * 100) / 100;
+    const diff = t.cad === null ? 0 : Math.round((sum - t.cad) * 100) / 100;
+    add(`Breakdown by ${b.label.toLowerCase()} sums to the total`, `Σ ${fmt(sum)} vs ${fmt(t.cad)} · difference ${fmt(diff)}`, Math.abs(diff) >= 0.01 ? 'critical' : 'ok', Math.abs(diff) >= 0.01 ? 'Check' : 'Reconciled');
+  }
+  const bills = rows.filter(r => /^vendor(bill|credit)$/.test(r.recordType ?? ''));
+  if (bills.length) {
+    const unresolved = bills.filter(r => !vendorOf(r, st.vendors).name).length;
+    add('Vendor resolved on bill lines', `${num(bills.length - unresolved)} of ${num(bills.length)}`, unresolved ? 'warning' : 'ok', unresolved ? 'Partial' : 'Complete');
+  }
+  if (p) {
+    add('Settlement fields of open bills', `${num(st.docLoad.loaded)} documents loaded · ${num(p.totals.unknownCount)} bills not classified`, p.totals.unknownCount ? 'warning' : 'ok', p.totals.unknownCount ? 'Partial' : 'Complete');
+    add('Outstanding PO commitments', `${p.commitmentStatus.label}: ${p.commitmentStatus.text}`, STATE_TONE[p.commitmentStatus.state] ?? 'info', p.commitmentStatus.label);
+    add('Payment components reconcile to posted actuals', `difference ${fmt(p.reconciliationDifference)}`, p.reconciliationDifference ? 'critical' : 'ok', p.reconciliationDifference ? 'Check' : 'Reconciled');
+  }
+  R.exportTables.push({ name: 'Completeness', headers: ['Check', 'Result', 'Status'], rows: checks });
+  return section('Data completeness and reconciliation', dataTable({ headers: ['Check', 'Result', 'Status'], rows: checks }),
+    el('h4', { class: 'report-sub', text: 'Source evidence' }), sourceEvidence());
+}
+
+const DEFAULT_ACTIONS = {
+  actual: 'Review the largest accounts and vendors in the breakdown with budget holders; follow up credits, reversals and reclassifications that change the net.',
+  budget: 'Ask the middleware owner to grant the dashboard key the read-only budget:read scope, or have Finance confirm another authoritative approved-budget source.',
+  remaining: 'Obtain the approved budget (budget:read scope or another authoritative source); until then manage against posted actuals and commitments.',
+  utilization: 'Obtain the approved budget (budget:read scope or another authoritative source); until then manage against posted actuals and commitments.',
+  forecast: 'Agree an approved year-end forecast with Finance; until then use the run-rate projection as arithmetic context only.',
+  variance: 'Obtain the approved budget and an approved forecast before reporting variance.',
+  commitments: 'Confirm with buyers which open POs are still needed and close those fully received or no longer required.',
+  paid: 'No action on settled bills; use the breakdown to confirm payments went to the expected vendors and accounts.',
+  unpaid: 'Review the unpaid balance by vendor and due date with Accounts Payable and confirm the next payment run covers bills that are due.',
+  inProcess: 'Confirm with Accounts Payable that payments in process clear; they are already part of the unpaid balance.',
+  overdue: 'Ask Accounts Payable to clear or dispute the overdue bills, starting with the largest and oldest; check any that are on hold.',
+  available: 'Obtain the approved budget (budget:read scope or another authoritative source); until then manage against posted actuals and commitments.'
+};
+function actionSection() {
+  const spec = R.spec;
+  const text = spec.recommendation ?? DEFAULT_ACTIONS[spec.kpi?.id] ?? 'Review the largest contributors in the breakdown and open their transactions; confirm any unusual item with the budget holder.';
+  return section('Recommended management action', el('p', { class: 'action-text', text }));
+}
+
+function rowTable(name, headers, numeric, rows, onRow) {
+  R.exportTables.push({ name, headers, rows });
+  return dataTable({ headers, numeric, rows, onRow });
+}
+const txnRow = (t, extra = []) => Object.assign([t.tranId ?? t.transactionId, t.tranDate ?? '—', t.vendor, recordLabel(t.recordType), t.accounts.join(', '), { text: money(t.amount, t.baseCurrency ?? 'CAD'), value: t.amount }, amountCell(t.cad), ...extra], { tx: t });
+const openTx = cells => cells.tx && openTransactionIn(cells.tx);
+/** The financial evidence behind a Management Attention warning (see evidence.mjs). */
+function evidenceSections(ev) {
+  const d = ev.data;
+  if (ev.kind === 'duplicate') {
+    const groups = d.groups.map(g => Object.assign([g.id, g.vendor, g.tranDate ?? '—', { text: money(g.amount, g.baseCurrency ?? 'CAD'), value: g.amount }, g.transactions.length, g.accounts.join(', '), amountCell(g.groupCad),
+      g.exposure === null ? { text: 'N/A (no CAD equivalent)', value: null } : amountCell(g.exposure)], { g }));
+    const tx = d.groups.flatMap(g => g.transactions.map(t => txnRow(t, [g.id, t.transactionId === g.original ? 'First entered' : 'Possible duplicate (unverified)'])));
+    return [
+      el('p', { class: 'warn-note', text: 'Unverified. Suspected duplicates are not deducted, removed or excluded: every bill stays in posted actuals until Accounts Payable confirms it.' }),
+      section(`Suspected duplicate groups (${num(d.groupCount)})`, facts([['Groups', num(d.groupCount)], ['Bills', num(d.transactionCount)], ['Lines', num(d.lines)],
+        ['Potential exposure (unverified)', d.exposure === null ? `${fmt(d.exposureKnown)} known · ${plural(d.exposureUnknown, 'group')} N/A (no CAD equivalent)` : fmt(d.exposure)]]),
+        rowTable('Duplicate groups', ['Group', 'Vendor', 'Bill date', 'Line amount (base)', 'Bills', 'GL accounts', 'Group CAD', 'Potential exposure (unverified)'], [3, 4, 6, 7], groups, cells => cells.g && push({ rows: cells.g.rows, label: `Group ${cells.g.id} · ${cells.g.vendor}` })),
+        el('p', { class: 'caption', text: 'Select a group to analyse its lines. Exposure = CAD of the bills in the group after the first-entered one.' })),
+      section('Bills in the groups', rowTable('Duplicate bills', ['Txn ID', 'Date', 'Vendor', 'Document', 'GL accounts', 'Amount (base)', 'CAD', 'Group', 'Role'], [5, 6], tx, openTx),
+        el('p', { class: 'caption', text: 'Select a bill to open all of its GL lines and source fields.' }))
+    ];
+  }
+  if (ev.kind === 'anomaly') {
+    if (!d.complete) return [section('Anomaly evidence', el('p', { class: 'empty', text: 'Fewer than three complete trailing months are loaded, so the trailing average is not available.' }))];
+    const months = [...d.window.map(w => [monthShort(w.month) + ' ' + w.month.slice(0, 4), amountCell(w.cad), 'Trailing month']), [monthShort(d.month) + ' ' + d.month.slice(0, 4), amountCell(d.cad), 'Month flagged'],
+      ['Trailing 3-month average', amountCell(d.average), 'Σ ÷ 3'], ['Difference', amountCell(d.difference), d.deviation === null ? '—' : signedPct(d.deviation)]];
+    const contrib = (name, list, label) => rowTable(name, [label, 'Month CAD', '3-month average', 'Difference', 'Share of change'], [1, 2, 3, 4],
+      list.slice(0, 12).map(c => Object.assign([c.key, amountCell(c.cad), amountCell(c.average), amountCell(c.difference), c.share === null ? '—' : pct(c.share, 1)], { c })),
+      cells => cells.c?.rows.length && push({ rows: cells.c.rows, label: `${cells.c.key} · ${monthShort(d.month)}` }));
+    return [
+      section('Anomaly calculation', facts([['Month', d.month], ['Actual (CAD)', fmt(d.cad)], ['Trailing 3-month average', `${fmt(d.average)} (${d.window.map(w => monthShort(w.month)).join(', ')})`],
+        ['Difference (CAD)', fmt(d.difference)], ['Deviation', d.deviation === null ? 'N/A' : signedPct(d.deviation)], ['Lines in the month', num(d.lines)], ['Lines without CAD (excluded)', num(d.missingCad)]]),
+        rowTable('Anomaly months', ['Month', 'CAD', 'Basis'], [1], months)),
+      el('div', { class: 'report-grid' },
+        section('Contribution by IT category', contrib('Contribution by category', d.categories, 'IT category')),
+        section('Contribution by vendor', contrib('Contribution by vendor', d.vendors, 'Vendor'))),
+      section('Contribution by GL account', contrib('Contribution by account', d.accounts, 'GL account')),
+      section(`Largest transactions in ${d.month}`, rowTable('Anomaly transactions', ['Txn ID', 'Date', 'Vendor', 'Document', 'GL accounts', 'Amount (base)', 'CAD'], [5, 6], d.transactions.slice(0, 25).map(t => txnRow(t)), openTx),
+        el('p', { class: 'caption', text: `${plural(d.transactions.length, 'transaction')} in the month; the 25 largest are listed. The records table below lists every line.` }))
+    ];
+  }
+  if (ev.kind === 'pending') {
+    const tx = d.transactions.map(t => Object.assign([t.tranId ?? t.transactionId, t.tranDate ?? '—', t.age === null ? '—' : num(t.age), t.vendor, recordLabel(t.recordType), t.status ?? '—', t.approvalStatus ?? 'Not provided',
+      t.accounts.join(', '), { text: money(t.amount, t.baseCurrency ?? 'CAD'), value: t.amount }, t.cad === null ? { text: 'N/A (no CAD)', value: null } : amountCell(t.cad)], { tx: t }));
+    const by = (name, list, label) => rowTable(name, [label, 'Documents', 'Lines', 'Pending CAD', 'Without CAD'], [1, 2, 3, 4], list.map(e => Object.assign([e.key, e.transactions, e.lines, amountCell(e.cad), e.missingCad], { e })), cells => push({ rows: cells.e.rows, label: `Pending · ${cells.e.key}` }));
+    return [
+      section('Pending approval: not posted', facts([['Documents', num(d.count)], ['Lines', num(d.lines)], ['Total pending (CAD)', d.cad === null ? NA_LABEL : fmt(d.cad) + (d.complete ? '' : ` (partial: ${plural(d.missingCadTransactions, 'document')} without CAD)`)],
+        ['Oldest', d.oldest === null ? '—' : `${num(d.oldest)} days`], [`Older than ${d.ageDays} days`, num(d.aged.length)], ['Posted actual expenditure (separate)', fmt(d.postedCad)]]),
+        el('p', { class: 'caption', text: d.separation }),
+        rowTable('Pending by age', ['Age', 'Documents', 'Pending CAD', 'Without CAD'], [1, 2, 3], d.buckets.map(x => Object.assign([x.label, x.transactions, amountCell(x.cad), x.missingCad], { x })),
+          cells => cells.x.list.length && push({ rows: cells.x.list.flatMap(t => t.rows), label: `Pending · ${cells.x.label}` }))),
+      section(`Pending documents (${num(d.count)})`, rowTable('Pending documents', ['Txn ID', 'Date', 'Age (days)', 'Vendor', 'Document', 'Status', 'Approval status', 'GL accounts', 'Amount (base)', 'CAD'], [2, 8, 9], tx, openTx),
+        el('p', { class: 'caption', text: 'Select a document to open all of its lines. Approval status comes from the transaction header where the middleware provides it.' })),
+      el('div', { class: 'report-grid' }, section('Pending by vendor', by('Pending by vendor', d.byVendor, 'Vendor')), section('Pending by GL account', by('Pending by account', d.byAccount, 'GL account')))
+    ];
+  }
+  if (ev.kind === 'missingCad') {
+    const r = d.reconciliation;
+    const cur = (name, list, label, amountLabel) => rowTable(name, [label, 'Lines', 'Transactions', amountLabel, 'CAD impact'], [1, 2, 3],
+      list.map(c => Object.assign([c.key, c.lines, c.transactions, { text: money(c.amount, c.key), value: c.amount }, 'N/A (not zero)'], { c })), cells => push({ rows: cells.c.rows, label: `No CAD · ${cells.c.key}` }));
+    const accounts = d.accounts.map(a => Object.assign([a.account, a.category, a.lines, a.transactions, a.amounts.map(x => money(x.amount, x.key)).join(' · '), 'N/A'], { a }));
+    return [
+      section('CAD impact unavailable', facts([['Affected lines', num(d.lines)], ['Affected transactions', num(d.transactionCount)], ['CAD impact', 'Unavailable (N/A): not zero, and not converted by the dashboard']]),
+        rowTable('Reconciliation', ['Lines', 'Count', 'CAD'], [1, 2], [['Lines in scope', num(r.scopeLines), '—'], ['With a CAD equivalent (in CAD totals)', num(r.withCad), amountCell(r.cadOfIncluded)], ['Without a CAD equivalent (excluded)', num(r.withoutCad), 'N/A'],
+          ['Check: with + without = in scope', r.withCad + r.withoutCad === r.scopeLines ? 'Reconciled' : 'Check', '—']])),
+      el('div', { class: 'report-grid' },
+        section('Original amounts by base currency', cur('By base currency', d.byBaseCurrency, 'Base currency', 'Amount (base)')),
+        section('Original amounts by transaction currency', d.byTransactionCurrency.length ? cur('By transaction currency', d.byTransactionCurrency, 'Transaction currency', 'Amount (transaction currency)') : el('p', { class: 'muted', text: 'No transaction currency on these lines.' }))),
+      section('Affected GL accounts', rowTable('Affected accounts', ['GL account', 'IT category', 'Lines', 'Transactions', 'Original amounts', 'CAD'], [2, 3], accounts, cells => push({ rows: cells.a.rows, label: `No CAD · ${cells.a.account}` }))),
+      section(`Exception list (${num(d.transactions.length)} transactions)`, rowTable('Exception list', ['Txn ID', 'Date', 'Vendor', 'Document', 'GL accounts', 'Amount (base)', 'CAD'], [5], d.transactions.map(t => txnRow(t)), openTx))
+    ];
+  }
+  return [];
 }
 
 function drawLines(body) {
@@ -412,7 +580,9 @@ function drawLines(body) {
       ['GL lines', num(t.lines)], ['Transactions', num(t.transactions)], ['Without CAD equivalent', num(t.missingCad)],
       cmp.rows ? [cmp.label, fmt(priorTotal), priorTotal ? signedPct(((t.cad ?? 0) - priorTotal) / Math.abs(priorTotal)) : 'No prior spend'] : null
     ]),
-    section('Financial summary', list(explainAmount(rows, t, b, decomposition, cmp))));
+    headlineBlock(t));
+  if (spec.evidence && atRoot()) body.append(...evidenceSections(spec.evidence));
+  body.append(section('Financial summary', list(explainAmount(rows, t, b, decomposition, cmp))));
   const grid = el('div', { class: 'report-grid' },
     section('Actual vs budget vs forecast', comparisonTable(t, cmp)),
     section('Included, excluded, credited and reversed', inclusionTable(rows, contextRows)));
@@ -424,7 +594,7 @@ function drawLines(body) {
   body.append(recordsSection(rows));
   const obs = observationsSection();
   if (obs) body.append(obs);
-  body.append(methodologySection(dim));
+  body.append(actionSection(), completenessSection(rows, t, b), methodologySection(dim));
   R.exports = {
     name: [spec.title, ...R.crumbs.map(x => x.label)].join(' - '),
     scope: [['Report', spec.title], ['Module', spec.module ?? ''], ['Level', title], ['Scope', scopeText()], ['Formula', spec.formula ?? ''],
@@ -653,7 +823,7 @@ function positionRows(p) {
     ['Approved budget', valueText(pos.budget), typeof pos.budget === 'number' ? 'Authorised budget source' : pos.budget.reason],
     ['Posted actuals (period)', fmt(t.actual), 'Σ posted, non-voided IT GL lines in the period, ledger sign'],
     ['Remaining = approved budget − posted actuals', valueText(pos.remaining), typeof pos.remaining === 'number' ? '' : 'Needs the approved budget'],
-    ['Outstanding PO commitments', c.boundedCount ? `${fmt(c.low)} – ${fmt(c.high)}` : fmt(c.low), `${c.exactCount} exact, ${c.boundedCount} bounded${c.unresolved ? `, ${c.unresolved} loading or unavailable` : ''}`],
+    ['Outstanding PO commitments', commitmentDisplay(c, fmt, p.commitmentStatus).text, `${p.commitmentStatus.label}: ${p.commitmentStatus.text} (${c.exactCount} exact, ${c.boundedCount} bounded${c.unresolved ? `, ${c.unresolved} loading or unreadable, not counted` : ''})`],
     ['Available = remaining − outstanding commitments', typeof pos.available === 'number' ? (pos.availableHigh !== pos.available ? `${fmt(pos.available)} – ${fmt(pos.availableHigh)}` : fmt(pos.available)) : NA_LABEL, typeof pos.available === 'number' ? '' : 'Needs the approved budget'],
     ['Utilization = posted actuals ÷ approved budget', typeof pos.utilization === 'number' ? pct(pos.utilization, 1) : NA_LABEL, typeof pos.utilization === 'number' ? '' : 'Needs the approved budget'],
     ['  Paid (part of posted actuals)', fmt(t.paid), 'Settled share of posted vendor bills'],
@@ -663,7 +833,7 @@ function positionRows(p) {
   ];
   if (plan) rows.push(['Planning reference (workbook, unverified) ' + plan.label, fmt(plan.value), 'Dated planning file, not the approved budget'],
     ['  Planning reference − posted actuals', fmt(plan.remaining), 'Comparison only'],
-    ['  … − outstanding commitments', plan.available === null ? 'Loading…' : fmt(plan.available), 'Comparison only']);
+    ['  … − outstanding commitments', plan.available === null || !commitmentDisplay(c, fmt, p.commitmentStatus).drawable ? commitmentDisplay(c, fmt, p.commitmentStatus).text : fmt(plan.available), 'Comparison only']);
   return rows;
 }
 
@@ -675,10 +845,10 @@ function allocationSection(p) {
     { key: 'unpaid', label: 'Unpaid posted invoices', value: t.unpaid, color: PAY_COLORS.unpaid, sub: { label: 'payments in process', value: t.inProcess }, onSelect: () => push({ pay: 'invoices', key: 'outstanding', label: 'Unpaid balance' }) },
     t.unknownCount ? { key: 'unknown', label: 'Bills, settlement not loaded', value: t.unknownCad, color: PAY_COLORS.unknown, onSelect: () => push({ pay: 'invoices', key: 'unknown', label: 'Settlement not loaded' }) } : null,
     { key: 'other', label: 'Other posted: journals, credits, other', value: other, color: PAY_COLORS.other, onSelect: () => push({ pay: 'documents', key: 'journals', label: 'Related journal entries' }) },
-    { key: 'commitments', label: c.boundedCount ? 'Outstanding PO commitments (lower bound)' : 'Outstanding PO commitments', value: c.low, color: PAY_COLORS.commitments, onSelect: () => push({ pay: 'commitments', key: 'outstanding', label: 'Outstanding PO commitments' }) },
+    !commitmentDisplay(c, fmt, p.commitmentStatus).drawable ? null : { key: 'commitments', label: (c.boundedCount ? 'Outstanding PO commitments (lower bound)' : 'Outstanding PO commitments') + (p.commitmentStatus.state === 'partial' ? ` — partial, ${c.resolvedCount} of ${c.total} POs` : ''), value: c.low, color: PAY_COLORS.commitments, onSelect: () => push({ pay: 'commitments', key: 'outstanding', label: 'Outstanding PO commitments' }) },
     typeof pos.available === 'number' ? { key: 'available', label: pos.available < 0 ? 'Over budget' : 'Available budget', value: pos.available, color: PAY_COLORS.available } : null
   ].filter(Boolean);
-  const na = typeof pos.available === 'number' ? [] : [{ label: 'Available budget', reason: pos.available.reason }];
+  const na = [!commitmentDisplay(c, fmt, p.commitmentStatus).drawable ? { label: 'Outstanding PO commitments', reason: p.commitmentStatus.text } : null, typeof pos.available === 'number' ? null : { label: 'Available budget', reason: pos.available.reason }].filter(Boolean);
   const caption = [
     'Components are laid end to end and never overlap: paid + unpaid + other posted = posted actuals; payments in process are drawn inside unpaid.',
     c.boundedCount ? `Commitments are drawn at the lower bound; ${plural(c.boundedCount, 'mixed, partly billed PO')} could add up to ${fmt(round(c.high - c.low))}.` : null,
@@ -821,12 +991,116 @@ function paymentMethodology() {
 
 /** The KPI's formula and the reporting period, shown at every level of the payment report. */
 const formulaFacts = () => section('Formula and reporting period', facts([['Formula', R.spec.formula ?? '—'], ['Reporting period', scopeText()], ['Data as of', formatDate(R.ctx.view.today)]]));
+// ---------- payment drill-down by dimension (category, account, vendor, product, month, transaction) ----------
+const PAY_DIMS = ['category', 'account', 'vendor', 'product', 'month', 'transaction'];
+const slicesOf = () => R.crumbs.filter(c => c.pay === 'slice');
+const inSlices = (row, slices) => slices.every(x => dimensionKey(x.dim, row, dctx()) === x.key);
+const cadSum = rows => { const c = rows.map(itCad); return c.some(x => x === null) ? null : round(c.reduce((s, x) => s + x, 0)); };
+/** Bills restricted to the lines of the selected slices, with their paid/unpaid split applied to those lines only. */
+function sliceInvoices(list, slices) {
+  if (!slices.length) return list;
+  return list.map(i => {
+    const rows = i.rows.filter(r => inSlices(r, slices));
+    if (!rows.length) return null;
+    if (rows.length === i.rows.length) return i;
+    const cad = cadSum(rows), known = i.paidShare !== null && i.paidShare !== undefined && cad !== null;
+    const itPaid = known ? round(cad * i.paidShare) : null, itUnpaid = known ? round(cad - itPaid) : null;
+    return { ...i, rows, cad, itPaid, itUnpaid, itInProcess: known ? round(cad * i.inProcessShare) : null, itOverdue: i.overdue && known ? itUnpaid : 0 };
+  }).filter(Boolean);
+}
+const sliceDocs = (list, slices) => (slices.length ? list.map(g => { const rows = g.rows.filter(r => inSlices(r, slices)); return rows.length ? { ...g, rows, cad: cadSum(rows) } : null; }).filter(Boolean) : list);
+/** The share of each bill line that the current invoice filter measures: paid, unpaid or in-process portion. */
+const SHARE_OF = { paid: i => i.paidShare, inProcess: i => i.inProcessShare, all: () => 1, unknown: () => 1 };
+const shareOf = key => SHARE_OF[key] ?? (i => (i.paidShare === null || i.paidShare === undefined ? null : 1 - i.paidShare));
+function payBreakdown(mode, data) {
+  const c = dctx(), slices = slicesOf();
+  const used = new Set(slices.map(x => x.dim));
+  const dims = PAY_DIMS.filter(d => !used.has(d));
+  const dim = dims.includes(R.dim) ? R.dim : dims[0];
+  if (!dim) return null;
+  const groups = new Map();
+  const add = (row, value, docId) => {
+    const key = dimensionKey(dim, row, c);
+    const g = groups.get(key) ?? { key, rows: [], value: 0, missing: 0, docs: new Set() };
+    g.rows.push(row); g.docs.add(String(docId ?? row.transactionId));
+    if (value === null) g.missing += 1; else g.value += value;
+    groups.set(key, g);
+  };
+  let measure = 'CAD (ledger sign)';
+  if (mode === 'invoices') {
+    const share = shareOf(data.filterKey);
+    measure = data.filterKey === 'paid' ? 'Paid IT amount (CAD)' : data.filterKey === 'inProcess' ? 'In-process IT amount (CAD)' : ['all', 'unknown'].includes(data.filterKey) ? 'IT amount (CAD)' : 'Unpaid IT amount (CAD)';
+    for (const i of data.list) for (const r of i.rows) { const cad = itCad(r), sh = share(i); add(r, cad === null || sh === null || sh === undefined ? null : cad * sh, i.id); }
+  } else if (mode === 'commitments') {
+    measure = 'Outstanding commitment (CAD, lower bound)';
+    for (const r of data.poRows) add(r, 0, r.transactionId);
+    const st = R.ctx.state;
+    for (const g of groups.values()) {
+      const cm = poCommitments(g.rows, { documents: st.documents, filters: st.filters, vendors: st.vendors });
+      Object.assign(g, { value: cm.low, high: cm.high, cm, missing: cm.unresolved, docs: new Set(cm.outstanding.map(x => x.id)) });
+    }
+  } else {
+    for (const r of data.rows) add(r, itCad(r));
+  }
+  const items = [...groups.values()].map(g => ({ ...g, value: g.value === null ? null : round(g.value), label: DIMENSIONS[dim].display ? DIMENSIONS[dim].display(g.key, g.rows) : g.key }))
+    .filter(g => mode !== 'commitments' || g.docs.size)
+    .sort(DIMENSIONS[dim].sort === 'key' ? (a, b) => String(a.key).localeCompare(String(b.key)) : (a, b) => Math.abs(b.value ?? 0) - Math.abs(a.value ?? 0));
+  const total = items.reduce((s, i) => s + (i.value ?? 0), 0);
+  const select = el('select', { class: 'input', 'aria-label': 'Break down by' }, ...dims.map(d => el('option', { value: d, text: DIMENSIONS[d].label, selected: d === dim })));
+  select.addEventListener('change', () => { R.dim = select.value; draw(); });
+  const pick = item => (dim === 'transaction' ? openTransactionIn({ transactionId: item.key, tranId: item.rows[0]?.tranId, recordType: item.rows[0]?.recordType }) : push({ pay: 'slice', dim, key: item.key, label: item.label }));
+  const valueText = i => (i.value === null ? (mode === 'commitments' ? (i.cm?.unresolvedLoading ? 'Loading…' : NA_LABEL) : NA_LABEL) : i.high !== undefined && i.high !== null && Math.abs(i.high - i.value) >= 0.01 ? `${fmt(i.value)} – ${fmt(i.high)}` : fmt(i.value));
+  const headers = [DIMENSIONS[dim].label, measure, 'Share', 'Lines', mode === 'commitments' ? 'Open POs' : 'Documents', mode === 'commitments' ? 'POs not read (not counted)' : 'Lines without a value (N/A)'];
+  const rows = items.map(i => Object.assign([i.label, { text: valueText(i), value: i.value }, total && i.value !== null ? pct(i.value / total, 1) : '—', i.rows.length, i.docs.size, i.missing], { item: i }));
+  R.exportTables.push({ name: 'Payment breakdown', headers, rows });
+  const note = el('p', { class: 'panel-note', role: 'status', hidden: true });
+  const modeBtn = (m, label, ic, reason = null) => el('button', { type: 'button', class: 'seg-btn', 'aria-pressed': String(R.mode === m), 'aria-disabled': reason ? 'true' : null,
+    onclick: () => { if (reason) { note.textContent = reason; note.hidden = false; return; } R.mode = m; draw(); } }, icon(ic, 14), el('span', { text: label }));
+  const content = R.mode === 'table'
+    ? dataTable({ headers, numeric: [1, 2, 3, 4, 5], rows, onRow: cells => cells.item && pick(cells.item) })
+    : items.length ? hbarList({ items: items.filter(i => i.value !== null).map(i => ({ ...i, cad: i.value, share: total ? i.value / total : null })), format: fmt, limit: 12, onSelect: pick,
+      caption: items.some(i => i.value === null) ? `${plural(items.filter(i => i.value === null).length, DIMENSIONS[dim].label.toLowerCase())} without a determinable amount are listed in the table as ${NA_LABEL}, not zero.` : undefined })
+      : el('p', { class: 'empty', text: 'Nothing in this selection.' });
+  return section(`Breakdown of this figure by ${DIMENSIONS[dim].label.toLowerCase()}`,
+    el('div', { class: 'report-controls' }, el('label', { class: 'field' }, el('span', { text: 'Break down by' }), select),
+      el('div', { class: 'seg', role: 'group', 'aria-label': 'View' }, modeBtn('chart', 'Chart', 'chart'), modeBtn('table', 'Table', 'table'),
+        modeBtn('trend', 'Trend', 'trend', 'Payment status and commitments are a position at the time of loading; the middleware exposes no payment or commitment history by month. Use the Month dimension for posting dates.'))),
+    note, content,
+    el('p', { class: 'caption', text: mode === 'invoices' ? 'Each bill line counts at the bill’s settled share (paid), unsettled share (unpaid, overdue, on hold) or in-process share. Select a row to narrow every table in this report to it.'
+      : mode === 'commitments' ? 'Each group’s commitment is recomputed from its own PO lines against the PO’s unbilled amount (bounded where a PO is mixed and partly billed). Select a row to narrow the report.'
+        : 'Select a row to narrow every table in this report to it; select a transaction to open all of its GL lines.' }));
+}
+
+function payHeadline(p, levelRows, viewCrumb, list, filterKey = 'all') {
+  if (atRoot() && R.spec.kpi) return headlineBlock(totals([]));
+  const t = totals(levelRows);
+  const k = viewCrumb?.pay;
+  const label = k === 'invoices' || k === 'vendor' ? `${INVOICE_FILTERS[filterKey]?.[0] ?? 'Bills'} in this selection` : k === 'commitments' ? 'Outstanding PO commitments in this selection' : k === 'documents' ? `${viewCrumb.label} in this selection` : 'Posted actuals in this selection';
+  const inv = k === 'invoices' || k === 'vendor';
+  const share = inv ? shareOf(filterKey) : null;
+  const measured = inv ? list.reduce((s, i) => s + (i.cad !== null && share(i) !== null && share(i) !== undefined ? i.cad * share(i) : 0), 0) : null;
+  const value = k === 'commitments' ? commitmentDisplay(list, fmt).text : inv ? fmt(round(measured)) : t.cad === null ? NA_LABEL : fmt(t.cad);
+  const unknown = inv ? list.filter(i => share(i) === null || share(i) === undefined || i.cad === null).length : 0;
+  const state = k === 'commitments' ? commitmentDisplay(list, fmt).status : null;
+  return el('div', { class: 'report-headline' },
+    el('div', {}, el('span', { class: 'kpi-label', text: label }), el('strong', { class: 'headline-value', text: value }),
+      el('span', { class: 'muted', text: k === 'commitments' ? `${plural(list.total, 'open PO')} · ${list.resolvedCount} read` : `${plural(t.lines, 'line')} on ${plural(t.transactions, 'document')}` })),
+    el('div', { class: 'headline-meta' },
+      state ? chip(STATE_TONE[state.state] ?? 'info', state.label) : unknown || t.missingCad ? chip('warning', 'Partial') : chip('ok', 'Complete'),
+      el('span', { class: 'muted', text: state ? state.text : unknown ? `${plural(unknown, 'bill')} without settlement fields: not counted.` : t.missingCad ? `${plural(t.missingCad, 'line')} without CAD excluded (N/A).` : 'All documents in the selection classified from source fields.' }),
+      el('span', { class: 'muted', text: 'Period and filters: ' + scopeText() + (slicesOf().length ? ' · ' + slicesOf().map(x => `${DIMENSIONS[x.dim].label}: ${x.label}`).join(' · ') : '') })));
+}
+
 function drawPayments(body) {
   R.exportTables = [];
   const v = R.ctx.view, p = v.payments;
-  const top = R.crumbs.at(-1) ?? null;
+  const slices = slicesOf();
+  const top = [...R.crumbs].reverse().find(x => x.pay && x.pay !== 'slice') ?? null;
+  const sliceText = x => `${DIMENSIONS[x.dim].label}: ${x.label}`;
+  const last = R.crumbs.at(-1);
+  const levelLabel = last ? (last.pay === 'slice' ? sliceText(last) : last.label) : R.spec.title;
   body.append(el('header', { class: 'report-head' }, el('p', { class: 'eyebrow', text: 'IT Budget & Payment Monitoring' + (R.spec.measure ? ' · ' + R.spec.measure : '') }),
-    el('h2', { id: 'report-title', text: top ? top.label : R.spec.title }), el('p', { class: 'report-scope', text: scopeText() + ' · CAD equivalent, ledger sign' })));
+    el('h2', { id: 'report-title', text: levelLabel }), el('p', { class: 'report-scope', text: scopeText() + ' · CAD equivalent, ledger sign' })));
   if (!p) { body.append(el('p', { class: 'empty', text: 'The payment position appears once lines are loaded.' })); R.exports = { name: R.spec.title, scope: [['Status', 'Not loaded']], tables: [] }; return; }
   const t = p.totals, c = p.commitments, pos = p.position;
   const notes = [
@@ -840,53 +1114,81 @@ function drawPayments(body) {
   for (const n of notes) body.append(el('p', { class: 'warn-note', text: n }));
   body.append(strip([
     ['Approved budget', valueText(pos.budget), typeof pos.budget === 'number' ? null : 'HTTP 403: budget:read missing', typeof pos.budget === 'number' ? '' : 'warn'],
-    ['Posted actuals', fmt(t.actual)], ['Paid', fmt(t.paid)], ['Unpaid', fmt(t.unpaid), `in process ${fmt(t.inProcess)}`],
+    ['Posted actuals', fmt(t.actual), p.ledger ? p.ledger.label : null, p.ledger && !['complete', 'zero'].includes(p.ledger.state) ? 'warn' : ''],
+    ['Paid', fmt(t.paid), t.unknownCount ? `partial: ${plural(t.unknownCount, 'bill')} not loaded` : null, t.unknownCount ? 'warn' : ''],
+    ['Unpaid', fmt(t.unpaid), (t.unknownCount ? 'partial · ' : '') + `in process ${fmt(t.inProcess)}`, t.unknownCount ? 'warn' : ''],
     ['Overdue', fmt(t.overdue), plural(t.overdueCount, 'bill'), t.overdueCount ? 'negative' : ''],
-    ['Outstanding commitments', c.boundedCount ? `${fmt(c.low)} – ${fmt(c.high)}` : fmt(c.low), plural(c.exactCount + c.boundedCount, 'open PO')],
+    ['Outstanding commitments', commitmentDisplay(c, fmt, p.commitmentStatus).text, c.unresolved ? `${c.resolvedCount} of ${plural(c.total, 'open PO')} read` : plural(c.total, 'open PO'), !commitmentDisplay(c, fmt, p.commitmentStatus).drawable || c.unresolved ? 'warn' : ''],
     ['Available budget', typeof pos.available === 'number' ? fmt(pos.available) : NA_LABEL, typeof pos.available === 'number' ? null : 'Needs the approved budget', typeof pos.available === 'number' ? (pos.available < 0 ? 'negative' : '') : 'warn']
   ]));
+  const st = R.ctx.state;
+  let levelRows, headList, mode, modeData;
+  const after = [];
   if (!top) {
-    if (R.spec.explain?.length || R.spec.formula) body.append(section('What this figure is', list([R.spec.formula ? 'Formula: ' + R.spec.formula : null, ...(R.spec.explain ?? [])])));
-    const pr = positionRows(p);
-    R.exportTables.push({ name: 'Budget position', headers: ['Measure', 'Value (CAD)', 'Basis'], rows: pr });
-    body.append(section('Formula and budget position', dataTable({ headers: ['Measure', 'Value (CAD)', 'Basis'], numeric: [1], rows: pr })));
-    body.append(allocationSection(p));
-    body.append(el('div', { class: 'report-grid' }, reconciliationSection(p), statusSection(p)));
-    body.append(commitmentsSection(c, 10));
-    if (p.pending.length) body.append(pendingSection(p.pending));
-    body.append(documentsSection(p.journals, 'journals', 'Related journal entries', 10));
+    levelRows = slices.length ? v.actualRows.filter(r => inSlices(r, slices)) : v.actualRows;
+    mode = 'actual'; modeData = { rows: levelRows };
+    if (!slices.length) {
+      if (R.spec.explain?.length || R.spec.formula) after.push(section('What this figure is', list([R.spec.formula ? 'Formula: ' + R.spec.formula : null, ...(R.spec.explain ?? [])])));
+      const pr = positionRows(p);
+      R.exportTables.push({ name: 'Budget position', headers: ['Measure', 'Value (CAD)', 'Basis'], rows: pr });
+      after.push(section('Formula and budget position', dataTable({ headers: ['Measure', 'Value (CAD)', 'Basis'], numeric: [1], rows: pr })));
+      after.push(allocationSection(p));
+      after.push(el('div', { class: 'report-grid' }, reconciliationSection(p), statusSection(p)));
+      after.push(() => payBreakdown(mode, modeData));
+      after.push(commitmentsSection(c, 10));
+      if (p.pending.length) after.push(pendingSection(p.pending));
+      after.push(documentsSection(p.journals, 'journals', 'Related journal entries', 10));
+    } else {
+      after.push(() => payBreakdown(mode, modeData), recordsSection(levelRows, 'Posted IT lines in this selection'));
+    }
   } else if (top.pay === 'invoices' || top.pay === 'vendor') {
-    body.append(formulaFacts());
+    after.push(formulaFacts());
     const filterKey = [...R.crumbs].reverse().find(x => x.pay === 'invoices')?.key ?? 'all';
     const vendor = [...R.crumbs].reverse().find(x => x.pay === 'vendor')?.key ?? null;
-    const list = p.invoices.filter(INVOICE_FILTERS[filterKey]?.[1] ?? (() => true)).filter(i => !vendor || (i.vendor ?? '(not resolved)') === vendor);
+    const list = sliceInvoices(p.invoices.filter(INVOICE_FILTERS[filterKey]?.[1] ?? (() => true)).filter(i => !vendor || (i.vendor ?? '(not resolved)') === vendor), slices);
+    levelRows = list.flatMap(i => i.rows); headList = list; mode = 'invoices'; modeData = { list, filterKey };
     const sumOf = f => round(list.reduce((s, i) => s + (i[f] ?? 0), 0));
-    body.append(section('Selection', facts([['Filter', INVOICE_FILTERS[filterKey]?.[0] ?? 'All'], ['Vendor', vendor ?? 'All vendors'], ['Bills', num(list.length)], ['IT amount (CAD)', fmt(sumOf('cad'))],
+    after.push(section('Selection', facts([['Filter', INVOICE_FILTERS[filterKey]?.[0] ?? 'All'], ['Vendor', vendor ?? 'All vendors'], ...slices.map(x => [DIMENSIONS[x.dim].label, x.label]), ['Bills', num(list.length)], ['IT amount (CAD)', fmt(sumOf('cad'))],
       ['IT paid (CAD)', fmt(sumOf('itPaid'))], ['IT unpaid (CAD)', fmt(sumOf('itUnpaid'))], ['of which in process', fmt(sumOf('itInProcess'))], ['of which overdue', fmt(sumOf('itOverdue'))],
-      ['Pro-rata allocations', num(list.filter(i => i.allocation === 'pro-rata').length)]])));
+      ['Pro-rata allocations', num(list.filter(i => i.allocation === 'pro-rata').length)], ['Bills without settlement fields (not counted)', num(list.filter(i => i.allocation === 'unknown').length)]])));
     const loader = settlementLoader(list);
-    if (loader) body.append(loader);
-    if (!vendor) body.append(vendorSummary(list));
-    body.append(invoiceTable(list, INVOICE_FILTERS[filterKey]?.[0] ?? 'Bills'));
+    if (loader) after.push(loader);
+    after.push(() => payBreakdown(mode, modeData));
+    if (!vendor) after.push(vendorSummary(list));
+    after.push(invoiceTable(list, INVOICE_FILTERS[filterKey]?.[0] ?? 'Bills'));
   } else if (top.pay === 'commitments') {
-    body.append(formulaFacts(), commitmentsSection(c));
-    if (c.pendingApproval.length) {
-      const rows = c.pendingApproval.map(g => Object.assign([g.tranId ?? g.id, g.tranDate ?? '—', g.vendor ?? '(not resolved)', String(g.status ?? '').replace('Purchase Order : ', ''), amountCell(g.lineCad)], { tx: g }));
+    const poRows = slices.length ? st.poRows.filter(r => inSlices(r, slices)) : st.poRows;
+    const cs = slices.length ? poCommitments(poRows, { documents: st.documents, filters: st.filters, vendors: st.vendors }) : c;
+    levelRows = cs.outstanding.flatMap(g => g.rows); headList = cs; mode = 'commitments'; modeData = { poRows };
+    after.push(formulaFacts(), () => payBreakdown(mode, modeData), commitmentsSection(cs));
+    if (cs.pendingApproval.length) {
+      const rows = cs.pendingApproval.map(g => Object.assign([g.tranId ?? g.id, g.tranDate ?? '—', g.vendor ?? '(not resolved)', String(g.status ?? '').replace('Purchase Order : ', ''), amountCell(g.lineCad)], { tx: g }));
       R.exportTables.push({ name: 'POs awaiting approval', headers: ['PO', 'Date', 'Vendor', 'Status', 'IT lines (CAD)'], rows });
-      body.append(section(`Purchase orders awaiting approval: not commitments (${num(rows.length)})`, dataTable({ headers: ['PO', 'Date', 'Vendor', 'Status', 'IT lines (CAD)'], numeric: [4], rows, onRow: cells => openTransactionIn({ transactionId: cells.tx.id, tranId: cells.tx.tranId, recordType: 'purchaseorder' }) })));
+      after.push(section(`Purchase orders awaiting approval: not commitments (${num(rows.length)})`, dataTable({ headers: ['PO', 'Date', 'Vendor', 'Status', 'IT lines (CAD)'], numeric: [4], rows, onRow: cells => openTransactionIn({ transactionId: cells.tx.id, tranId: cells.tx.tranId, recordType: 'purchaseorder' }) })));
     }
-    body.append(el('p', { class: 'caption', text: `${plural(c.settled.length, 'other IT PO')} in the loaded data are fully billed, closed or rejected: no outstanding commitment.` }));
+    after.push(el('p', { class: 'caption', text: `${plural(cs.settled.length, 'other IT PO')} in the loaded data are fully billed, closed or rejected: no outstanding commitment.` }));
   } else if (top.pay === 'documents') {
-    body.append(formulaFacts());
-    if (top.key === 'pending') body.append(pendingSection(p.pending));
-    else body.append(documentsSection(top.key === 'credits' ? p.credits : top.key === 'other' ? p.others : p.journals, top.key, top.label));
+    after.push(formulaFacts());
+    if (top.key === 'pending') {
+      const docs = sliceDocs(p.pending, slices);
+      levelRows = docs.flatMap(g => g.rows); mode = 'documents'; modeData = { rows: levelRows };
+      after.push(() => payBreakdown(mode, modeData), pendingSection(docs));
+    } else {
+      const docs = sliceDocs(top.key === 'credits' ? p.credits : top.key === 'other' ? p.others : p.journals, slices);
+      levelRows = docs.flatMap(g => g.rows); mode = 'documents'; modeData = { rows: levelRows };
+      after.push(() => payBreakdown(mode, modeData), documentsSection(docs, top.key, top.label));
+    }
   }
+  body.append(payHeadline(p, levelRows ?? [], top, headList ?? [], modeData?.filterKey));
+  for (const part of after) { const node = typeof part === 'function' ? part() : part; if (node) body.append(node); }
+  body.append(actionSection(), completenessSection(levelRows ?? [], totals(levelRows ?? []), null));
   body.append(paymentMethodology());
   R.exports = {
     name: [R.spec.title, ...R.crumbs.map(x => x.label)].join(' - '),
-    scope: [['Report', R.spec.title], ['Module', R.spec.module ?? ''], ['Level', top?.label ?? R.spec.title], ['Scope', scopeText()], ['Formula', R.spec.formula ?? ''],
-      ['Approved budget', valueText(pos.budget)], ['Posted actuals (CAD)', t.actual], ['Paid (CAD)', t.paid], ['Unpaid (CAD)', t.unpaid], ['Payments in process (CAD)', t.inProcess], ['Overdue (CAD)', t.overdue],
-      ['Outstanding commitments, low (CAD)', c.low], ['Outstanding commitments, high (CAD)', c.high], ['Remaining', valueText(pos.remaining)], ['Available', typeof pos.available === 'number' ? pos.available : NA_LABEL],
+    scope: [['Report', R.spec.title], ['Module', R.spec.module ?? ''], ['Level', levelLabel], ['Scope', scopeText()], ['Selection', slices.map(sliceText).join(' · ') || 'None'], ['Formula', R.spec.formula ?? ''],
+      ['Approved budget', valueText(pos.budget)], ['Budget source', p.budgetStatus ? `${p.budgetStatus.label}: ${p.budgetStatus.text}` : ''], ['Posted actuals (CAD)', t.actual], ['Paid (CAD)', t.paid], ['Unpaid (CAD)', t.unpaid], ['Payments in process (CAD)', t.inProcess], ['Overdue (CAD)', t.overdue],
+      ...(cd => [['Outstanding commitments, low (CAD)', cd.drawable ? c.low : cd.text], ['Outstanding commitments, high (CAD)', cd.drawable ? c.high : cd.text]])(commitmentDisplay(c, fmt, p.commitmentStatus)),
+      ['Outstanding commitments, data state', `${p.commitmentStatus.label}: ${p.commitmentStatus.text}`], ['Remaining', valueText(pos.remaining)], ['Available', typeof pos.available === 'number' ? pos.available : NA_LABEL],
       ['Scheduled for payment', NA_LABEL], ['Generated', new Date().toISOString()], ['Source', 'NI middleware (read-only GET) via the dashboard server']],
     tables: R.exportTables
   };

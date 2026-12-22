@@ -2,7 +2,7 @@
 // Every figure comes from the view built by model.mjs over live middleware lines in memory. Every amount, chart mark,
 // table row and exception opens a drill-down report (report.mjs) that traces it to its source GL lines.
 import {
-  BUDGET_NA, COST_CENTRE_NA, FORECAST_NA, NA_LABEL, RULES, STAGES, THRESHOLDS, itCad, fyLabel, isItActual,
+  BUDGET_NA, COST_CENTRE_NA, FORECAST_NA, NA_LABEL, RULES, STAGES, THRESHOLDS, itCad, fyLabel, isItActual, na,
   itAccount, monthLabel, monthLong, monthShort, monthEnd, monthOf, daysBetween, fiscalRange, queryLedger, stageOf, vendorOf, formatDate
 } from './model.mjs';
 import { CATEGORY_COLORS } from './mapping.mjs';
@@ -11,7 +11,8 @@ import { budgetReference, detectColumns, MEASURES, TEXT_ROLES, measureLabel, rea
 import {
   COLORS, allocationBar, columnChart, donut, dotMap, gauge, hbarList, heatmapChart, lineChart, paretoChart, smallMultiples, sparkline, treemap
 } from './charts.mjs';
-import { PAYMENT_STATUS, SCHEDULED_NA, paymentKpis, poCommitments } from './payments.mjs';
+import { anomalyEvidence, duplicateEvidence, missingCadEvidence, pendingEvidence } from './evidence.mjs';
+import { PAYMENT_STATUS, SCHEDULED_NA, commitmentDisplay, commitmentStatus, paymentKpis, poCommitments } from './payments.mjs';
 import { cad, chip, dataTable, dateTime, el, icon, kpiCard, meter, money, naBlock, num, panel, pct, signedPct } from './ui.mjs';
 
 const C = v => cad(v, true);
@@ -72,12 +73,12 @@ const crumb = (dim, key, label) => ({ dim, key, label: label ?? (DIMENSIONS[dim]
 const accountKey = (v, number) => { const sample = [...v.fyActualRows, ...v.actualRows].find(r => String(r.accountNumber) === String(number)); return sample ? DIMENSIONS.account.key(sample) : String(number); };
 
 /** Report spec for a panel or KPI. Defaults to posted IT actuals in the selected period, compared with last year. */
-export function detailsSpec(ctx, { title, formula, supporting, rules = null, availability = [], path = ACTUAL_PATH, compare, context, start, explain, measure, inclusion, scope, runRate, amountLabel, empty, recommendation, impact }) {
+export function detailsSpec(ctx, { title, formula, supporting, rules = null, availability = [], path = ACTUAL_PATH, compare, context, start, explain, measure, inclusion, scope, runRate, amountLabel, empty, recommendation, impact, headline, evidence, kpi, sources }) {
   const v = ctx.view;
   const rows = supporting ?? v.actualRows;
   const isActual = rows === v.actualRows;
   return {
-    title, formula, rows, rules, notes: availability, path, start, explain, inclusion, scope, runRate, amountLabel, empty, recommendation, impact,
+    title, formula, rows, rules, notes: availability, path, start, explain, inclusion, scope, runRate, amountLabel, empty, recommendation, impact, headline, evidence, kpi, sources,
     measure: measure ?? (isActual ? 'Actual expenditure (posted GL)' : undefined),
     context: context ?? (isActual ? v.inPeriod : undefined),
     compare: compare === undefined ? (isActual ? priorCompare(v) : undefined) : compare
@@ -241,13 +242,17 @@ function summaryCard(ctx) {
       el('ul', { class: 'bullets' }, ...s.points.map(text => el('li', { text }))),
       el('button', { type: 'button', class: 'link-btn', text: 'Break down IT spend →', onclick: () => open(ctx, { title: 'Actual Expenditure', formula: ctx.view.kpis.find(k => k.id === 'actual').formula }) })));
 }
-function attentionCard(ctx, limit = 4) {
-  const items = ctx.view.alerts.filter(a => a.rule !== 'overBudget' && a.rule !== 'costCentre').slice(0, limit);
+function attentionCard(ctx, limit = 6) {
+  const all = ctx.view.alerts.filter(a => a.rule !== 'overBudget' && a.rule !== 'costCentre');
+  const items = all.slice(0, limit);
+  // Every warning is a button: it opens the full financial evidence report for that warning.
   return el('section', { class: 'card tinted attention' },
     el('div', { class: 'summary-icon warn' }, icon('alert', 26)),
     el('div', {}, el('h2', { class: 'card-title', text: 'Management Attention' }),
-      items.length ? el('ul', { class: 'attention-list' }, ...items.map(a => el('li', {}, chip(a.severity), el('button', { type: 'button', class: 'link-btn inline', text: ' ' + a.title, title: 'Analyse this exception', onclick: () => ctx.openReport(alertSpec(ctx, a)) })))) : el('p', { text: 'No exceptions in the current scope.' }),
-      el('button', { type: 'button', class: 'link-btn', text: 'All alerts and exceptions →', onclick: () => ctx.setTab('alerts') })));
+      items.length ? el('ul', { class: 'attention-list' }, ...items.map(a => el('li', {},
+        el('button', { type: 'button', class: 'attention-item', 'data-rule': a.rule, title: 'Open the financial evidence for this warning', onclick: () => ctx.openReport(alertSpec(ctx, a)) },
+          chip(a.severity), el('span', { class: 'attention-text' }, el('strong', { text: a.title }), el('span', { class: 'muted', text: a.detail })), el('span', { class: 'attention-go', text: 'View evidence →' }))))) : el('p', { text: 'No exceptions in the current scope.' }),
+      el('button', { type: 'button', class: 'link-btn', text: all.length > limit ? `+${all.length - limit} more: all alerts and exceptions →` : 'All alerts and exceptions →', onclick: () => ctx.setTab('alerts') })));
 }
 function alertsCard(ctx, limit = 5) {
   const items = ctx.view.alerts.slice(0, limit);
@@ -257,10 +262,11 @@ function alertsCard(ctx, limit = 5) {
     el('ul', { class: 'alert-mini' }, ...items.map(a => el('li', {}, chip(a.severity), el('div', {}, el('strong', { text: a.title }), el('span', { text: a.detail }),
       el('button', { type: 'button', class: 'link-btn', text: 'Analyse →', onclick: () => ctx.openReport(alertSpec(ctx, a)) }))))));
 }
-function forecastSpec(ctx) {
-  const v = ctx.view;
-  return detailsSpec(ctx, { title: 'Forecast (Year-End)', supporting: v.fyActualRows, path: ['quarter', 'month', 'category', 'transaction'], compare: fyCompare(v), scope: fyScope(v), runRate: runRateOf(v),
-    measure: 'Fiscal-year actual (basis of the run-rate)', formula: 'Approved year-end forecast: N/A. Run-rate projection = fiscal-year actual ÷ days elapsed × days in the fiscal year.', explain: FORECAST_ASSUMPTIONS });
+function forecastSpec(ctx, kpi = null) {
+  const v = ctx.view, rr = runRateOf(v);
+  return detailsSpec(ctx, { title: kpi?.label ?? 'Approved Forecast (Year-End)', supporting: v.fyActualRows, path: ['quarter', 'month', 'category', 'transaction'], compare: fyCompare(v), scope: fyScope(v), runRate: rr, kpi,
+    headline: { label: 'Approved forecast (year-end)', value: NA_LABEL, detail: rr ? `Run-rate projection, shown separately (arithmetic, not a forecast): ${cad(rr.value)}` : 'Run-rate projection: N/A for this period.', tone: 'na', state: 'Data required', stateText: FORECAST_NA.reason },
+    measure: 'Fiscal-year actual (basis of the run-rate)', formula: 'Approved year-end forecast: N/A (no approved forecast source). Run-rate projection, reported separately = fiscal-year actual ÷ days elapsed × days in the fiscal year.', explain: FORECAST_ASSUMPTIONS });
 }
 function forecastCard(ctx) {
   const v = ctx.view;
@@ -286,12 +292,18 @@ function drawSideCharts(ctx, root) {
     series: [{ name: 'Actual', color: COLORS.CARMINE, values: v.series.map(p => p.cad), partial: v.series.map(p => p.partial) }],
     overlays: [{ name: 'Run-rate', color: '#c47f00', values: perMonth, dashed: true }], naSeries: ['Forecast — N/A'], onSelect: i => openMonth(ctx, v.series[i].month, 'Monthly Forecast vs. Actual') }));
 }
+/** The live check of the budget endpoint, as KPI Details explain it. */
+const budgetCheckText = v => {
+  const b = v.sources?.budget;
+  if (!b) return 'Budget endpoint check: still running.';
+  return `Budget endpoint check: GET ${b.path} answered ${b.httpStatus ? 'HTTP ' + b.httpStatus : 'no status'}${b.checkedAt ? ' at ' + new Date(b.checkedAt).toLocaleString('en-CA') : ''}. ${b.reason ?? ''} This is a source-access limitation, not a zero budget; the dashboard does not request or expand its own access.`;
+};
 function budgetSpec(ctx, kpi, entriesOnly = false) {
   const v = ctx.view;
   if (ctx.state.workbook && !entriesOnly) return { kind: 'planning', title: 'Planning reference (workbook)', rows: v.fyActualRows };
   return detailsSpec(ctx, { title: kpi?.label ?? 'Approved Budget', supporting: v.budgetEntries.list.flatMap(e => e.rows), path: ['transaction', 'account'], compare: null,
     measure: 'Budget entries in the transaction feed (not spend, not used)', amountLabel: 'Budget entries (CAD, as recorded)', formula: kpi?.formula ?? 'Σ approved IT budget for the fiscal year.',
-    explain: [`Approved budget: ${NA_LABEL}. ${BUDGET_NA.reason} ${BUDGET_NA.needs}`, 'The budget transactions below arrive with the transaction lines. None is used as the approved budget unless approved and confirmed by Finance.', 'Load the budget review workbook in Budget Monitoring to see the planning reference (session only, unverified).'],
+    kpi: entriesOnly ? null : kpi, explain: [`Approved budget: ${NA_LABEL}. ${BUDGET_NA.reason} ${BUDGET_NA.needs}`, budgetCheckText(v), 'The budget transactions below arrive with the transaction lines. None is used as the approved budget unless approved and confirmed by Finance.', 'Load the budget review workbook in Budget Monitoring to see the planning reference (session only, unverified).'],
     empty: `No budget transactions on IT accounts in the loaded fiscal year. Approved budget: ${NA_LABEL}.` });
 }
 function utilizationCard(ctx) {
@@ -345,11 +357,12 @@ export function ledgerTable(ctx, rows) {
 // ---------- 1. Executive Overview ----------
 function kpiSpec(ctx, k) {
   const v = ctx.view;
-  if (k.id === 'actual') return detailsSpec(ctx, { title: k.label, formula: k.formula, rules: ['yoy', 'large', 'cadSign', 'missingCad'] });
+  if (k.id === 'actual') return detailsSpec(ctx, { title: k.label, formula: k.formula, rules: ['yoy', 'large', 'cadSign', 'missingCad'], kpi: k, path: ['category', 'account', 'vendor', 'product', 'transaction'] });
   if (k.id === 'commitments') return paymentSpec(ctx, 'commitments');
   if (k.id === 'budget') return budgetSpec(ctx, k);
-  if (k.id === 'forecast') return forecastSpec(ctx);
-  return detailsSpec(ctx, { title: k.label, formula: k.formula, measure: 'Actual expenditure (the available component)', explain: [`${k.label}: ${NA_LABEL}. ${BUDGET_NA.reason} ${BUDGET_NA.needs}`, 'The approved budget is unavailable, so this measure cannot be calculated. Its actual-expenditure component is analysed below.'] });
+  if (k.id === 'forecast') return forecastSpec(ctx, k);
+  return detailsSpec(ctx, { title: k.label, formula: k.formula, measure: 'Actual expenditure (the available component)', kpi: k, path: ['category', 'account', 'vendor', 'product', 'transaction'],
+    explain: [`${k.label}: ${NA_LABEL}. ${BUDGET_NA.reason} ${BUDGET_NA.needs}`, budgetCheckText(v), 'The approved budget is unavailable, so this measure cannot be calculated. Its actual-expenditure component is analysed below.'] });
 }
 export function renderOverview(root, ctx) {
   const v = ctx.view;
@@ -373,8 +386,7 @@ export function renderOverview(root, ctx) {
 
 // ---------- IT Budget & Payment Monitoring ----------
 /** Outstanding commitment cell: exact, a low–high range, or loading. */
-const commitCell = (low, high, unresolved = 0) => (low === null || low === undefined ? { text: unresolved ? 'Not available yet' : NA_LABEL, value: null }
-  : { text: Math.abs(high - low) < 0.01 ? cad(low) : `${cad(low)} – ${cad(high)}`, value: low, title: unresolved ? `${unresolved} PO(s) loading or unavailable, not counted` : '' });
+const commitCell = (cm, st) => { const d = commitmentDisplay(cm, cad, st); return { text: d.text, value: d.value, title: d.status.text }; };
 const PAY_COLORS = { paid: '#257de0', unpaid: '#A4343A', other: '#6a4ce2', commitments: '#f2a600', available: '#00b894', unknown: '#8a9bab' };
 const PAY_START = {
   paid: { pay: 'invoices', key: 'paid', label: 'Paid / Settled' },
@@ -418,7 +430,7 @@ export function paymentSpec(ctx, id = null) {
   const p = ctx.view.payments;
   const k = p && id ? paymentKpis(p).find(x => x.id === id) : null;
   return {
-    kind: 'payments', title: k?.label ?? 'IT Budget & Payment Monitoring', measure: k?.label ?? null,
+    kind: 'payments', title: k?.label ?? 'IT Budget & Payment Monitoring', measure: k?.label ?? null, kpi: k,
     formula: k?.formula ?? 'Available = approved budget − posted actuals − outstanding PO commitments.',
     explain: paymentExplain(p, id), start: PAY_START[id] ? [PAY_START[id]] : []
   };
@@ -433,10 +445,10 @@ function allocationParts(ctx) {
     { key: 'unpaid', label: 'Unpaid posted invoices', value: t.unpaid, color: PAY_COLORS.unpaid, sub: { label: 'payments in process', value: t.inProcess }, onSelect: go('unpaid') },
     t.unknownCount ? { key: 'unknown', label: 'Bills, settlement not loaded', value: t.unknownCad, color: PAY_COLORS.unknown, onSelect: go('unknown') } : null,
     { key: 'other', label: 'Other posted: journals, credits, other', value: Math.round(other * 100) / 100, color: PAY_COLORS.other, onSelect: go('journals') },
-    { key: 'commitments', label: c.boundedCount ? 'Outstanding PO commitments (lower bound)' : 'Outstanding PO commitments', value: c.low, color: PAY_COLORS.commitments, onSelect: go('commitments') },
+    !commitmentDisplay(c, C, p.commitmentStatus).drawable ? null : { key: 'commitments', label: (c.boundedCount ? 'Outstanding PO commitments (lower bound)' : 'Outstanding PO commitments') + (p.commitmentStatus.state === 'partial' ? ` — partial, ${c.resolvedCount} of ${c.total} POs` : ''), value: c.low, color: PAY_COLORS.commitments, onSelect: go('commitments') },
     typeof pos.available === 'number' ? { key: 'available', label: pos.available < 0 ? 'Over budget' : 'Available budget', value: pos.available, color: PAY_COLORS.available, onSelect: go('available') } : null
   ].filter(Boolean);
-  const naSegments = typeof pos.available === 'number' ? [] : [{ label: 'Available budget', reason: pos.available.reason }];
+  const naSegments = [!commitmentDisplay(c, C, p.commitmentStatus).drawable ? { label: 'Outstanding PO commitments', reason: p.commitmentStatus.text } : null, typeof pos.available === 'number' ? null : { label: 'Available budget', reason: pos.available.reason }].filter(Boolean);
   const caption = ['Components sit end to end and never overlap: paid + unpaid + other posted = posted actuals; payments in process are drawn inside unpaid.',
     c.boundedCount ? `Commitments at the lower bound; ${c.boundedCount} mixed, partly billed PO${c.boundedCount === 1 ? '' : 's'} could add up to ${C(c.high - c.low)}.` : null,
     typeof pos.available === 'number' ? null : 'Approved budget is N/A, so there is no budget frame and available budget is not drawn.'].filter(Boolean).join(' ');
@@ -453,7 +465,10 @@ function paymentMonitoring(ctx) {
     failed.length ? `unavailable for ${failed.join(' and ')} (middleware errors; shown as not loaded, never as paid or unpaid)` : null].filter(Boolean).join(' · ');
   const head = el('div', { class: 'pay-head' },
     el('div', {}, el('h2', { id: 'pay-title', text: 'IT Budget & Payment Monitoring' }), el('p', { class: 'panel-sub', text: `${payScope(v)} · CAD equivalent, ledger sign · ${loadText}` })),
-    el('button', { type: 'button', class: 'btn small', text: 'Open payment report', onclick: () => ctx.openReport(paymentSpec(ctx)) }));
+    el('div', { class: 'pay-actions' },
+      failed.length && ctx.retryDocuments ? el('button', { type: 'button', class: 'btn small ghost', text: `Retry ${failed.join(' and ')}`, title: 'Ask the middleware again (read-only) for the documents it could not return',
+        onclick: async ev => { ev.currentTarget.disabled = true; ev.currentTarget.textContent = 'Retrying…'; await ctx.retryDocuments(); } }) : null,
+      el('button', { type: 'button', class: 'btn small', text: 'Open payment report', onclick: () => ctx.openReport(paymentSpec(ctx)) })));
   const cards = el('div', { class: 'pay-kpis' }, ...paymentKpis(p).map(k => kpiCard(k, { onDetails: () => ctx.openReport(paymentSpec(ctx, k.id)) })));
   const allocation = panel(ctx, {
     id: 'pay-allocation', icon: 'chart', title: 'Budget Allocation & Payment Status', subtitle: 'Paid, unpaid, other posted, outstanding commitments and available budget, without overlap · select a part for its records',
@@ -617,9 +632,10 @@ export function renderBudget(root, ctx) {
     const found = v.actual.accounts.find(x => x.key === a.number);
     // Each account's in-scope PO lines, bounded against everything else on the same PO (see poCommitments).
     const cm = poCommitments(ctx.state.poRows.filter(r => r.accountNumber === a.number), { documents: ctx.state.documents, filters: ctx.state.filters, vendors: ctx.state.vendors });
-    const commit = cm.low, commitHigh = cm.high, commitOpen = cm.exactCount + cm.boundedCount + cm.unresolved;
+    const commitStatus = commitmentStatus(cm, { poLoaded: v.payments?.poLoaded ?? false }), known = commitmentDisplay(cm, cad, commitStatus).drawable;
+    const commit = known ? cm.low : null, commitHigh = known ? cm.high : null, commitOpen = cm.total;
     const planned = plan ? ref.lines.filter(l => l.account === a.number).reduce((s, l) => s + (l.values[plan.key] ?? 0), 0) : null;
-    return { ...a, actual: found?.cad ?? 0, lines: found?.lines ?? 0, commit, commitHigh, commitOpen, commitUnresolved: cm.unresolved, planned, prior: v.prior.state === 'available' ? (priorAcc.find(x => x.key === a.number)?.cad ?? 0) : null };
+    return { ...a, actual: found?.cad ?? 0, lines: found?.lines ?? 0, commit, commitHigh, commitOpen, commitUnresolved: cm.unresolved, cm, commitStatus, planned, prior: v.prior.state === 'available' ? (priorAcc.find(x => x.key === a.number)?.cad ?? 0) : null };
   });
   const openAccount = a => open(ctx, { title: 'IT Budget Lines', start: [crumb('account', accountKey(v, a.number), `${a.number} · ${a.category}`)], path: ['account', 'product', 'vendor', 'transaction'],
     formula: 'Per IT account: Actual = Σ posted CAD (ledger sign); Outstanding commitments = unbilled amount of approved, open IT POs on the account (bounded where a PO is mixed and partly billed); Remaining = Budget − Actual; Available = Remaining − Commitments (budget N/A).' });
@@ -633,9 +649,9 @@ export function renderBudget(root, ctx) {
       onSelect: i => openAccount(accounts[i]) }),
     table: () => ({
       headers: ['IT account', 'Category', 'Approved budget', ...(plan ? [`Planning ref. ${plan.label} (unverified)`] : []), 'Actual', 'Outstanding commitments', 'Remaining', 'Utilization', 'Same period last year', 'Change'], numeric: plan ? [3, 4, 5, 8, 9] : [3, 4, 7, 8],
-      rows: [...accounts.map(a => Object.assign([a.number, a.category, NA_LABEL, ...(plan ? [a.planned ? { text: cad(a.planned), value: a.planned } : '—'] : []), { text: cad(a.actual), value: a.actual }, commitCell(a.commit, a.commitHigh, a.commitUnresolved), NA_LABEL, NA_LABEL,
+      rows: [...accounts.map(a => Object.assign([a.number, a.category, NA_LABEL, ...(plan ? [a.planned ? { text: cad(a.planned), value: a.planned } : '—'] : []), { text: cad(a.actual), value: a.actual }, commitCell(a.cm, a.commitStatus), NA_LABEL, NA_LABEL,
         a.prior === null ? 'N/A' : { text: cad(a.prior), value: a.prior }, a.prior ? signedPct((a.actual - a.prior) / Math.abs(a.prior)) : '—'], { a })),
-      ['Total', '', NA_LABEL, ...(plan ? [{ text: cad(plan.value), value: plan.value, title: 'All workbook lines, including those without a GL account' }] : []), { text: cad(v.actual.cad), value: v.actual.cad }, pc ? commitCell(pc.low, pc.high, pc.unresolved) : NA_LABEL, NA_LABEL, NA_LABEL,
+      ['Total', '', NA_LABEL, ...(plan ? [{ text: cad(plan.value), value: plan.value, title: 'All workbook lines, including those without a GL account' }] : []), { text: cad(v.actual.cad), value: v.actual.cad }, pc ? commitCell(pc, v.payments.commitmentStatus) : NA_LABEL, NA_LABEL, NA_LABEL,
         v.prior.state === 'available' ? { text: cad(v.prior.summary.cad), value: v.prior.summary.cad } : 'N/A', signedPct(v.change)]],
       onRow: cells => (cells.a ? openAccount(cells.a) : open(ctx, { title: 'IT Budget Lines', formula: 'All mapped IT accounts.' }))
     }),
@@ -645,24 +661,28 @@ export function renderBudget(root, ctx) {
     details: cx => detailsSpec(cx, { title: 'IT Budget Lines', formula: 'Per IT account: Actual = Σ posted CAD; Outstanding commitments = unbilled amount of approved, open IT POs on the account; Remaining = Budget − Actual; Available = Remaining − Commitments (budget N/A).' })
   });
   const commitSpec = () => paymentSpec(ctx, 'commitments');
-  const low = pc?.low ?? 0, committed = (v.actual.cad ?? 0) + low;
+  // Unresolved commitments stay Loading…/N/A here: never 0, and committed spend is not computed from an unknown.
+  const pcDisplay = pc ? commitmentDisplay(pc, C, v.payments.commitmentStatus) : { text: 'Loading…', value: null, drawable: false };
+  const low = pcDisplay.drawable ? pc.low : null, committed = low === null || typeof v.actual.cad !== 'number' ? null : v.actual.cad + low;
   const naOr = (value, label) => (typeof value === 'number' ? { text: cad(value), value } : label);
   const waterfall = panel(ctx, {
     id: 'commit-waterfall', icon: 'chart', title: 'Commitments Waterfall', subtitle: 'Posted actuals + outstanding PO commitments = committed spend · available balance needs a budget',
     chart: () => {
       const items = [
         { label: 'Posted actuals', cad: v.actual.cad ?? 0, share: undefined, go: () => ctx.openReport(paymentSpec(ctx, 'actual')) },
-        { label: '+ Outstanding PO commitments' + (pc?.boundedCount ? ' (lower bound)' : ''), cad: low, color: '#257de0', go: () => ctx.openReport(commitSpec()) },
-        { label: '= Committed spend', cad: committed, color: COLORS.INK, noSelect: true }
-      ];
+        low === null ? null : { label: '+ Outstanding PO commitments' + (pc?.boundedCount ? ' (lower bound)' : '') + (pcDisplay.status.state === 'partial' ? ' — partial' : ''), cad: low, color: '#257de0', go: () => ctx.openReport(commitSpec()) },
+        committed === null ? null : { label: '= Committed spend', cad: committed, color: COLORS.INK, noSelect: true }
+      ].filter(Boolean);
       const notes = [pc?.boundedCount ? `Upper bound of commitments: ${C(pc.high)} (${pc.boundedCount} mixed, partly billed PO${pc.boundedCount === 1 ? '' : 's'}).` : null,
-        pc?.unresolved ? `${pc.unresolved} open PO${pc.unresolved === 1 ? '' : 's'} loading or unavailable, not counted.` : null, pc?.pendingApproval.length ? `${pc.pendingApproval.length} PO${pc.pendingApproval.length === 1 ? '' : 's'} awaiting approval are not commitments.` : null].filter(Boolean);
+        pc?.unresolved ? `${pc.unresolved} open PO${pc.unresolved === 1 ? '' : 's'} loading or unavailable, not counted.` : null,
+        low === null ? `Outstanding PO commitments: ${pcDisplay.text} — ${pcDisplay.status?.text ?? 'purchase orders still loading'} Committed spend is not computed until they are read.` : null, pc?.pendingApproval.length ? `${pc.pendingApproval.length} PO${pc.pendingApproval.length === 1 ? '' : 's'} awaiting approval are not commitments.` : null].filter(Boolean);
       return el('div', {}, hbarList({ items, format: C, caption: notes.join(' ') || null, onSelect: i => i.go() }),
+        low === null ? el('div', { class: 'na-row' }, el('span', { text: 'Outstanding PO commitments' }), pcDisplay.text === 'Loading…' ? el('strong', { text: 'Loading…' }) : naBlock(na(pcDisplay.status?.text ?? 'Not read', 'Retry the load when the middleware answers.'), true)) : null,
         el('div', { class: 'na-row' }, el('span', { text: 'Approved budget' }), typeof pos?.budget === 'number' ? el('strong', { text: cad(pos.budget) }) : naBlock(pos?.budget ?? BUDGET_NA, true)),
         el('div', { class: 'na-row' }, el('span', { text: 'Available balance' }), typeof pos?.available === 'number' ? el('strong', { text: cad(pos.available) }) : naBlock(pos?.available ?? BUDGET_NA, true)));
     },
-    table: () => ({ headers: ['Step', 'CAD equivalent'], numeric: [1], rows: [['Posted actuals', { text: cad(v.actual.cad), value: v.actual.cad }], ['Outstanding PO commitments' + (pc?.boundedCount ? ' (lower bound)' : ''), { text: cad(low), value: low }],
-      ...(pc?.boundedCount ? [['Outstanding PO commitments (upper bound)', { text: cad(pc.high), value: pc.high }]] : []), ['Committed spend', { text: cad(committed), value: committed }],
+    table: () => ({ headers: ['Step', 'CAD equivalent'], numeric: [1], rows: [['Posted actuals', { text: cad(v.actual.cad), value: v.actual.cad }], ['Outstanding PO commitments' + (pc?.boundedCount ? ' (lower bound)' : ''), low === null ? { text: pcDisplay.text, value: null, title: pcDisplay.status?.text } : { text: pcDisplay.text, value: low }],
+      ...(pc?.boundedCount ? [['Outstanding PO commitments (upper bound)', { text: cad(pc.high), value: pc.high }]] : []), ['Committed spend', committed === null ? { text: low === null ? 'Not computed: commitments unresolved' : NA_LABEL, value: null } : { text: cad(committed), value: committed }],
       ['Approved budget', naOr(pos?.budget, NA_LABEL)], ['Remaining = approved budget − posted actuals', naOr(pos?.remaining, NA_LABEL)], ['Available = remaining − commitments', naOr(pos?.available, NA_LABEL)]] }),
     trend: 'Commitments are a point-in-time balance; no monthly history is available.', map: NO_MAP,
     details: () => commitSpec()
@@ -676,7 +696,7 @@ export function renderBudget(root, ctx) {
       rows: poGroups.map(([g, t]) => Object.assign([g.tranId ?? g.id, g.tranDate ?? '—', g.vendor ?? '(not resolved)', String(g.status ?? '').replace('Purchase Order : ', ''),
         [g.contract?.code, g.contract?.title].filter(Boolean).join(' · ') || '—',
         typeof g.baseTotal === 'number' ? { text: money(g.baseTotal, g.baseCurrency ?? 'CAD'), value: g.baseTotal } : '—', typeof g.unbilledBase === 'number' ? { text: money(g.unbilledBase, g.baseCurrency ?? 'CAD'), value: g.unbilledBase } : '—',
-        { text: cad(g.lineCad), value: g.lineCad }, t.startsWith('Not') ? '—' : commitCell(g.low, g.high, g.low === null ? 1 : 0), { text: g.basis ?? '—', title: g.note ?? '' }, t], { g })),
+        { text: cad(g.lineCad), value: g.lineCad }, t.startsWith('Not') ? '—' : g.low === null ? { text: g.basis === 'loading' ? 'Loading…' : NA_LABEL, value: null, title: g.note ?? '' } : { text: g.exact ? cad(g.low) : `${cad(g.low)} – ${cad(g.high)}`, value: g.low }, { text: g.basis ?? '—', title: g.note ?? '' }, t], { g })),
       empty: 'No approved, open IT purchase orders in the current scope.',
       onRow: cells => ctx.openTransaction({ transactionId: cells.g.id, tranId: cells.g.tranId, recordType: 'purchaseorder' })
     }),
@@ -864,7 +884,7 @@ export function renderTrends(root, ctx) {
     details: c => detailsSpec(c, { title: 'Seasonality', supporting: v.fyActualRows, path: ['quarter', 'month', 'category', 'transaction'], compare: fyCompare(v), scope: fyScope(v), formula: 'Month share = month CAD ÷ prior fiscal year full-year CAD (same denominator for both years, so level and pattern are comparable).' })
   });
   const anomalyCard = el('section', { class: 'card panel' }, el('div', { class: 'panel-head' }, el('h3', { class: 'panel-title' }, icon('alert', 16), el('span', { text: 'Anomaly Markers' }))),
-    v.anomalies.length ? dataTable({ headers: ['Month', 'Spend', 'Trailing 3-month average', 'Difference'], numeric: [1, 2, 3], rows: v.anomalies.map(a => Object.assign([monthLong(a.month), C(a.cad), C(a.average), signedPct(a.change)], { month: a.month })), onRow: cells => openMonth(ctx, cells.month, 'Anomaly Markers') })
+    v.anomalies.length ? dataTable({ headers: ['Month', 'Spend', 'Trailing 3-month average', 'Difference'], numeric: [1, 2, 3], rows: v.anomalies.map(a => Object.assign([monthLong(a.month), C(a.cad), C(a.average), signedPct(a.change)], { month: a.month })), onRow: cells => { const alert = v.alerts.find(x => x.rule === 'anomaly' && x.month === cells.month); if (alert) ctx.openReport(alertSpec(ctx, alert)); else openMonth(ctx, cells.month, 'Anomaly Markers'); } })
       : el('p', { class: 'empty', text: `No complete month deviates more than ±${THRESHOLDS.anomalyRatio * 100}% from its trailing 3-month average.` }));
   root.replaceChildren(periodDrillPanel(ctx), el('div', { class: 'row two' }, monthly, forecast), el('div', { class: 'row three' }, cumulative, seasonality, anomalyCard));
 }
@@ -900,6 +920,51 @@ function periodDrillPanel(ctx) {
 
 // ---------- 6. Alerts & Exceptions ----------
 /** Exception → affected accounts and transactions → financial impact → evidence and recommended action. */
+const pctText = x => (x === null || x === undefined ? 'N/A' : signedPct(x));
+function warningEvidence(ctx, a) {
+  const v = ctx.view, s = ctx.state;
+  const rule = RULES.find(r => r.id === a.rule);
+  const base = { title: a.title, measure: 'Exception analysis', rules: [a.rule], formula: `Rule: ${rule?.label ?? a.rule}.`, compare: null, path: ['account', 'vendor', 'transaction'] };
+  if (a.rule === 'duplicate') {
+    const d = duplicateEvidence(v.duplicates, s.vendors);
+    const exposure = d.exposure === null ? `${cad(d.exposureKnown)} known; ${d.exposureUnknown} group(s) without a CAD equivalent (N/A)` : cad(d.exposure);
+    return detailsSpec(ctx, { ...base, supporting: d.groups.flatMap(g => g.rows), path: ['vendor', 'account', 'transaction'], measure: 'Possible duplicate bills (unverified)', amountLabel: 'Bills in the groups (CAD, ledger sign)',
+      headline: { label: 'Potential exposure (unverified)', value: exposure, detail: `${d.groupCount} suspected duplicate group${d.groupCount === 1 ? '' : 's'} · ${d.transactionCount} bills · ${d.lines} lines`, tone: 'warning', state: 'Unverified' },
+      evidence: { kind: 'duplicate', data: d },
+      formula: 'Group = posted vendor bills or credits with the same vendor, transaction date, base currency and line amount on different transactions. Potential exposure = Σ CAD of the bills in a group after the first-entered one. Unverified: nothing is deducted, removed or excluded from any total.',
+      recommendation: 'Ask Accounts Payable to compare invoice numbers, PDFs and payment runs for each group. Request a credit or void only for confirmed duplicates; record a confirmed false positive so it can be dismissed.' });
+  }
+  if (a.rule === 'anomaly' && a.month) {
+    const e = anomalyEvidence({ series: v.series, rows: v.fyActualRows, month: a.month, vendors: s.vendors });
+    if (!e) return null;
+    return detailsSpec(ctx, { ...base, supporting: v.fyActualRows, start: [crumb('month', a.month)], path: ['month', 'category', 'vendor', 'transaction'], compare: fyCompare(v), scope: fyScope(v),
+      headline: { label: `${monthLong(a.month)} actual vs. trailing 3-month average`, value: e.complete ? `${cad(e.cad)} · ${e.difference >= 0 ? '+' : '−'}${cad(Math.abs(e.difference))} (${pctText(e.deviation)})` : NA_LABEL,
+        detail: e.complete ? `Average of ${e.window.map(w => monthShort(w.month)).join(', ')}: ${cad(e.average)}` : 'Fewer than three complete trailing months loaded.', tone: 'warning', state: 'Anomaly' },
+      evidence: { kind: 'anomaly', data: e },
+      formula: 'Anomaly = month more than ±' + Math.round(THRESHOLDS.anomalyRatio * 100) + '% from the average of the three complete months before it. Difference = month actual − average; deviation = difference ÷ |average|. Contributions compare each category, account and vendor with its own 3-month average.',
+      recommendation: 'Review the largest contributing transactions with the budget holder: confirm whether they are one-off (annual renewals, prepayments, reclassifications) or a new run-rate, and whether any belong to another period.' });
+  }
+  if (a.rule === 'pending') {
+    const rows = v.notPosted.rows.filter(r => stageOf(r) === 'pending');
+    const e = pendingEvidence({ rows, headers: s.vendors, today: v.today, postedCad: v.actual.cad });
+    return detailsSpec(ctx, { ...base, supporting: rows, path: ['vendor', 'account', 'transaction'], measure: 'Pending approval (not posted)', amountLabel: 'Pending amount (CAD, not posted)', inclusion: [{ label: 'Pending approval: not posted, not in actuals', included: false, rows }],
+      headline: { label: 'Total pending approval (not posted)', value: e.cad === null ? NA_LABEL : cad(e.cad) + (e.complete ? '' : ' (partial)'),
+        detail: `${e.count} document${e.count === 1 ? '' : 's'} · ${e.lines} lines · ${e.aged.length} older than ${e.ageDays} days${e.complete ? '' : ` · ${e.missingCadTransactions} without a CAD equivalent (N/A)`}`, tone: e.aged.length ? 'warning' : 'info', state: 'Not posted' },
+      evidence: { kind: 'pending', data: e },
+      formula: 'Pending = IT lines of documents whose status is pending approval (not posted). Age = days from the transaction date to today. These are separate from posted actual expenditure and from purchase-order commitments.',
+      recommendation: `Ask the approvers to approve or reject the ${e.aged.length ? `${e.aged.length} document${e.aged.length === 1 ? '' : 's'} older than ${e.ageDays} days first` : 'oldest documents first'}; anything approved will post to actuals.` });
+  }
+  if (a.rule === 'missingCad') {
+    const rows = v.actualRows.filter(r => itCad(r) === null);
+    const e = missingCadEvidence(rows, v.actualRows, s.vendors);
+    return detailsSpec(ctx, { ...base, supporting: rows, path: ['account', 'transaction'], amountLabel: 'CAD impact', inclusion: [{ label: 'No CAD equivalent: excluded from CAD totals', included: false, rows }],
+      headline: { label: 'CAD impact', value: 'Unavailable (N/A, not zero)', detail: `${e.lines} line${e.lines === 1 ? '' : 's'} on ${e.transactionCount} transaction${e.transactionCount === 1 ? '' : 's'} · ${e.byBaseCurrency.map(c => money(c.amount, c.key)).join(' · ')} in original currency`, tone: 'warning', state: 'Excluded' },
+      evidence: { kind: 'missingCad', data: e },
+      formula: 'Lines whose middleware CAD equivalent is empty. They are counted and listed in their original currency and excluded from every CAD total. The dashboard applies no exchange rate of its own.',
+      recommendation: 'Ask Finance Systems why the middleware returns no CAD equivalent for these lines (exchange rate or consolidation setting) and to correct it at source; until then report them in their original currency.' });
+  }
+  return null;
+}
 export function alertSpec(ctx, a) {
   const v = ctx.view;
   const rule = RULES.find(r => r.id === a.rule);
@@ -911,6 +976,9 @@ export function alertSpec(ctx, a) {
   if (a.rule === 'overdueInvoice') return paymentSpec(ctx, 'overdue');
   if (a.rule === 'paymentHold') return { ...paymentSpec(ctx, 'unpaid'), start: [PAY_START.hold] };
   if (a.rule === 'pendingPastDue') return { ...paymentSpec(ctx, 'overdue'), start: [PAY_START.pending] };
+  // The four management warnings open a full evidence report: groups, months, documents or currencies, then transactions.
+  const evidence = warningEvidence(ctx, a);
+  if (evidence) return evidence;
   if (a.lineKeys.length) {
     const imp = exceptionImpact(a.lineKeys, [...ctx.state.rows, ...ctx.state.priorRows, ...ctx.state.poRows]);
     return detailsSpec(ctx, { ...base, supporting: imp.rows, path: ['account', 'treatment', 'vendor', 'transaction'], amountLabel: 'Affected amount (CAD, ledger sign)', scope: 'Records named by the exception (any loaded period)', impact: impactOf(imp.rows) });
