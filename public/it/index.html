@@ -541,7 +541,8 @@ td .link-btn{white-space:nowrap}
 
 <section class="filterbar" id="filters" aria-label="Global filters">
   <div class="filters-main">
-    <label>Fiscal year<select id="f-fy"></select></label>
+    <label title="April–March fiscal year (NI Finance reporting) or January–December calendar year. Each is listed from the source separately.">Year basis<select id="f-basis"><option value="fiscal">Fiscal (Apr–Mar)</option><option value="calendar">Calendar (Jan–Dec)</option></select></label>
+    <label><span id="f-fy-label">Fiscal year</span><select id="f-fy"></select></label>
     <label>Period<select id="f-period"></select></label>
     <label>Entity<select id="f-subsidiary"></select></label>
     <label title="Lines in the selected ledger (base) currency. Amounts are always shown as the middleware CAD equivalent.">Currency<select id="f-currency"></select></label>

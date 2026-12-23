@@ -228,21 +228,81 @@ test('account discovery route: one past month, all accounts, metadata and counts
   }
 });
 
-test('period discovery route: fiscal years from line counts', async () => {
+test('period routes: years listed quickly, each year counted separately, errors explicit', async () => {
   const calls = [];
+  let deny = false;
   const fetchFn = async url => {
     calls.push(url);
+    if (deny) return new Response('denied', { status: 403 });
     const from = new URL(url).searchParams.get('fromDate');
     return Response.json({ data: [], meta: { total: from >= '2025-04-01' ? 3 : 0, hasMore: false } });
   };
   await withServer(fetchFn, async base => {
     assert.equal((await fetch(base + '/api/periods?startMonth=13', auth)).status, 400);
     const body = await (await fetch(base + '/api/periods?startMonth=4', auth)).json();
-    assert.ok(body.years.length >= 1);
+    assert.ok(body.years.length >= 2, 'the current year and the year before are listed');
     assert.equal(body.years[0].fy, body.currentFy);
-    assert.ok(body.years.every(y => y.from && y.to && Number.isInteger(y.lines)));
+    assert.ok(body.years.every(y => y.from && y.to && (y.lines === null || Number.isInteger(y.lines))));
+    const fy = body.years[1].fy;
+    const count = await (await fetch(base + `/api/periods/count?startMonth=4&fy=${fy}`, auth)).json();
+    assert.deepEqual([count.fy, count.lines], [fy, 3]);
+    assert.equal((await fetch(base + '/api/periods/count?startMonth=4&fy=abc', auth)).status, 400);
+    assert.equal((await fetch(base + `/api/periods/count?startMonth=4&fy=${body.currentFy + 1}`, auth)).status, 400);
+    const calendar = await (await fetch(base + '/api/periods?startMonth=1', auth)).json();
+    assert.equal(calendar.startMonth, 1);
+    assert.ok(calendar.years.every(y => y.from.endsWith('-01-01')));
+    deny = true;
+    const failed = await fetch(base + `/api/periods/count?startMonth=4&fy=${body.currentFy - 3}`, auth);
+    assert.equal(failed.status, 502);
+    const err = await failed.json();
+    assert.equal(err.code, 'HTTP_403');
+    assert.ok(!JSON.stringify(err).includes('denied'), 'the middleware body is not passed on');
   });
   for (const url of calls) assert.equal(new URL(url).searchParams.get('limit'), '1');
+});
+
+test('budget route: 403 passes on the missing scope only; authorised lines are read strictly', async () => {
+  const forbidden = async () => new Response(JSON.stringify({ message: 'API key "Synthetic key label" is not permitted to call this endpoint (missing scope: budget:read)', error: 'Forbidden', statusCode: 403 }), { status: 403 });
+  await withServer(forbidden, async base => {
+    assert.equal((await fetch(base + '/api/budget', auth)).status, 400);
+    assert.equal((await fetch(base + '/api/budget?fromDate=2026-04-01&toDate=2026-03-31', auth)).status, 400);
+    const r = await fetch(base + '/api/budget?fromDate=2026-04-01&toDate=2027-03-31', auth);
+    assert.equal(r.status, 403);
+    const body = await r.json();
+    assert.equal(body.missingScope, 'budget:read');
+    assert.equal(body.requiredScope, 'budget:read');
+    assert.ok(!JSON.stringify(body).includes('Synthetic key label'), 'the key label is not passed on');
+  });
+  const calls = [];
+  const lines = [
+    { id: 'b1', accountId: '9101', periodStartDate: '2026-04-01', periodEndDate: '2026-04-30', subsidiary: 'Synthetic Sub', currency: 'CAD', amount: '100.50', version: 'Synthetic v1' },
+    { id: 'b2', account: { id: '9102' }, month: '2026-05', currency: 'USD', amount: 80, amountCad: 110 },
+    { id: 'b3', accountId: '9103', fiscalYear: 2026, currency: 'CAD', amount: 5 },
+    { id: 'b4', accountId: '9104', month: '2026-06', currency: 'EUR', amount: 7 }
+  ];
+  const fetchFn = async url => {
+    const u = new URL(url);
+    calls.push(u);
+    if (u.searchParams.has('fromDate')) return new Response('bad filter', { status: 400 });
+    const start = Number(u.searchParams.get('cursor') ?? 0);
+    const page = lines.slice(start, start + 2);
+    const hasMore = start + 2 < lines.length;
+    return Response.json({ data: page, meta: { total: lines.length, hasMore, nextCursor: hasMore ? String(start + 2) : null } });
+  };
+  await withServer(fetchFn, async base => {
+    const body = await (await fetch(base + '/api/budget?fromDate=2026-04-01&toDate=2027-03-31', auth)).json();
+    assert.equal(body.complete, true);
+    assert.equal(body.filtersApplied, false, 'the endpoint rejected the date filter, so lines are kept by their own dates');
+    assert.deepEqual(body.rows.map(r => [r.accountId, r.month, r.cad]), [['9101', '2026-04', 100.5], ['9102', '2026-05', 110]]);
+    assert.deepEqual(body.excluded.map(e => e.count).sort(), [1, 1]);
+    assert.equal(body.excludedCount, 2);
+    assert.deepEqual(body.fieldsUsed.accountId.map(f => f.name).sort(), ['account.id', 'accountId']);
+    // Cached for ten minutes: the second read makes no middleware request.
+    const n = calls.length;
+    assert.equal((await (await fetch(base + '/api/budget?fromDate=2026-04-01&toDate=2027-03-31', auth)).json()).cached, true);
+    assert.equal(calls.length, n);
+  });
+  for (const u of calls) assert.equal(u.pathname, '/api/v1/budget/lines');
 });
 
 test('IT row fields: empty segments are null and ledger integrity is computed server-side', () => {

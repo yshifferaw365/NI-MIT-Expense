@@ -347,7 +347,7 @@ export const RECOMMENDATIONS = Object.freeze({
   stale: 'Refresh the data; if it stays stale, check the middleware synchronisation.',
   partialPo: 'Request received and billed quantities from the middleware so the outstanding commitment can be measured.',
   costCentre: 'Populate cost centre in NetSuite or confirm the IT cost-centre list with Finance.',
-  overBudget: 'Grant the dashboard middleware key the budget:read scope, or confirm an approved budget source.'
+  overBudget: 'Review the natural accounts whose total forecast exceeds the approved budget with Finance (budget transfer, deferral or approval). Where the budget is N/A, the dashboard middleware key needs the read-only budget:read scope.'
 });
 /** Impact of an exception: the affected lines, their CAD, transactions and accounts. */
 export function exceptionImpact(lineKeys, rows) {

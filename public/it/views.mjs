@@ -5,14 +5,15 @@ import {
   BUDGET_NA, COST_CENTRE_NA, FORECAST_NA, NA_LABEL, RULES, STAGES, THRESHOLDS, itCad, fyLabel, isItActual, isNA, na,
   itAccount, monthLabel, monthLong, monthShort, monthEnd, monthOf, daysBetween, fiscalRange, queryLedger, stageOf, vendorOf, formatDate
 } from './model.mjs';
-import { CATEGORY_COLORS, IT_MAPPING } from './mapping.mjs';
+import { CATEGORY_COLORS, FISCAL, IT_MAPPING } from './mapping.mjs';
 import { DIMENSIONS, RECOMMENDATIONS, exceptionImpact, fiscalQuarterOf, quarterMonths, recordLabel, totals } from './drill.mjs';
 import { budgetReference, detectColumns, MEASURES, TEXT_ROLES, measureLabel, readXlsx } from './workbook.mjs';
 import {
   COLORS, allocationBar, columnChart, donut, dotMap, gauge, groupedBars, hbarList, heatmapChart, lineChart, paretoChart, smallMultiples, sparkline, treemap
 } from './charts.mjs';
 import { anomalyEvidence, duplicateEvidence, missingCadEvidence, pendingEvidence } from './evidence.mjs';
-import { PAYMENT_STATUS, SCHEDULED_NA, commitmentDisplay, commitmentStatus, paymentKpis, poCommitments } from './payments.mjs';
+import { PAYMENT_STATUS, SCHEDULED_NA, budgetPosition, commitmentDisplay, commitmentStatus, paymentKpis, poCommitments } from './payments.mjs';
+import { BUDGET_CONFIGURATION, budgetOfAccounts } from './budget.mjs';
 import { cad, chip, dataTable, dateTime, downloadCsv, el, icon, kpiCard, meter, money, naBlock, num, panel, pct, signedPct } from './ui.mjs';
 
 const C = v => cad(v, true);
@@ -67,7 +68,7 @@ function priorCompare(v) {
 }
 /** For fiscal-year rows: compare a selected month, quarter or year with the same period one year earlier. */
 const fyCompare = (v, rows = v.priorFyActualRows) => ({ rows, label: 'Same period one year earlier', shiftOnly: true, monthLoaded: m => loadedMonths(v).has(m) });
-const fyScope = v => `${fyLabel(v.fy)} · fiscal year to date · ${formatDate(fiscalRange(v.fy).from)} – ${formatDate(v.today)}`;
+const fyScope = v => `${fyLabel(v.fy)} · ${FISCAL.noun} to date · ${formatDate(fiscalRange(v.fy).from)} – ${formatDate(v.today)}`;
 const runRateOf = v => (v.projection && !v.projection.complete ? { value: v.projection.projection, note: `Arithmetic: ${C(v.fyActual)} ÷ ${v.projection.elapsedDays} days × ${v.projection.totalDays} days. Not an approved forecast.` } : null);
 const crumb = (dim, key, label) => ({ dim, key, label: label ?? (DIMENSIONS[dim].display ? DIMENSIONS[dim].display(key, []) : key) });
 const accountKey = (v, number) => { const sample = [...v.fyActualRows, ...v.actualRows].find(r => String(r.accountNumber) === String(number)); return sample ? DIMENSIONS.account.key(sample) : String(number); };
@@ -260,20 +261,26 @@ const budgetCheckText = v => {
 };
 function budgetSpec(ctx, kpi, entriesOnly = false) {
   const v = ctx.view;
+  const b = v.payments?.position?.budget ?? BUDGET_NA;
+  const budgetText = typeof b === 'number' ? `Approved budget: ${cad(b)} from the authorised middleware budget lines (${num(v.budget?.matched?.length ?? 0)} line(s) matched by natural account, period, entity, currency and version).`
+    : `Approved budget: ${NA_LABEL}. ${b.reason}${b.needs ? ' ' + b.needs : ''}`;
   if (ctx.state.workbook && !entriesOnly) return { kind: 'planning', title: 'Planning reference (workbook)', rows: v.fyActualRows };
   return detailsSpec(ctx, { title: kpi?.label ?? 'Approved Budget', supporting: v.budgetEntries.list.flatMap(e => e.rows), path: ['transaction', 'account'], compare: null,
     measure: 'Budget entries in the transaction feed (not spend, not used)', amountLabel: 'Budget entries (CAD, as recorded)', formula: kpi?.formula ?? 'Σ approved IT budget for the fiscal year.',
-    kpi: entriesOnly ? null : kpi, explain: [`Approved budget: ${NA_LABEL}. ${BUDGET_NA.reason} ${BUDGET_NA.needs}`, budgetCheckText(v), 'The budget transactions below arrive with the transaction lines. None is used as the approved budget unless approved and confirmed by Finance.', 'Load the budget review workbook in Budget vs. Actual › Budget & Payments to see the planning reference (session only, unverified).'],
-    empty: `No budget transactions on IT accounts in the loaded fiscal year. Approved budget: ${NA_LABEL}.` });
+    kpi: entriesOnly ? null : kpi, explain: [budgetText, budgetCheckText(v), 'The budget transactions below arrive with the transaction lines. None is used as the approved budget unless approved and confirmed by Finance.', 'Load the budget review workbook in Budget vs. Actual › Budget & Payments to see the planning reference (session only, unverified).'],
+    empty: `No budget transactions on IT accounts in the loaded year. ${typeof b === 'number' ? 'The approved budget comes from the budget lines, not from transactions.' : `Approved budget: ${NA_LABEL}.`}` });
 }
 function utilizationCard(ctx) {
+  const pos = ctx.view.payments?.position;
+  const util = typeof pos?.utilization === 'number' ? pos.utilization : isNA(pos?.budget) ? pos.budget : BUDGET_NA;
+  const reason = isNA(util) ? `${util.reason}${util.needs ? ' ' + util.needs : ''}` : `Posted actuals ${cad(ctx.view.actual.cad ?? 0)} ÷ approved budget ${cad(pos.budget)} (authorised budget lines).`;
   return el('section', { class: 'card side-card' },
     el('h3', { class: 'side-title' }, icon('gauge', 18), el('span', { text: 'Overall Budget Utilization' })),
-    el('div', { class: 'gauge-wrap' }, gauge({ value: BUDGET_NA, label: 'Overall budget utilization', naText: 'Budget data required' }),
+    el('div', { class: 'gauge-wrap' }, gauge({ value: util, label: 'Overall budget utilization', naText: 'Budget data required' }),
       el('ul', { class: 'thresholds' }, ...[['ok', '< 70%', 'Normal'], ['warning', '70–89%', 'Monitor'], ['serious', '90–99%', 'Critical'], ['critical', '≥ 100%', 'Exceeded']]
         .map(([cls, range, label]) => el('li', {}, el('i', { class: 'dot ' + cls }), el('span', { text: range }), el('span', { class: 'muted', text: label }))))),
-    el('p', { class: 'na-reason', text: BUDGET_NA.reason + ' ' + BUDGET_NA.needs }),
-    el('button', { type: 'button', class: 'link-btn', text: 'View details →', onclick: () => open(ctx, { title: 'Budget Utilization', measure: 'Actual expenditure (utilization numerator)', formula: 'Posted actuals ÷ approved budget (committed utilization adds outstanding PO commitments to the numerator). The approved budget is N/A, so utilization is N/A; the actual component is analysed here.', explain: [`Approved budget: ${NA_LABEL}. ${BUDGET_NA.reason}`] }) }));
+    el('p', { class: 'na-reason', text: reason }),
+    el('button', { type: 'button', class: 'link-btn', text: 'View details →', onclick: () => open(ctx, { title: 'Budget Utilization', measure: 'Actual expenditure (utilization numerator)', formula: 'Posted actuals ÷ approved budget (committed utilization adds outstanding PO commitments to the numerator). The actual component is analysed here.', explain: [reason] }) }));
 }
 export function ledgerTable(ctx, rows) {
   return {
@@ -306,8 +313,9 @@ const periodText = v => `${fyLabel(v.fy)} · ${v.range.label} · ${formatDate(v.
 /**
  * The scope's natural accounts and their groups with the report measures. Actuals per account come from the view;
  * hard commitments are recomputed per account and per group from the PO lines (exact, or a low–high range where a
- * PO spans several accounts and is partly billed). Budget per natural account has no readable source (HTTP 403), so
- * budget, budget available, remaining, utilization and variance are N/A objects, never zero.
+ * PO spans several accounts and is partly billed). Budget per natural account comes from the authorised budget lines
+ * (v.budget, budget.mjs); where they are not readable or not matched exactly, budget, budget available, remaining,
+ * utilization and variance are N/A objects with the reason, never zero.
  */
 const groupsMemo = new WeakMap();
 function naturalGroups(ctx) {
@@ -325,14 +333,17 @@ function naturalGroups(ctx) {
   };
   const poByAccount = new Map();
   for (const r of poRows) { const a = itAccount(r, v.mapping); if (a) { const list = poByAccount.get(a.id) ?? []; list.push(r); poByAccount.set(a.id, list); } }
-  const measures = (actual, c) => {
+  const budgetOf = ids => (v.budget ? budgetOfAccounts(v.budget, ids) : BUDGET_NA);
+  const measures = (actual, c, ids) => {
     const exact = c.cm.low !== null && c.status.state !== 'loading';
-    return { commitments: c, forecast: exact ? Math.round((actual + c.cm.high) * 100) / 100 : null, forecastLow: exact ? Math.round((actual + c.cm.low) * 100) / 100 : null };
+    const pos = budgetPosition({ budget: budgetOf(ids), actual, commitments: exact ? c.cm : { low: null, high: null } });
+    return { commitments: c, forecast: exact ? Math.round((actual + c.cm.high) * 100) / 100 : null, forecastLow: exact ? Math.round((actual + c.cm.low) * 100) / 100 : null,
+      budget: pos.budget, available: pos.available, availablePct: pos.availablePct, remaining: pos.remaining, utilization: pos.utilization, variance: pos.remaining };
   };
   const accounts = v.mapping.accounts.map(a => {
     const found = v.actual.accounts.find(x => x.key === a.number);
     const actual = found?.cad ?? 0;
-    return { ...a, key: a.label, group: a.category, actual, lines: found?.lines ?? 0, share: total ? actual / total : null, ...measures(actual, commitmentsOf(poByAccount.get(a.id) ?? [])) };
+    return { ...a, key: a.label, group: a.category, actual, lines: found?.lines ?? 0, share: total ? actual / total : null, ...measures(actual, commitmentsOf(poByAccount.get(a.id) ?? []), [a.id]) };
   });
   const out = (v.mapping.groups ?? [])
     .filter(g => (!f.category || g.key === f.category) && (!f.account || g.accounts.some(a => a.number === f.account)))
@@ -341,8 +352,8 @@ function naturalGroups(ctx) {
       const actual = Math.round(list.reduce((t, a) => t + a.actual, 0) * 100) / 100;
       const priorCad = prior ? (prior.categories.find(c => c.key === g.key)?.cad ?? 0) : null;
       const c = commitmentsOf(list.flatMap(a => poByAccount.get(a.id) ?? []));
-      return { key: g.key, label: g.label, slot: g.slot, accounts: list, actual, lines: list.reduce((t, a) => t + a.lines, 0), share: total ? actual / total : null, ...measures(actual, c),
-        budget: BUDGET_NA, available: BUDGET_NA, availablePct: BUDGET_NA, remaining: BUDGET_NA, utilization: BUDGET_NA, variance: BUDGET_NA, prior: priorCad, change: priorCad ? (actual - priorCad) / Math.abs(priorCad) : null };
+      return { key: g.key, label: g.label, slot: g.slot, accounts: list, actual, lines: list.reduce((t, a) => t + a.lines, 0), share: total ? actual / total : null, ...measures(actual, c, list.map(a => a.id)),
+        prior: priorCad, change: priorCad ? (actual - priorCad) / Math.abs(priorCad) : null };
     })
     .sort((a, b) => b.actual - a.actual || a.slot - b.slot);
   groupsMemo.set(v, out);
@@ -383,7 +394,7 @@ function primarySpec(ctx, k) {
     explain: [
       source,
       k.id === 'totalForecast' ? `Total Forecast = Actuals + Hard Commitments (${commitmentDisplay(v.payments.commitments, cad, v.payments.commitmentStatus).text}). It is the NetSuite budget report's forecast column, not an approved forecast (none is exposed by the middleware).`
-        : budgetSide ? `${k.label}: ${isNA(k.value) ? NA_LABEL + '. ' + BUDGET_NA.reason + ' ' + BUDGET_NA.needs : 'from an authorised budget source.'}` : 'Actuals = Σ CAD equivalent (ledger sign: debit − credit) of posted, non-voided lines dated in the period. Purchase orders, pending documents and budget records are excluded.',
+        : budgetSide ? `${k.label}: ${isNA(k.value) ? `${NA_LABEL}. ${k.value.reason}${k.value.needs ? ' ' + k.value.needs : ''}` : 'from the authorised middleware budget lines (matched by natural account, period, entity, currency and version).'}` : 'Actuals = Σ CAD equivalent (ledger sign: debit − credit) of posted, non-voided lines dated in the period. Purchase orders, pending documents and budget records are excluded.',
       ...(budgetSide ? [budgetCheckText(v), 'Budget Available = Budget − Total Forecast; Budget Available % = Budget Available ÷ Budget × 100; Remaining = Budget − Actuals. None is shown as zero when the budget is unavailable. Before comparing, the budget must match the period, entity, currency, budget version and natural-account scope.'] : [])
     ]
   });
@@ -392,7 +403,7 @@ function groupBudgetPanel(ctx) {
   const v = ctx.view;
   const groups = naturalGroups(ctx);
   const items = groups.map(g => ({ key: g.key, label: g.label, sub: `${g.accounts.length} natural account${g.accounts.length === 1 ? '' : 's'} · ${g.share === null ? '—' : pct(g.share, 1)} of actual`,
-    budget: g.budget, actual: g.actual, utilization: null, variance: null, share: g.share, period: periodText(v), g }));
+    budget: g.budget, actual: g.actual, utilization: typeof g.utilization === 'number' ? g.utilization : null, variance: typeof g.remaining === 'number' ? g.remaining : null, share: g.share, period: periodText(v), g }));
   const select = item => openGroup(ctx, item.g);
   return panel(ctx, {
     id: 'group-bva', icon: 'chart', title: 'Budget vs Actual by Natural Account Group',
@@ -442,8 +453,16 @@ function attentionPanel(ctx) {
   const items = [];
   const add = (key, tone, title, detail, onOpen) => items.push({ key, tone, title, detail, onOpen });
   const budgetKpi = primaryKpis(ctx).find(k => k.id === 'budget');
-  add('budget', 'warning', 'Approved budget unavailable', 'Budget endpoint answers HTTP 403 (read-only budget:read scope missing). Remaining, utilization and variance are N/A, not zero.', () => ctx.openReport(primarySpec(ctx, budgetKpi)));
-  add('overBudget', 'na', 'Over-budget accounts: not determinable', 'Needs approved budgets by natural account; no account is reported as over or under budget.', () => ctx.openReport(primarySpec(ctx, { ...budgetKpi, label: 'Over-budget natural accounts' })));
+  const budget = v.payments?.position?.budget ?? BUDGET_NA;
+  if (typeof budget !== 'number') {
+    add('budget', budget.loading ? 'info' : 'warning', budget.loading ? 'Approved budget loading…' : 'Approved budget unavailable', `${budget.reason} Budget Available and Budget Available % are N/A, not zero.`, () => ctx.openReport(primarySpec(ctx, budgetKpi)));
+    add('overBudget', 'na', 'Over-budget accounts: not determinable', 'Needs approved budgets by natural account; no account is reported as over or under budget.', () => ctx.openReport(primarySpec(ctx, { ...budgetKpi, label: 'Over-budget natural accounts' })));
+  } else {
+    const over = naturalGroups(ctx).filter(g => typeof g.available === 'number' && g.available < 0);
+    add('overBudget', over.length ? 'critical' : 'ok', over.length ? `${over.length} natural account group(s) over budget` : 'No natural account group over budget',
+      over.length ? over.slice(0, 3).map(g => `${g.label}: ${cad(g.available)} available`).join(' · ') : 'Total forecast (actuals + hard commitments) is within the approved budget for every group in scope.',
+      () => ctx.openReport(primarySpec(ctx, { ...budgetKpi, label: 'Budget by natural account group' })));
+  }
   const unmapped = h.mapping.mismatched.length, idDiff = h.mapping.idMismatch.length;
   if (unmapped || idDiff) {
     add('mapping', 'critical', 'Natural account scope needs a refresh', `${unmapped ? `${num(unmapped)} line(s) on scope accounts now outside “${v.mapping.parent}”` : ''}${unmapped && idDiff ? ' · ' : ''}${idDiff ? `${idDiff} account(s) whose lines carry a different id or number` : ''}.`,
@@ -485,8 +504,13 @@ function categorySummary(ctx) {
   const v = ctx.view, st = ui.summary;
   const groups = naturalGroups(ctx);
   const p = v.payments;
-  const statusOf = g => (isNA(g.budget) ? 'Budget N/A' : g.utilization >= 1 ? 'Over budget' : g.utilization >= 0.9 ? 'Near limit' : 'Within budget');
-  const naCell = (title, cls = 'num') => el('td', { class: cls + ' na-cell', title, text: 'N/A' });
+  const statusOf = g => (typeof g.budget !== 'number' ? 'Budget N/A' : g.budget === 0 ? (g.actual > 0 ? 'Over budget' : 'Within budget')
+    : g.utilization >= 1 ? 'Over budget' : g.utilization >= 0.9 ? 'Near limit' : 'Within budget');
+  const statusChip = g => chip(typeof g.budget !== 'number' ? 'na' : statusOf(g) === 'Over budget' ? 'critical' : statusOf(g) === 'Near limit' ? 'warning' : 'ok', statusOf(g));
+  const naCell = (title, cls = 'num', loading = false) => el('td', { class: cls + ' na-cell', title, text: loading ? 'Loading…' : 'N/A' });
+  // A budget measure: the number, or N/A (Loading…) with the reason as the tooltip.
+  const measureCell = (x, fmt, fallback) => (typeof x === 'number' ? el('td', { class: 'num' + (x < 0 ? ' negative' : ''), text: fmt(x) }) : naCell(isNA(x) ? x.reason : fallback, 'num', Boolean(x?.loading)));
+  const csvMeasure = (x, f = y => Math.round(y * 100) / 100) => (typeof x === 'number' ? f(x) : x?.loading ? 'Loading…' : NA_LABEL);
   const commitText = c => commitmentDisplay(c.cm, cad, c.status);
   const forecastText = r => (r.forecast === null ? (r.commitments.status.state === 'loading' ? 'Loading…' : 'N/A') : r.forecastLow !== null && r.forecastLow !== r.forecast ? `${cad(r.forecastLow)} – ${cad(r.forecast)}` : cad(r.forecast));
   const COLS = [
@@ -520,14 +544,14 @@ function categorySummary(ctx) {
   const single = g => g.accounts.length === 1 && (g.accounts[0].leaf === g.label || g.accounts[0].name === v.mapping.parent);
   const openAccount = (a, title) => open(ctx, { title, start: [crumb('category', a.category, a.category), crumb('account', a.key, a.label)], path: GROUP_PATH, formula: 'Σ CAD equivalent (ledger sign) of posted GL lines on the natural account.', ...accountEvidence(ctx) });
   const measureCells = r => [
-    naCell(BUDGET_NA.reason),
+    measureCell(r.budget, cad, BUDGET_NA.reason),
     el('td', { class: 'num' + (r.actual < 0 ? ' negative' : ''), text: cad(r.actual), title: r.share === null ? '' : `${pct(r.share, 1)} of posted actuals in scope` }),
     el('td', { class: 'num', text: commitText(r.commitments).text, title: commitText(r.commitments).status.text }),
     el('td', { class: 'num', text: forecastText(r), title: 'Actuals + hard commitments' }),
-    naCell('Budget − total forecast: needs the approved budget.'),
-    naCell('Budget available ÷ budget: needs the approved budget.'),
-    naCell('Budget − actuals: needs the approved budget.'),
-    naCell('Actuals ÷ budget: needs the approved budget.')
+    measureCell(r.available, cad, 'Budget − total forecast: needs the approved budget.'),
+    measureCell(r.availablePct, x => pct(x, 1), 'Budget available ÷ budget: needs the approved budget.'),
+    measureCell(r.remaining, cad, 'Budget − actuals: needs the approved budget.'),
+    measureCell(r.utilization, x => pct(x, 1), 'Actuals ÷ budget: needs the approved budget.')
   ];
   const CSV_HEADERS = ['Level', 'Natural account', 'Accounts', 'Budget', 'Actuals (CAD)', 'Hard Commitments (CAD)', 'Hard Commitments, lower bound (CAD)', 'Total Forecast (CAD)', 'Total Forecast, lower bound (CAD)',
     'Budget Available', 'Budget Available %', 'Remaining (variance)', 'Utilization %', 'Status', 'Commitments data state'];
@@ -537,11 +561,11 @@ function categorySummary(ctx) {
     // Numbers stay numbers; an unknown value is written as its state (Loading… or N/A), never as zero.
     const line = (level, name, n, r) => {
       const d = commitText(r.commitments);
-      out.push([level, name, n, NA_LABEL, r2(r.actual), d.drawable ? r2(r.commitments.cm.high) : d.text, d.drawable ? r2(r.commitments.cm.low) : d.text,
+      out.push([level, name, n, csvMeasure(r.budget), r2(r.actual), d.drawable ? r2(r.commitments.cm.high) : d.text, d.drawable ? r2(r.commitments.cm.low) : d.text,
         r.forecast === null ? forecastText(r) : r2(r.forecast), r.forecast === null ? forecastText(r) : r2(r.forecastLow ?? r.forecast),
-        NA_LABEL, NA_LABEL, NA_LABEL, NA_LABEL, isNA(r.budget ?? BUDGET_NA) ? 'Budget N/A' : '', d.status.state]);
+        csvMeasure(r.available), csvMeasure(r.availablePct, y => Math.round(y * 10000) / 100), csvMeasure(r.remaining), csvMeasure(r.utilization, y => Math.round(y * 10000) / 100), r.budget === undefined ? '' : statusOf(r), d.status.state]);
     };
-    line('Parent', v.mapping.parent, v.mapping.accounts.length, { actual: v.actual.cad ?? 0, commitments: { cm: p.commitments, status: p.commitmentStatus }, ...rootForecast() });
+    line('Parent', v.mapping.parent, v.mapping.accounts.length, rootRow());
     for (const g of list) {
       line('Group', g.label, g.accounts.length, g);
       if (!single(g)) for (const a of g.accounts) line('Natural account', a.label, 1, a);
@@ -549,6 +573,9 @@ function categorySummary(ctx) {
     return out;
   };
   const rootForecast = () => ({ forecast: typeof p.position.totalForecast === 'number' ? p.position.totalForecast : null, forecastLow: p.position.totalForecastLow ?? null });
+  // The parent row: the scope as a whole, with the same budget measures as the KPI cards (payments position).
+  const rootRow = () => ({ actual: v.actual.cad ?? 0, commitments: { cm: p.commitments, status: p.commitmentStatus }, ...rootForecast(), share: null,
+    budget: p.position.budget, available: p.position.available, availablePct: p.position.availablePct, remaining: p.position.remaining, utilization: p.position.utilization });
   const draw = () => {
     const list = visible();
     const head = el('tr', {}, ...COLS.map(c => el('th', { scope: 'col', class: c.num ? 'num' : '', 'aria-sort': st.sort === c.key ? (st.dir === 'asc' ? 'ascending' : 'descending') : null },
@@ -562,7 +589,7 @@ function categorySummary(ctx) {
         el('td', {}, el('strong', { text: title }), one ? null : el('div', { class: 'muted', text: `${g.accounts.length} natural account${g.accounts.length === 1 ? '' : 's'}` })),
         el('td', { class: 'num', text: num(g.accounts.length) }),
         ...measureCells(g),
-        el('td', {}, chip(isNA(g.budget) ? 'na' : statusOf(g) === 'Over budget' ? 'critical' : statusOf(g) === 'Near limit' ? 'warning' : 'ok', statusOf(g))),
+        el('td', {}, statusChip(g)),
         el('td', {}, el('button', { type: 'button', class: 'link-btn', text: 'View details', onclick: e => { e.stopPropagation(); openGroup(ctx, g, 'Natural Account Category Summary'); } })));
       tr.addEventListener('click', () => openGroup(ctx, g, 'Natural Account Category Summary'));
       tr.addEventListener('keydown', e => { if (e.key === 'Enter') openGroup(ctx, g, 'Natural Account Category Summary'); });
@@ -571,7 +598,7 @@ function categorySummary(ctx) {
       for (const a of g.accounts) {
         const ar = el('tr', { class: 'clickable child-row', tabindex: 0 },
           el('td', { class: 'indent', text: a.label }), el('td', { class: 'num', text: '1' }), ...measureCells(a),
-          el('td', {}, chip('na', 'Budget N/A')),
+          el('td', {}, statusChip(a)),
           el('td', {}, el('button', { type: 'button', class: 'link-btn', text: 'View details', onclick: e => { e.stopPropagation(); openAccount(a, 'Natural Account Category Summary'); } })));
         ar.addEventListener('click', () => openAccount(a, 'Natural Account Category Summary'));
         ar.addEventListener('keydown', e => { if (e.key === 'Enter') openAccount(a, 'Natural Account Category Summary'); });
@@ -580,7 +607,7 @@ function categorySummary(ctx) {
     }
     // Parent total: the scope as a whole (same figures as the KPI cards). Σ groups must equal it for actuals.
     const sumActual = Math.round(list.reduce((t, g) => t + g.actual, 0) * 100) / 100;
-    const root = { actual: v.actual.cad ?? 0, commitments: { cm: p.commitments, status: p.commitmentStatus }, ...rootForecast(), share: null };
+    const root = rootRow();
     const filtered = list.length !== groups.length;
     body.replaceChildren(list.length ? el('div', { class: 'table-scroll' }, el('table', { class: 'report-table' }, el('caption', { class: 'sr', text: 'Natural Account Category Summary' }), el('thead', {}, head), el('tbody', {}, ...rows),
       el('tfoot', {}, el('tr', {}, el('th', { text: `${v.mapping.parent?.split(' : ').at(-1) ?? 'Scope'} (parent total${filtered ? `; ${list.length} of ${groups.length} groups shown` : ''})` }), el('th', { class: 'num', text: num(v.mapping.accounts.length) }),
@@ -597,7 +624,7 @@ function categorySummary(ctx) {
   return el('section', { class: 'card panel', id: 'panel-category-summary' },
     el('div', { class: 'panel-head' },
       el('div', { class: 'panel-titles' }, el('h3', { class: 'panel-title' }, icon('table', 16), el('span', { text: 'Natural Account Category Summary' })),
-        el('p', { class: 'panel-sub', text: `${periodText(v)} · NetSuite parent “${v.mapping.parent}” → groups → natural accounts · responds to fiscal year, period, entity and currency filters · budget columns N/A until approved budgets by natural account are readable` })),
+        el('p', { class: 'panel-sub', text: `${periodText(v)} · NetSuite parent “${v.mapping.parent}” → groups → natural accounts · responds to year, period, entity and currency filters · ${v.budget?.state === 'ok' ? 'budget from the authorised budget lines (matched by natural account, period, entity, currency and version)' : `budget columns N/A: ${(isNA(p.position.budget) ? p.position.budget.reason : 'budget not matched').replace(/\.$/, '')}`}` })),
       el('div', { class: 'panel-tools' },
         el('button', { type: 'button', class: 'tool', title: 'Export this table as CSV', 'aria-label': 'Export Natural Account Category Summary as CSV', onclick: () => downloadCsv(`ni-mit-it-category-summary-${v.today}.csv`, CSV_HEADERS, csvRows(visible())) }, icon('download', 14)),
         el('button', { type: 'button', class: 'tool details-btn', title: 'View details', onclick: () => ctx.openReport(detailsSpec(ctx, { title: 'Natural Account Category Summary', path: GROUP_PATH, ...accountEvidence(ctx),
@@ -1379,8 +1406,87 @@ export function renderHealth(root, ctx) {
         dataTable({ headers: ['Needs attention', 'Lines', ''], numeric: [1], rows: attention.map(([label, rows]) => [label, rows.length, { node: rows.length ? el('span', { class: 'row-actions' },
           el('button', { type: 'button', class: 'link-btn', text: 'Analyse', onclick: () => healthReport(label, { supporting: rows, path: ['account', 'treatment', 'transaction'], formula: label + '.' }) }),
           el('button', { type: 'button', class: 'link-btn', text: 'View records', onclick: () => ctx.goExplorer(rows.map(r => r.lineKey), label) })) : el('span', { class: 'muted', text: 'None' }), text: '' }]) }))),
+    reconciliationPanel(ctx),
+    budgetSourcePanel(ctx),
+    yearsPanel(ctx),
     discoveryPanel(ctx),
     naturalSource);
+}
+
+/**
+ * Budget, Actuals, Hard Commitments, Total Forecast, Budget Available and Budget Available % of every year loaded this
+ * session (whole scope, full year, no filters), with the formula checks. Agreement with NetSuite's own report needs Finance.
+ */
+const recon = { busy: false, text: '' };
+function reconciliationPanel(ctx) {
+  const checks = ctx.yearChecks();
+  const money = x => (typeof x === 'number' ? { text: cad(x), value: x } : isNA(x) ? (x.loading ? 'Loading…' : NA_LABEL) : '—');
+  const stateChip = list => { const fail = list.filter(c => c.state === 'fail').length, nas = list.filter(c => c.state === 'na').length;
+    return fail ? chipCell('critical', `${fail} check(s) differ`) : nas ? chipCell('warning', `${list.length - nas} of ${list.length} checked`) : chipCell('ok', 'All checks agree'); };
+  const run = el('button', { type: 'button', class: 'btn', text: 'Load and reconcile every year since the cutover', disabled: recon.busy,
+    title: 'Selects each year in turn and waits for its lines, purchase orders and budget. Months already read this session are not read again.',
+    onclick: async () => { recon.busy = true; await ctx.reconcileAllYears((i, n, fy) => { recon.text = fy === null ? `Reconciled ${n} year(s).` : `Year ${i + 1} of ${n}: ${fyLabel(fy)}…`; }); recon.busy = false; ctx.rerender(); } });
+  const exportBtn = el('button', { type: 'button', class: 'btn ghost', text: 'Export reconciliation (CSV)', disabled: !checks.length,
+    onclick: () => downloadCsv('ni-mit-it-reconciliation-by-year.csv', ['Year', 'Basis', 'Period', 'Entities', 'Ledger currencies', 'Amounts', 'Budget version', 'Check', 'Left', 'Right', 'Difference', 'Result', 'Reason'],
+      checks.flatMap(y => y.checks.map(c => [y.label, y.basis, `${y.period.from} – ${y.period.to}`, y.entities.join('; '), y.currencies.join('; '), y.currency, y.version ?? '', c.label, c.left ?? NA_LABEL, c.right ?? NA_LABEL, c.difference ?? '', c.state === 'ok' ? 'Agrees' : c.state === 'fail' ? 'Differs' : NA_LABEL, c.reason ?? '']))) });
+  return el('section', { class: 'card panel wide', id: 'panel-year-reconciliation' },
+    el('div', { class: 'panel-head' }, el('div', { class: 'panel-titles' }, el('h3', { class: 'panel-title' }, icon('table', 16), el('span', { text: 'Reconciliation by Year' })),
+      el('p', { class: 'panel-sub', text: 'Each year loaded in this session, for the whole scope (full year to date, all entities, CAD equivalent): Total Forecast = Actuals + Hard Commitments · Budget Available = Budget − Total Forecast · Budget Available % = Budget Available ÷ Budget × 100. Agreement with NetSuite’s budget-vs-actual report (same period, subsidiary, currency and budget version) is confirmed by Finance; the dashboard reads the middleware only.' }))),
+    el('div', { class: 'row-actions' }, run, exportBtn, el('span', { class: 'muted', text: recon.busy ? recon.text : checks.length ? `${checks.length} year(s) reconciled this session.` : 'No year has finished loading yet.' })),
+    checks.length ? dataTable({ headers: ['Year', 'Period', 'Budget', 'Actuals', 'Hard Commitments', 'Total Forecast', 'Budget Available', 'Budget Available %', 'Entities · currencies', 'Checks'], numeric: [2, 3, 4, 5, 6, 7],
+      rows: checks.map(y => Object.assign([y.label, `${formatDate(y.period.from)} – ${formatDate(y.period.to)}${y.period.partial ? ' (to date)' : ''}`, money(y.measures.budget), money(y.measures.actual), money(y.measures.commitments), money(y.measures.totalForecast), money(y.measures.available),
+        typeof y.measures.availablePct === 'number' ? pct(y.measures.availablePct, 1) : NA_LABEL, `${y.entities.length} entit${y.entities.length === 1 ? 'y' : 'ies'} · ${y.currencies.join(', ') || '—'} ledgers`, stateChip(y.checks)], { y })) })
+      : el('p', { class: 'empty', text: 'A year is reconciled once its lines, purchase orders and budget have loaded.' }),
+    checks.length ? dataTable({ headers: ['Year', 'Check', 'Left', 'Right', 'Result'], numeric: [2, 3],
+      rows: checks.flatMap(y => y.checks.map(c => [y.label, c.label, c.left === null ? NA_LABEL : c.left, c.right === null ? NA_LABEL : c.right, c.state === 'ok' ? chipCell('ok', 'Agrees') : c.state === 'fail' ? chipCell('critical', `Differs by ${c.difference}`) : chipCell('na', `N/A: ${c.reason}`)])) }) : null);
+}
+
+/** The approved budget source: authorisation, lines read and excluded, the field mapping, versions and what is needed. */
+function budgetSourcePanel(ctx) {
+  const b = ctx.budgetSource();
+  const result = ctx.view.budget;
+  const st = !b || b.state === 'loading' ? chip('info', 'Loading') : b.state === 'error' ? chip(b.httpStatus === 403 ? 'na' : 'critical', b.httpStatus === 403 ? `N/A — HTTP 403${b.missingScope ? ` (missing ${b.missingScope})` : ''}` : 'Read failed')
+    : !b.complete ? chip('warning', 'Read incompletely') : chip('ok', 'Readable');
+  const fields = b?.state === 'ok' ? Object.entries(b.fieldsUsed ?? {}).map(([field, names]) => [field, names.map(n => `${n.name} (${num(n.count)})`).join(', ')]) : [];
+  const versionSelect = result?.versions?.length > 1 ? el('label', { class: 'inline-field' }, 'Budget version ',
+    el('select', { 'aria-label': 'Budget version', onchange: e => ctx.setBudgetVersion(e.target.value) }, el('option', { value: '', text: 'Choose the approved version…' }),
+      ...result.versions.map(v => el('option', { value: v, text: v, selected: v === ctx.budgetVersion() })))) : null;
+  return el('section', { class: 'card panel wide', id: 'panel-budget-source' },
+    el('div', { class: 'panel-head' }, el('div', { class: 'panel-titles' }, el('h3', { class: 'panel-title' }, icon('budget', 16), el('span', { text: 'Approved Budget Source' })),
+      el('p', { class: 'panel-sub', text: 'GET /api/v1/budget/lines through this server (read-only, scope budget:read). Lines are matched by natural account internal id (or number), period dates, subsidiary, currency (or the CAD amount) and budget version. A line that cannot be read exactly is excluded and counted; an annual budget is never phased and no exchange rate is applied.' }))),
+    el('p', { class: 'caption' }, st, ' ', b?.state === 'ok' ? `${num(b.rows.length)} budget line(s) read for ${formatDate(b.fromDate)} – ${formatDate(b.toDate)}${b.excludedCount ? `, ${num(b.excludedCount)} excluded` : ''}; ${b.filtersApplied ? 'filtered by date at the source' : 'the source rejected a date filter, so lines were kept by their own dates'}. ${result?.notes?.join(' ') ?? ''}`
+      : b?.state === 'error' ? `${b.error}` : 'Reading the budget lines of the selected year…'),
+    b?.state === 'error' && (b.httpStatus === 403 || b.httpStatus === 401) ? el('p', { class: 'warn-note', text: BUDGET_CONFIGURATION }) : null,
+    versionSelect,
+    b?.state === 'ok' && b.excluded?.length ? dataTable({ headers: ['Excluded because', 'Lines'], numeric: [1], rows: b.excluded.map(e => [e.reason, e.count]) }) : null,
+    fields.length ? dataTable({ headers: ['Budget field', 'Read from source field (lines)'], rows: fields }) : null);
+}
+
+/** Years that hold GL lines, as the source lists them, with each year's line count (or the reason it is missing). */
+function yearsPanel(ctx) {
+  const ys = ctx.yearsState();
+  const years = ctx.years();
+  const status = y => {
+    if (!y.verified) return chipCell('warning', ys.busy ? 'Listing…' : 'Not verified');
+    if (!y.count) return chipCell('info', 'Count queued');
+    if (y.count.state === 'counting') return chipCell('info', 'Counting…');
+    if (y.count.state === 'error') return chipCell('critical', 'Count unavailable');
+    return y.count.lines === 0 ? chipCell('na', 'No GL lines') : chipCell('ok', 'Listed and counted');
+  };
+  const failed = years.filter(y => y.count?.state === 'error');
+  return el('section', { class: 'card panel wide', id: 'panel-years' },
+    el('div', { class: 'panel-head' }, el('div', { class: 'panel-titles' }, el('h3', { class: 'panel-title' }, icon('clock', 16), el('span', { text: `Years in the Source (${ys.basis.basis})` })),
+      el('p', { class: 'panel-sub', text: 'Listed from the general ledger when the dashboard connects: the oldest year with lines is found by counting the small early years; every year from it to today is listed. Each year’s GL line count (all accounts, meta.total only) is read afterwards, one year at a time, and kept by the server for days once the year has ended.' }))),
+    ys.error ? el('p', { class: 'caption' }, chip('critical', 'Years not listed'), ` The middleware listing failed: ${ys.error} The years since the NetSuite cutover are offered meanwhile and marked “not verified”.`) : null,
+    failed.length ? el('p', { class: 'caption' }, chip('warning', 'Counts missing'), ` ${failed.map(y => `${fyLabel(y.fy)}: ${y.count.error}`).join(' · ')}`) : null,
+    el('div', { class: 'row-actions' },
+      el('button', { type: 'button', class: 'btn', text: ys.error ? 'Retry the year listing' : 'Retry failed counts', disabled: ys.busy || (!ys.error && !failed.length), onclick: () => void ctx.retryYears() }),
+      el('span', { class: 'muted', text: ys.busy ? 'Listing the years…' : ys.fetchedAt ? `Listed ${dateTime(ys.fetchedAt)}${ys.oldestFy ? ` · oldest year with lines: ${fyLabel(ys.oldestFy)}` : ''}.` : '' })),
+    dataTable({ headers: ['Year', 'Dates', 'GL lines (all accounts)', 'Status', ''], numeric: [2],
+      rows: years.map(y => Object.assign([fyLabel(y.fy), y.from ? `${formatDate(y.from)} – ${formatDate(y.to ?? y.from)}` : '—',
+        y.count?.state === 'ok' ? y.count.lines : y.count?.state === 'error' ? 'N/A' : '—', status(y),
+        y.fy === ctx.view.fy ? 'Selected' : { node: el('button', { type: 'button', class: 'link-btn', text: 'Select', onclick: e => { e.stopPropagation(); ctx.selectYear(y.fy); } }), text: '' }], { y })),
+      onRow: cells => ctx.selectYear(cells.y.fy) }));
 }
 
 // ---------- natural account discovery and scope ----------
@@ -1389,8 +1495,8 @@ function discoveryPanel(ctx) {
   const dir = ctx.directory();
   const cov = ctx.coverage();
   const busy = ctx.discoveryBusy();
-  const years = ctx.state.periods?.years ?? [];
-  const yearSelect = el('select', { 'aria-label': 'Fiscal year to read' }, ...years.map(y => el('option', { value: String(y.fy), text: `${fyLabel(y.fy)} · ${num(y.lines)} GL lines` })));
+  const years = ctx.years();
+  const yearSelect = el('select', { 'aria-label': 'Year to read' }, ...years.map(y => el('option', { value: String(y.fy), text: y.count?.state === 'ok' ? `${fyLabel(y.fy)} · ${num(y.count.lines)} GL lines` : fyLabel(y.fy) })));
   yearSelect.value = String(ctx.view.fy);
   const unreadOf = fy => ctx.fiscalYearMonths(fy).filter(m => !dir.months.get(m)?.complete).reverse();
   const readYear = el('button', { type: 'button', class: 'btn', text: 'Read the year’s months', disabled: busy || !years.length,
@@ -1401,7 +1507,7 @@ function discoveryPanel(ctx) {
   const months = [...dir.months.values()].sort((a, b) => b.month.localeCompare(a.month));
   return el('section', { class: 'card panel wide', id: 'panel-discovery' },
     el('div', { class: 'panel-head' }, el('div', { class: 'panel-titles' }, el('h3', { class: 'panel-title' }, icon('refresh', 16), el('span', { text: 'Natural Account Discovery (General Ledger)' })),
-      el('p', { class: 'panel-sub', text: 'The middleware has no chart-of-accounts endpoint, so natural accounts are read from every GL line of each month: internal id, number, NetSuite name path, type and line counts only (never amounts). The current fiscal year is read in the background; past years on request.' }))),
+      el('p', { class: 'panel-sub', text: 'The middleware has no chart-of-accounts endpoint, so natural accounts are read from every GL line of each month: internal id, number, NetSuite name path, type and line counts only (never amounts). The selected year’s months are read in the background, one at a time and never while lines load; months of ended years are kept by the server for days.' }))),
     el('p', { class: 'caption' }, chip(cov.state === 'complete' ? 'ok' : cov.state === 'checking' ? 'info' : cov.state === 'none' ? 'na' : 'warning', cov.state === 'complete' ? 'Year covered' : cov.state === 'checking' ? 'Reading' : cov.state === 'none' ? 'No months' : 'Gap'), ' ', cov.text),
     el('div', { class: 'row-actions discovery-controls' }, yearSelect, readYear, reread,
       el('span', { class: 'muted', text: busy ? 'Reading the general ledger…' : `${num(dir.accounts.size)} GL accounts discovered in ${num(dir.months.size)} month(s).` })),

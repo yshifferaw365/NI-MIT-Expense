@@ -1,24 +1,27 @@
 // NI-MIT IT Budget & Transaction Dashboard: controller.
 // Every figure comes from read-only GET requests to this server (/api/periods, /api/accounts, /api/lines,
-// /api/transactions, /api/documents, /api/sources, /api/meta), which forwards them to the NI middleware with the
+// /api/transactions, /api/documents, /api/budget, /api/sources, /api/meta), which forwards them to the NI middleware with the
 // server-side key. Records are held in this tab's memory only. The access token is never stored.
 // Natural accounts are discovered from the GL (/api/accounts: identifiers, names, types and line counts only); the
 // scope is the accounts under the NetSuite parent chosen here. No account, name or amount is written in the code.
-import { DATA_START, EMPTY_SCOPE, FISCAL, IT_MAPPING, setItScope } from './mapping.mjs';
+import { DATA_START, EMPTY_SCOPE, FISCAL, IT_MAPPING, YEAR_BASES, setItScope, setYearBasis } from './mapping.mjs';
 import { addDiscovery, buildScope, emptyDirectory, resolveRoot, savedScope, scopeCandidates } from './scope.mjs';
 import {
   BUDGET_NA, FORECAST_NA, NA_LABEL, STAGES, buildItView, itCad, fiscalYearOf, fyLabel, isItActual, isNA, itAccount,
-  itAccountIds, itAccounts, currentMapping, loadPlan, periodOptions, stageOf, vendorOf, formatDate, fiscalMonths, monthLabel
+  itAccountIds, itAccounts, currentMapping, loadPlan, periodOptions, stageOf, vendorOf, formatDate, fiscalMonths, fiscalRange, monthLabel, na
 } from './model.mjs';
+import { budgetFor, budgetOfAccounts } from './budget.mjs';
 import { RENDERERS, planningTotal } from './views.mjs';
-import { applyPayments, documentsNeeded, paymentPosition } from './payments.mjs';
+import { applyPayments, documentsNeeded, paymentPosition, reconcileYear } from './payments.mjs';
 import { indexTransactions, readableLines, recordLabel } from './drill.mjs';
 import { closeReport, isReportOpen, openReport } from './report.mjs';
 import { dateTime, downloadCsv, el, hideTip, icon, num } from './ui.mjs';
 
 const $ = id => document.getElementById(id);
 const TODAY = new Date().toLocaleDateString('en-CA'); // YYYY-MM-DD, local date
-const CURRENT_FY = fiscalYearOf(TODAY);
+const BASIS_KEY = 'ni-mit-it-year-basis'; // fiscal (April–March) or calendar (January–December); a setting, never data
+try { setYearBasis(localStorage.getItem(BASIS_KEY) ?? 'fiscal'); } catch { /* storage unavailable: fiscal basis */ }
+const currentFy = () => fiscalYearOf(TODAY); // of the active year basis
 const CONCURRENCY = 2;            // the middleware returns intermittent 502s under heavier load
 const MAX_LINES = 150_000;        // per load (both fiscal years); “Load more” resumes
 const PAGE_SIZE = '500';          // lines per request: the middleware answers 500-line pages as fast as 100-line ones
@@ -45,8 +48,10 @@ const state = {
   token: '', connected: false, meta: null, sources: {},
   // Source discovery: fiscal years with lines, natural accounts on the GL lines of the months read, and the
   // coverage proof for the reporting period (lines on discovered accounts vs all lines).
-  periods: null, directory: emptyDirectory(), discovery: { busy: false, month: null, incomplete: [], error: null }, coverage: null,
-  fy: CURRENT_FY, period: 'ytd', filters: blankFilters(), tab: 'overview',
+  // Years: the listing per year basis (startMonth → result), its error, and each year's line count (`${startMonth}|${fy}`).
+  periods: null, periodsByBasis: new Map(), periodsError: null, periodsBusy: false, yearCounts: new Map(),
+  directory: emptyDirectory(), discovery: { busy: false, month: null, incomplete: [], error: null }, coverage: null,
+  fy: currentFy(), period: 'ytd', filters: blankFilters(), tab: 'overview',
   rows: [], priorRows: [], poRows: [], vendors: new Map(),
   // Settlement and commitment fields per document (open bills, open POs, and on request), and their load progress.
   documents: new Map(), docPending: new Map(), docRetries: new Map(), docLoad: { requested: 0, loaded: 0, failed: 0, retried: 0, busy: 0 },
@@ -55,16 +60,25 @@ const state = {
   generation: 0, loading: false, error: null,
   explorer: { search: '', stage: 'all', sort: 'tranDate', dir: 'desc', page: 0, pageSize: 50, lineKeys: null, lineKeysLabel: '' },
   alertFilter: 'all', panelModes: new Map(),
+  // Approved budget lines of the selected year (/api/budget; read-only, scope budget:read) and the chosen version.
+  budget: null, budgetVersion: null,
+  // Reconciliation of each year loaded this session (Data Health): `${startMonth}|${fy}` → measures and checks.
+  yearChecks: new Map(),
   // Planning workbook loaded for this session only: parsed in memory, never uploaded, stored or committed.
   workbook: null, workbookDraft: null
 };
 const transactionCache = new Map();
+// Lines of closed months (month chains that finished), kept for the session so switching years or the year basis
+// never reads a past month's GL pages again. Cleared by Refresh. Held in this tab's memory only.
+const lineCache = new Map();
+const chainKey = c => [c.from, c.to, c.accountId ?? '', c.recordType ?? ''].join('|');
+const closedChain = c => Boolean(c.month) && c.month < TODAY.slice(0, 7);
 let drillCache = null;
 let view = null;
 let layoutFns = [];
 
 // ---------- requests ----------
-class HttpError extends Error { constructor(message, status) { super(message); this.status = status; } }
+class HttpError extends Error { constructor(message, status, body = {}) { super(message); this.status = status; this.body = body; } }
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 async function getJson(path, params = {}) {
   const url = path + (Object.keys(params).length ? '?' + new URLSearchParams(params) : '');
@@ -76,7 +90,7 @@ async function getJson(path, params = {}) {
       const body = await response.json().catch(() => ({}));
       if (response.ok) return body;
       if (![502, 503, 504].includes(status) || attempt >= RETRIES) {
-        throw new HttpError(status === 401 ? 'The access token was not accepted.' : (body.error || `Request failed (HTTP ${status}).`), status);
+        throw new HttpError(status === 401 ? 'The access token was not accepted.' : (body.error || `Request failed (HTTP ${status}).`), status, body);
       }
     } catch (error) {
       if (error instanceof HttpError) throw error;
@@ -94,11 +108,61 @@ function noteRequest(source) {
 
 // ---------- source discovery (fiscal years and natural accounts; counts and metadata only) ----------
 const fyMonthsToDate = fy => fiscalMonths(fy, FISCAL.startMonth).filter(m => m + '-01' <= TODAY);
-async function discoverPeriods() {
-  const p = await getJson('/api/periods', { startMonth: FISCAL.startMonth });
-  noteRequest(p);
-  state.periods = p;
+const yearKey = fy => FISCAL.startMonth + '|' + fy;
+/**
+ * Lists the years that hold GL lines (fast: the server finds the oldest year by counting the small early years) as
+ * soon as the dashboard connects, not after the lines load. Each year's own line count is read afterwards
+ * (countYears). On failure the error is shown and the years since the NetSuite cutover are offered, marked unverified.
+ */
+async function discoverPeriods({ refresh = false } = {}) {
+  const startMonth = FISCAL.startMonth;
+  state.periodsBusy = true;
+  state.periodsError = null;
   fillFy();
+  try {
+    const p = await getJson('/api/periods', refresh ? { startMonth, refresh: '1' } : { startMonth });
+    noteRequest(p);
+    if (!Array.isArray(p.years) || !p.years.length) throw new HttpError('Invalid response: no years listed.', 502);
+    state.periodsByBasis.set(startMonth, p);
+    for (const y of p.years) if (Number.isFinite(y.lines)) state.yearCounts.set(startMonth + '|' + y.fy, { state: 'ok', lines: y.lines });
+    if (startMonth === FISCAL.startMonth) state.periods = p;
+  } catch (error) {
+    if (startMonth === FISCAL.startMonth) { state.periods = null; state.periodsError = error.message; }
+    setStatus(`Years could not be listed from the middleware: ${error.message} The years since the NetSuite cutover are offered meanwhile (not verified); Data Health → Years can retry.`, true);
+  } finally {
+    state.periodsBusy = false;
+    fillFy();
+    renderDiscovery();
+  }
+}
+/** The years offered: the source's listing, or (listing failed or pending) the years since the NetSuite cutover. */
+function yearList() {
+  if (state.periods?.years?.length) return state.periods.years.map(y => ({ ...y, verified: true }));
+  const out = [];
+  for (let fy = currentFy(); fy >= fiscalYearOf(DATA_START); fy -= 1) out.push({ fy, from: fiscalMonths(fy)[0] + '-01', to: null, lines: null, verified: false });
+  return out;
+}
+/** Each listed year's GL line count, one request at a time, newest first, while no lines are loading. Errors are kept per year. */
+async function countYears(run, { retry = false } = {}) {
+  for (const y of yearList().filter(x => x.verified)) {
+    const key = yearKey(y.fy), known = state.yearCounts.get(key);
+    if (known?.state === 'ok' || known?.state === 'counting' || (known?.state === 'error' && !retry)) continue;
+    if (!(await whileLoading(run))) return;
+    if (key !== yearKey(y.fy)) return; // the year basis changed meanwhile
+    state.yearCounts.set(key, { state: 'counting' });
+    renderDiscovery();
+    try {
+      const r = await getJson('/api/periods/count', { fy: String(y.fy), startMonth: String(FISCAL.startMonth) });
+      noteRequest(r);
+      state.yearCounts.set(key, { state: 'ok', lines: r.lines, ms: r.ms, cached: r.cached });
+      const listed = state.periodsByBasis.get(r.startMonth)?.years.find(x => x.fy === r.fy);
+      if (listed) listed.lines = r.lines;
+    } catch (error) {
+      state.yearCounts.set(key, { state: 'error', error: error.message });
+    }
+    fillFy();
+    renderDiscovery();
+  }
 }
 /** Reads the natural accounts on the GL lines of each month (one server request per month, newest first). */
 async function discoverAccounts(months, { refresh = false } = {}) {
@@ -156,31 +220,35 @@ function extendScope() {
   }
   void load({ resume: true });
 }
-/**
- * The months of the current fiscal year not read yet, in the background (newest first). Past years are read on
- * request only (Data Health): a whole past year can hold several hundred thousand GL lines.
- */
 let discoveryRun = 0;
 // Background reads wait while the scope's lines load, so they never compete with them (the middleware answers 502 under load).
 async function whileLoading(run) {
   while (state.loading && run === discoveryRun) await sleep(1000);
   return run === discoveryRun && state.connected;
 }
+/**
+ * In the background, one request at a time and never while lines load: the selected year's months not read yet
+ * (newest first; a past year's months are cached by the server for days, so they are read once), then each listed
+ * year's line count.
+ */
 async function discoverRemaining() {
   const run = ++discoveryRun;
-  if (!state.periods) {
-    if (!(await whileLoading(run))) return;
-    try { await discoverPeriods(); } catch (error) { setStatus('Fiscal years could not be read: ' + error.message, true); }
-    if (run !== discoveryRun) return;
-    renderDiscovery();
-  }
-  if (state.fy !== CURRENT_FY) { renderDiscovery(); return; }
-  const months = fyMonthsToDate(state.fy).filter(m => !state.directory.months.get(m)?.complete).reverse();
-  for (const month of months) {
-    if (!(await whileLoading(run))) return;
-    try { await discoverAccounts([month]); } catch { return; }
-    extendScope();
-  }
+  const readMonths = async () => {
+    const months = fyMonthsToDate(state.fy).filter(m => !state.directory.months.get(m)?.complete).reverse();
+    for (const month of months) {
+      if (!(await whileLoading(run))) return false;
+      try { await discoverAccounts([month]); } catch { return true; }
+      if (run !== discoveryRun) return false;
+      extendScope();
+    }
+    return true;
+  };
+  // The current year's months first (the scope in use now); a past year's months, which can take many requests,
+  // after the year counts.
+  const current = state.fy === currentFy();
+  if (current && !(await readMonths())) return;
+  await countYears(run);
+  if (!current && run === discoveryRun) await readMonths();
 }
 /** Coverage of the reporting year by the account discovery: which of its months were read completely. */
 function coverageOf() {
@@ -193,7 +261,7 @@ function coverageOf() {
   const label = list => list.map(monthLabel).join(', ');
   const text = st === 'complete'
     ? `Natural accounts were read from every GL line of all ${months.length} month(s) of ${fyLabel(state.fy)} to date, so no natural account with lines in the year is missing from the scope.`
-    : st === 'none' ? 'The fiscal year has not started.'
+    : st === 'none' ? `The ${FISCAL.noun} has not started.`
       : `${read.length} of ${months.length} month(s) of ${fyLabel(state.fy)} read${unread.length ? `; not read yet: ${label(unread)}` : ''}${failed.length ? `; read incompletely: ${label(failed)}` : ''}. A natural account used only in an unread month is not in the scope until that month is read.`;
   return { state: st, months, read, failed, unread, other, missing: unread.length + failed.length, text };
 }
@@ -202,14 +270,50 @@ function renderDiscovery() {
   scheduleRender();
 }
 
+// ---------- approved budget (read-only budget lines of the selected year) ----------
+/**
+ * Reads the approved budget lines of the selected year's dates once per year (the server keeps them 10 minutes).
+ * Without the budget:read scope the middleware answers 403: the state keeps the missing scope and the budget stays N/A.
+ */
+async function loadBudget({ refresh = false } = {}) {
+  const { from, to } = fiscalRange(state.fy);
+  const key = from + '|' + to;
+  if (!refresh && state.budget?.key === key && state.budget.state !== 'error') return;
+  state.budget = { key, state: 'loading', fromDate: from, toDate: to };
+  try {
+    const r = await getJson('/api/budget', refresh ? { fromDate: from, toDate: to, refresh: '1' } : { fromDate: from, toDate: to });
+    noteRequest(r);
+    if (state.budget?.key !== key) return;
+    state.budget = { key, state: 'ok', ...r };
+    if (r.excludedCount) setStatus(`${num(r.excludedCount)} approved budget line(s) could not be read exactly and are excluded (Data Health → Approved Budget Source).`, true);
+  } catch (error) {
+    if (state.budget?.key !== key) return;
+    const b = error.body ?? {};
+    state.budget = { key, state: 'error', fromDate: from, toDate: to, error: error.message, httpStatus: b.httpStatus ?? error.status ?? null, missingScope: b.missingScope ?? null, requiredScope: b.requiredScope ?? 'budget:read', path: b.path ?? '/api/v1/budget/lines' };
+  }
+  scheduleRender();
+}
+/** The budget figure for the view: the scope's matched budget, narrowed to the account filters in force. */
+function budgetOfView(v, f = state.filters) {
+  const result = budgetFor(state.budget, { accounts: v.mapping.accounts, range: v.range, filters: f, version: state.budgetVersion });
+  v.budget = result;
+  // Budget lines are by natural account, period, entity and currency: other filters cannot be applied to them.
+  const other = ['project', 'region', 'source', 'search'].filter(k => f[k]);
+  if (other.length && typeof result.total === 'number') return na(`The budget lines carry no ${other.join(', ')}, so the budget cannot be narrowed to that filter.`, 'Clear the project, region, source and search filters to compare with the budget.');
+  if (result.state !== 'ok' && result.state !== 'partial') return result.total;
+  const shown = v.mapping.accounts.filter(a => (!f.category || a.category === f.category) && (!f.account || a.number === f.account));
+  return budgetOfAccounts(result, shown.map(a => a.id));
+}
+
 // ---------- loading ----------
-const chain = (set, c, extra = {}) => ({ ...c, set, cursor: null, done: false, total: null, loaded: 0, busy: false, ...extra });
+const chain = (set, c, extra = {}) => ({ ...c, set, cursor: null, done: false, total: null, loaded: 0, busy: false, rows: [], cached: false, ...extra });
 function resetData() {
   const plan = loadPlan(state.fy, TODAY);
   // One chain per month and per 50 natural-account ids of the scope (no scope: nothing to load).
   const idChunks = chunked(itAccountIds(), ID_CHUNK).map(ids => ids.join(','));
   const per = (set, c) => idChunks.map(accountId => chain(set, c, { accountId }));
   state.chunks = { current: plan.current.flatMap(c => per('current', c)), prior: plan.prior.flatMap(c => per('prior', c)) };
+  state.cachedChains = 0;
   state.po = idChunks.length ? chain('po', { month: null, from: DATA_START, to: TODAY }, { recordType: 'purchaseorder', accountId: idChunks[0] }) : chain('po', { month: null, from: DATA_START, to: TODAY }, { done: true, total: 0 });
   state.poExtra = idChunks.slice(1).map(accountId => chain('po', { month: null, from: DATA_START, to: TODAY }, { recordType: 'purchaseorder', accountId }));
 
@@ -220,6 +324,15 @@ function resetData() {
   state.explorer.page = 0;
   transactionCache.clear();
   drillCache = null;
+  // Closed months already read this session come from the line cache, not the middleware.
+  for (const c of [...state.chunks.current, ...state.chunks.prior]) {
+    const hit = closedChain(c) ? lineCache.get(chainKey(c)) : null;
+    if (!hit) continue;
+    (c.set === 'current' ? state.rows : state.priorRows).push(...hit.rows);
+    queueVendorIds(hit.rows);
+    Object.assign(c, { done: true, total: hit.total, loaded: hit.rows.length, rows: hit.rows, cached: true });
+    state.cachedChains += 1;
+  }
 }
 // Newest months of the selected year first, then open purchase orders, then the prior year for comparison.
 const chainOrder = () => [...state.chunks.current, state.po, ...(state.poExtra ?? []), ...state.chunks.prior].filter(Boolean);
@@ -327,7 +440,7 @@ async function loadDocuments(ids, onProgress = () => {}) {
 
 async function load({ resume }) {
   if (!state.connected) return;
-  if (!resume) resetData();
+  if (!resume) { resetData(); void loadBudget(); }
   const generation = ++state.generation;
   const cap = loadedLines() + MAX_LINES;
   state.loading = true;
@@ -361,11 +474,13 @@ async function load({ resume }) {
           noteRequest(page.source);
           const target = c.set === 'current' ? state.rows : c.set === 'prior' ? state.priorRows : state.poRows;
           target.push(...page.rows);
+          c.rows.push(...page.rows);
           queueVendorIds(page.rows);
           if (Number.isFinite(page.total)) c.total = page.total;
           c.loaded += page.rows.length;
           c.cursor = page.nextCursor;
           c.done = !page.hasMore;
+          if (c.done && closedChain(c)) lineCache.set(chainKey(c), { rows: c.rows, total: c.total });
         }
       } catch (error) {
         if (generation !== state.generation) return;
@@ -391,7 +506,7 @@ async function load({ resume }) {
   render();
   if (state.error) setStatus(state.error.message + (loadedLines() ? ' Lines already loaded are shown; “Load more” retries the rest.' : ''), true);
   else if (incomplete) setStatus(`Loaded ${num(loadedLines())} lines (up to ${num(MAX_LINES)} per load). Figures are partial: use “Load more”.`, true);
-  else setStatus(`Live middleware data loaded: ${num(state.rows.length)} lines on the ${num(itAccountIds().length)} natural accounts in scope for ${fyLabel(state.fy)}, ${num(state.priorRows.length)} for the prior year, ${num(state.poRows.length)} purchase-order lines and settlement fields of ${num(state.docLoad.loaded)} open documents${state.docLoad.failed ? ` (${num(state.docLoad.failed)} unavailable)` : ''}.`);
+  else setStatus(`Live middleware data loaded: ${num(state.rows.length)} lines on the ${num(itAccountIds().length)} natural accounts in scope for ${fyLabel(state.fy)}, ${num(state.priorRows.length)} for the prior year, ${num(state.poRows.length)} purchase-order lines and settlement fields of ${num(state.docLoad.loaded)} open documents${state.docLoad.failed ? ` (${num(state.docLoad.failed)} unavailable)` : ''}${state.cachedChains ? `; ${num(state.cachedChains)} closed month chain(s) reused from this session, not read again` : ''}.`);
 }
 
 function updateProgress() {
@@ -495,23 +610,71 @@ const ctx = {
     if (IT_MAPPING.parent) extendScope(); else { applyScope(); render(); }
   },
   fiscalYearMonths: fy => fyMonthsToDate(fy),
+  // Years in the source (Data Health → Years): the listing, each year's count, and retries.
+  years: () => yearList().map(y => ({ ...y, count: state.yearCounts.get(yearKey(y.fy)) ?? null })),
+  yearsState: () => ({ busy: state.periodsBusy, error: state.periodsError, fetchedAt: state.periods?.fetchedAt ?? null, oldestFy: state.periods?.oldestFy ?? null, basis: FISCAL }),
+  retryYears: async () => {
+    if (!state.periods) await discoverPeriods();
+    for (const [k, v] of state.yearCounts) if (v.state === 'error') state.yearCounts.delete(k);
+    void countYears(discoveryRun, { retry: true });
+  },
+  // Approved budget source (Data Health) and the budget version, when the source holds several.
+  budgetSource: () => state.budget,
+  budgetVersion: () => state.budgetVersion,
+  setBudgetVersion: version => { state.budgetVersion = version || null; render(); },
+  yearChecks: () => [...state.yearChecks.values()].sort((a, b) => b.fy - a.fy || a.startMonth - b.startMonth),
+  /** Loads each listed year since the NetSuite cutover in turn (closed months come from the session cache), so each is reconciled. */
+  reconcileAllYears: async (onProgress = () => {}) => {
+    const back = state.fy;
+    const years = fiscalYears().filter(fy => fy >= fiscalYearOf(DATA_START));
+    for (const [i, fy] of years.entries()) {
+      onProgress(i, years.length, fy);
+      if (state.fy !== fy) { state.fy = fy; state.period = 'ytd'; fillFy(); void load({ resume: false }); void discoverRemaining(); }
+      await sleep(300);
+      while (state.connected && (state.loading || state.budget?.state === 'loading')) await sleep(1000);
+      render();
+      if (state.error) break; // a failed load is reported; the remaining years are not forced
+    }
+    if (state.fy !== back) ctx.selectYear(back);
+    onProgress(years.length, years.length, null);
+  },
+  selectYear: fy => { if (fy === state.fy) return; state.fy = fy; state.period = 'ytd'; fillFy(); void load({ resume: false }); void discoverRemaining(); render(); },
   exportLedger: rows => downloadCsv(`ni-mit-it-ledger-${TODAY}.csv`, LEDGER_HEADERS, rows.map(ledgerCsvRow))
 };
 
+const viewInput = ({ filters = state.filters, period = state.period } = {}) => ({
+  rows: state.rows, priorRows: state.priorRows, poRows: state.poRows, vendors: state.vendors, filters,
+  fy: state.fy, period, today: TODAY,
+  load: {
+    current: state.chunks.current, prior: state.chunks.prior,
+    po: (() => { const pos = [state.po, ...(state.poExtra ?? [])].filter(Boolean); return { done: pos.every(c => c.done), total: pos.every(c => Number.isFinite(c.total)) ? pos.reduce((t, c) => t + c.total, 0) : null, loaded: pos.reduce((t, c) => t + c.loaded, 0) }; })(),
+    vendors: { ...state.vendorLoad, done: state.vendorLoad.done || (!state.loading && !state.pendingIds.size && chainOrder().every(c => c.done)) },
+    requests: state.requests, retries: state.retries, failures: state.failures, firstFetchedAt: state.firstFetchedAt, lastFetchedAt: state.lastFetchedAt
+  },
+  sources: state.sources, coverage: coverageOf(), discovery: { ...state.discovery, months: [...state.directory.months.values()], accounts: state.directory.accounts.size, periods: state.periods }
+});
+/**
+ * Once the selected year's lines, purchase orders and budget have loaded, its measures are reconciled for the whole
+ * scope (full year, no filters) and kept for the session, so every year loaded can be compared in Data Health.
+ */
+let yearCheckSig = '';
+function noteYearCheck() {
+  if (state.loading || !IT_MAPPING.parent || chainOrder().some(c => !c.done) || state.budget?.state === 'loading') return;
+  const sig = [FISCAL.startMonth, state.fy, state.rows.length, state.priorRows.length, state.poRows.length, state.documents.size, state.vendors.size, state.budget?.key, state.budget?.state, state.budgetVersion, itAccountIds().join(',')].join('|');
+  if (sig === yearCheckSig) return;
+  yearCheckSig = sig;
+  const filters = blankFilters();
+  const full = buildItView(viewInput({ filters, period: 'full' }));
+  const payments = paymentPosition(full, { headers: state.vendors, documents: state.documents, poRows: state.poRows, filters, budget: budgetOfView(full, filters) });
+  const check = reconcileYear(full, payments, { basis: FISCAL, budgetResult: full.budget });
+  state.yearChecks.set(check.key, check);
+}
+
 function render({ keepFocus } = {}) {
   if (!state.connected) return;
-  view = buildItView({
-    rows: state.rows, priorRows: state.priorRows, poRows: state.poRows, vendors: state.vendors, filters: state.filters,
-    fy: state.fy, period: state.period, today: TODAY,
-    load: {
-      current: state.chunks.current, prior: state.chunks.prior,
-      po: (() => { const pos = [state.po, ...(state.poExtra ?? [])].filter(Boolean); return { done: pos.every(c => c.done), total: pos.every(c => Number.isFinite(c.total)) ? pos.reduce((t, c) => t + c.total, 0) : null, loaded: pos.reduce((t, c) => t + c.loaded, 0) }; })(),
-      vendors: { ...state.vendorLoad, done: state.vendorLoad.done || (!state.loading && !state.pendingIds.size && chainOrder().every(c => c.done)) },
-      requests: state.requests, retries: state.retries, failures: state.failures, firstFetchedAt: state.firstFetchedAt, lastFetchedAt: state.lastFetchedAt
-    },
-    sources: state.sources, coverage: coverageOf(), discovery: { ...state.discovery, months: [...state.directory.months.values()], accounts: state.directory.accounts.size, periods: state.periods }
-  });
-  applyPayments(view, paymentPosition(view, { headers: state.vendors, documents: state.documents, poRows: state.poRows, filters: state.filters, planning: planningTotal(ctx) }));
+  view = buildItView(viewInput());
+  applyPayments(view, paymentPosition(view, { headers: state.vendors, documents: state.documents, poRows: state.poRows, filters: state.filters, planning: planningTotal(ctx), budget: budgetOfView(view) }));
+  noteYearCheck();
   renderHeader();
   populateOptions();
   const section = $('tab-' + state.tab);
@@ -579,9 +742,25 @@ function fillFixed(select, options, value) {
   }
   select.value = value;
 }
-// Fiscal years as the source returns them (years with GL lines); before the NetSuite cutover they hold migration lines only.
-const fiscalYears = () => (state.periods?.years?.length ? state.periods.years.map(y => y.fy) : [CURRENT_FY]);
-const fillFy = () => fillFixed($('f-fy'), (state.periods?.years ?? [{ fy: CURRENT_FY, to: TODAY }]).map(y => [String(y.fy), y.to < DATA_START ? `${fyLabel(y.fy)} (before NetSuite cutover)` : fyLabel(y.fy)]), String(state.fy));
+// Years as the source lists them (years with GL lines; before the NetSuite cutover they hold migration lines only).
+// Until the listing answers, or if it fails, the years since the cutover are offered and marked as not verified.
+const fiscalYears = () => yearList().map(y => y.fy);
+function yearOptionLabel(y) {
+  const count = state.yearCounts.get(yearKey(y.fy));
+  const notes = [];
+  if (!y.verified && state.connected) notes.push(state.periodsBusy ? 'listing…' : 'not verified');
+  else if (y.to && y.to < DATA_START) notes.push('before NetSuite cutover');
+  if (count?.state === 'ok' && count.lines === 0) notes.push('no GL lines');
+  if (count?.state === 'error') notes.push('line count unavailable');
+  return fyLabel(y.fy) + (notes.length ? ` (${notes.join(', ')})` : '');
+}
+function fillFy() {
+  const years = yearList();
+  if (!years.some(y => y.fy === state.fy)) years.unshift({ fy: state.fy, verified: false }); // a saved or chosen year stays visible
+  fillFixed($('f-fy'), years.map(y => [String(y.fy), yearOptionLabel(y)]), String(state.fy));
+  $('f-fy-label').textContent = FISCAL.startMonth === 1 ? 'Calendar year' : 'Fiscal year';
+  $('f-basis').value = FISCAL.key;
+}
 function fillScope() {
   const candidates = scopeCandidates(state.directory);
   fillSelect($('f-scope'), candidates.map(c => [c.path, `${c.path} (${c.accounts} account${c.accounts === 1 ? '' : 's'})`]), IT_MAPPING.parent ?? '', state.directory.accounts.size ? 'Choose a NetSuite parent…' : 'Discovering…');
@@ -589,6 +768,7 @@ function fillScope() {
 
 function bindFilters() {
   $('f-fy').addEventListener('change', () => { state.fy = Number($('f-fy').value); state.period = 'ytd'; void load({ resume: false }); void discoverRemaining(); render(); });
+  $('f-basis').addEventListener('change', () => setBasis($('f-basis').value));
   $('f-scope').addEventListener('change', () => { if ($('f-scope').value) ctx.chooseScope($('f-scope').value); });
   $('f-period').addEventListener('change', () => { state.period = $('f-period').value; state.explorer.page = 0; render(); });
   for (const key of ['subsidiary', 'currency', 'category', 'account', 'project', 'region', 'source']) {
@@ -603,6 +783,26 @@ function bindFilters() {
     $('filters-toggle').setAttribute('aria-expanded', String(open));
     $('filters-toggle').firstChild.textContent = open ? 'Fewer filters ' : 'More filters ';
   });
+}
+
+/**
+ * Switches between the April–March fiscal year and the January–December calendar year. Months already read are
+ * reused from the session's line cache; the years of the new basis are listed by the source.
+ */
+function setBasis(key, { fy = null } = {}) {
+  if (!YEAR_BASES[key] || key === FISCAL.key) return;
+  setYearBasis(key);
+  try { localStorage.setItem(BASIS_KEY, key); } catch { /* setting kept for this tab only */ }
+  state.fy = fy ?? currentFy();
+  state.period = 'ytd';
+  state.periods = state.periodsByBasis.get(FISCAL.startMonth) ?? null;
+  state.periodsError = null;
+  fillFy();
+  if (!state.connected) return;
+  if (!state.periods) void discoverPeriods();
+  void load({ resume: false });
+  void discoverRemaining();
+  render();
 }
 
 // ---------- tabs ----------
@@ -661,8 +861,9 @@ function applyView(v) {
   closeMenus();
   state.filters = { ...blankFilters(), ...v.filters };
   state.period = v.period ?? 'ytd';
-  const fyChanged = v.fy && v.fy !== state.fy && fiscalYears().includes(v.fy);
-  if (fyChanged) { state.fy = v.fy; void load({ resume: false }); void discoverRemaining(); }
+  const basis = v.basis ?? 'fiscal';
+  if (basis !== FISCAL.key) setBasis(basis, { fy: v.fy ?? null });
+  else if (v.fy && v.fy !== state.fy && fiscalYears().includes(v.fy)) { state.fy = v.fy; void load({ resume: false }); void discoverRemaining(); }
   if (location.hash.slice(1) !== v.tab) location.hash = v.tab; else render();
 }
 function bindSavedViews() {
@@ -673,7 +874,7 @@ function bindSavedViews() {
     const name = $('view-name').value.trim().slice(0, 60);
     if (!name) return;
     const all = savedViews().filter(v => v.name !== name);
-    all.push({ name, tab: state.tab, fy: state.fy, period: state.period, filters: state.filters });
+    all.push({ name, tab: state.tab, basis: FISCAL.key, fy: state.fy, period: state.period, filters: state.filters });
     localStorage.setItem(VIEWS_KEY, JSON.stringify(all.slice(-20)));
     $('view-name').value = '';
     renderSavedViews();
@@ -717,11 +918,17 @@ async function connect(event) {
   setTabFromHash();
   await start();
 }
-/** Fiscal years and natural accounts from the source, then the scope's lines; the rest of the year in the background. */
+/** Years and natural accounts from the source, then the scope's lines; the rest of the year in the background. */
 async function start({ refresh = false } = {}) {
-  // Fiscal years are counted in the background after the scope's lines (discoverRemaining): one full-year count can
-  // take several seconds, and the current year is all the first screen needs.
-  if (refresh) state.periods = null;
+  if (refresh) {
+    // Refresh reads everything again: the years, the current months' accounts and every line (no cached months).
+    lineCache.clear();
+    state.periodsByBasis.clear();
+    state.yearCounts.clear();
+  }
+  // The years are listed at once (a quick request), so every year is selectable while the lines load.
+  void discoverPeriods({ refresh });
+  if (refresh) void loadBudget({ refresh: true });
   try {
     const now = TODAY.slice(0, 7);
     // The latest complete month and the current month first: the accounts in use now.
