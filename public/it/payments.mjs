@@ -118,7 +118,11 @@ export function pendingInvoices(notPostedRows, { headers = new Map(), today, ven
  * quantities per line. In-scope lines are the IT lines that pass the filters (closed lines excluded: they can no
  * longer be billed). The in-scope unbilled amount is then exact when the PO has no other lines or nothing has been
  * billed; otherwise it is bounded:  max(0, unbilled − other lines) ≤ in-scope unbilled ≤ min(in-scope lines, unbilled).
+ * A PO whose document the middleware would not return (after every retry) is bounded by its own open in-scope lines:
+ * 0 ≤ in-scope unbilled ≤ in-scope lines. It is never dropped and never counted as zero.
  * CAD uses the PO's own line CAD equivalents (Σ CAD ÷ Σ base amount of the in-scope lines).
+ * Hard commitments and the total forecast both use the upper bound (the most that can still be billed); the lower bound
+ * is reported beside it, so Actuals + Hard Commitments = Total Forecast holds at either bound.
  */
 export function poCommitments(poRows, { documents = new Map(), filters = {}, vendors = new Map(), mapping = IT_MAPPING } = {}) {
   const scoped = applyFilters(poRows, filters, vendors, mapping).filter(r => r.recordType === 'purchaseorder' && itAccount(r, mapping));
@@ -146,9 +150,19 @@ export function poCommitments(poRows, { documents = new Map(), filters = {}, ven
     const doc = documents.get(g.id) ?? null;
     g.doc = doc;
     g.contract = doc?.contract ?? null;
-    if (!doc || doc.error || typeof doc.amountUnbilled !== 'number' || !Array.isArray(doc.lines)) {
-      Object.assign(g, { basis: !doc ? 'loading' : 'unavailable', low: null, high: null, exact: false,
-        note: !doc ? 'PO unbilled amount not loaded yet.' : `The PO’s unbilled amount could not be read${doc.error ? ` (${doc.error})` : ''}.` });
+    if (!doc) {
+      Object.assign(g, { basis: 'loading', low: null, high: null, exact: false, note: 'PO unbilled amount not loaded yet.' });
+      outstanding.push(g);
+      continue;
+    }
+    if (doc.error || typeof doc.amountUnbilled !== 'number' || !Array.isArray(doc.lines)) {
+      // Unreadable after every retry: bounded by the PO's own open in-scope lines (from the GL lines, which did load).
+      const why = doc.error ? `${doc.error}${doc.attempts ? ` after ${doc.attempts} attempt${doc.attempts === 1 ? '' : 's'}` : ''}` : 'no unbilled amount in the response';
+      const lineHigh = inCad === null ? null : Math.max(0, inCad);
+      Object.assign(g, { basis: lineHigh === null ? 'unavailable' : 'unreadable', unreadable: true, readError: why, inBase,
+        low: lineHigh === null ? null : 0, high: lineHigh, exact: false, baseCurrency: open[0]?.baseCurrency ?? g.rows[0]?.baseCurrency ?? null,
+        note: lineHigh === null ? `The PO document could not be read (${why}) and some of its in-scope lines have no CAD equivalent: not counted.`
+          : `The PO document could not be read (${why}), so its unbilled amount is unknown. Bounded by its open in-scope lines: between 0 (all billed) and ${round2(lineHigh)} CAD (nothing billed).` });
       outstanding.push(g);
       continue;
     }
@@ -174,6 +188,7 @@ export function poCommitments(poRows, { documents = new Map(), filters = {}, ven
   }
   const resolved = outstanding.filter(g => g.low !== null);
   const exactList = resolved.filter(g => g.exact), bounded = resolved.filter(g => !g.exact), unresolved = outstanding.filter(g => g.low === null);
+  const unreadable = resolved.filter(g => g.unreadable);
   const cmpDate = (a, b) => String(b.tranDate).localeCompare(String(a.tranDate));
   // With no PO resolved the amount is unknown, not zero: the bounds are null until a balance is read.
   const none = outstanding.length > 0 && !resolved.length;
@@ -182,6 +197,9 @@ export function poCommitments(poRows, { documents = new Map(), filters = {}, ven
     total: outstanding.length, resolvedCount: resolved.length,
     exact: none ? null : round2(sum(exactList, g => g.low)), low: none ? null : round2(sum(resolved, g => g.low)), high: none ? null : round2(sum(resolved, g => g.high)),
     exactCount: exactList.length, boundedCount: bounded.length, unresolved: unresolved.length,
+    // Bounded only because the PO document was unreadable (a subset of boundedCount), and the range all bounds add.
+    unreadableCount: unreadable.length, unreadable: unreadable.map(g => ({ id: g.id, tranId: g.tranId, error: g.readError, high: g.high })),
+    range: none ? null : round2(sum(resolved, g => g.high) - sum(resolved, g => g.low)),
     unresolvedLoading: unresolved.filter(g => g.basis === 'loading').length, unresolvedFailed: unresolved.filter(g => g.basis !== 'loading').length,
     unresolvedLineCad: round2(sum(unresolved, g => g.lineCad)),
     pendingApprovalCad: round2(sum(pendingApproval, g => g.lineCad))
@@ -189,35 +207,43 @@ export function poCommitments(poRows, { documents = new Map(), filters = {}, ven
 }
 
 /**
- * Data state of the outstanding commitment: loading, partial (some open POs unresolved: not counted, never zero),
- * unavailable (no balance could be read), zero (every open PO resolved to nothing unbilled) or complete.
+ * Data state of the outstanding commitment: Loading (no balance read yet), Partial (some open POs still loading or not
+ * countable: never zero), Error (no balance could be read), Complete (every open PO counted: exact, or bounded with
+ * the range shown; a zero is a complete zero).
  */
 export function commitmentStatus(c, { poLoaded = true } = {}) {
-  const loadingPos = c.unresolvedLoading ?? 0, failedPos = c.unresolvedFailed ?? 0;
+  const loadingPos = c.unresolvedLoading ?? 0, failedPos = c.unresolvedFailed ?? 0, unreadable = c.unreadableCount ?? 0;
   if (!poLoaded && !c.total) return dataStatus('loading', 'Loading open purchase-order lines…');
   if (!c.total) return poLoaded ? dataStatus('zero', 'No approved, open IT purchase orders in scope.') : dataStatus('loading', 'Loading open purchase-order lines…');
   if (!c.resolvedCount) {
     return loadingPos ? dataStatus('loading', `Loading unbilled balances: 0 of ${c.total} open POs read.`)
-      : dataStatus('unavailable', `The unbilled balances of ${c.total} open POs could not be read (middleware errors). Shown as N/A, not zero; retry the load.`);
+      : dataStatus('error', `None of the ${c.total} open POs could be counted (middleware errors, or no CAD equivalent on their lines). Shown as N/A, not zero; use Retry.`);
   }
-  if (c.unresolved) return dataStatus('partial', `${c.resolvedCount} of ${c.total} open POs read; ${[loadingPos ? `${loadingPos} loading` : null, failedPos ? `${failedPos} unreadable` : null].filter(Boolean).join(', ')}: not counted.`);
+  if (c.unresolved) return dataStatus('partial', `${c.resolvedCount} of ${c.total} open POs counted; ${[loadingPos ? `${loadingPos} still loading` : null, failedPos ? `${failedPos} not countable (no CAD equivalent on their lines)` : null].filter(Boolean).join(', ')}: not in the figure.`);
   if (!poLoaded) return dataStatus('partial', 'Purchase-order lines are still loading.');
-  if (c.boundedCount) return dataStatus('complete', `All ${c.total} open POs read; ${c.boundedCount} bounded (range shown).`);
-  if (c.low === 0) return dataStatus('zero', `All ${c.total} open POs read: nothing unbilled.`);
+  if (unreadable) {
+    const errors = [...new Set((c.unreadable ?? []).map(u => u.error))].join('; ');
+    return dataStatus('partial', `All ${c.total} open POs counted, but ${unreadable} PO document${unreadable === 1 ? '' : 's'} could not be read (${errors}): bounded between 0 and ${unreadable === 1 ? 'its' : 'their'} open IT lines. Total Forecast uses the upper bound.`);
+  }
+  if (c.boundedCount) return dataStatus('complete', `All ${c.total} open POs read; ${c.boundedCount} mixed and partly billed, so bounded: the upper bound is used (as in Total Forecast), the lower bound is shown beside it.`);
+  if (c.high === 0) return dataStatus('zero', `All ${c.total} open POs read: nothing unbilled.`);
   return dataStatus('complete', `All ${c.total} open POs read; every amount exact.`);
 }
-/** The commitment figure for display: a number, or Loading / N/A with the reason. Never zero for unresolved POs. */
+/**
+ * The commitment figure for display: the upper bound (the same figure Total Forecast adds to actuals), or Loading /
+ * N/A with the reason. Never zero for unresolved POs.
+ */
 export function commitmentValue(c, st = commitmentStatus(c)) {
   // While purchase orders are still loading the figure is unknown, even if the partial sum happens to be zero.
   if (st.state === 'loading') return loadingValue(st.text);
-  if (c.low === null || st.state === 'unavailable') return na(st.text, 'Retry the load; the middleware answered with errors.');
-  return c.low;
+  if (c.high === null || c.high === undefined || st.state === 'unavailable' || st.state === 'error') return na(st.text, 'Retry the documents; the middleware answered with errors.');
+  return c.high;
 }
-/** One display rule for the commitment wherever it appears: Loading…, N/A, a range, or the exact amount; partial is labelled. */
+/** One display rule for the commitment wherever it appears: Loading…, N/A, a low – high range, or the exact amount. */
 export function commitmentDisplay(c, format, st = commitmentStatus(c)) {
-  if (st.state === 'loading' || st.state === 'unavailable' || c.low === null || c.low === undefined) return { text: st.state === 'loading' ? 'Loading…' : NA_LABEL, value: null, status: st, drawable: false };
-  const text = (c.boundedCount && Math.abs(c.high - c.low) >= 0.01 ? `${format(c.low)} – ${format(c.high)}` : format(c.low)) + (st.state === 'partial' ? ' (partial)' : '');
-  return { text, value: c.low, status: st, drawable: true };
+  if (st.state === 'loading' || st.state === 'unavailable' || st.state === 'error' || c.low === null || c.low === undefined) return { text: st.state === 'loading' ? 'Loading…' : NA_LABEL, value: null, status: st, drawable: false };
+  const text = (Math.abs(c.high - c.low) >= 0.01 ? `${format(c.low)} – ${format(c.high)}` : format(c.high)) + (st.state === 'partial' && c.unresolved ? ' (partial)' : '');
+  return { text, value: c.high, low: c.low, high: c.high, status: st, drawable: true };
 }
 /** Data state of the bill settlement split (paid, unpaid, in process, overdue). */
 export function settlementStatus(p, value) {
@@ -391,9 +417,12 @@ export function documentsNeeded({ rows = [], priorRows = [], poRows = [], header
 /** Overview commitments KPI from the PO commitment model (replaces "pending receipt lines only"). */
 export function commitmentKpiText(c) {
   const parts = [`${c.exactCount + c.boundedCount} open IT PO${c.exactCount + c.boundedCount === 1 ? '' : 's'} with an unbilled balance`];
-  if (c.boundedCount) parts.push(`${c.boundedCount} mixed, partly billed: up to ${formatCad(c.high - c.low, { compact: true })} more`);
+  const mixed = c.boundedCount - (c.unreadableCount ?? 0);
+  if (mixed) parts.push(`${mixed} mixed, partly billed (bounded)`);
+  if (c.unreadableCount) parts.push(`${c.unreadableCount} unreadable after retries (bounded by open lines)`);
+  if (c.boundedCount && typeof c.range === 'number') parts.push(`upper bound shown; lower bound ${formatCad(c.range, { compact: true })} less`);
   if (c.unresolvedLoading) parts.push(`${c.unresolvedLoading} still loading`);
-  if (c.unresolvedFailed) parts.push(`${c.unresolvedFailed} unreadable (not counted)`);
+  if (c.unresolvedFailed) parts.push(`${c.unresolvedFailed} not countable (not in the figure)`);
   return parts.join(' · ');
 }
 /**
@@ -405,9 +434,9 @@ export function applyPayments(view, payments) {
   const c = payments.commitments;
   view.kpis = view.kpis.map(k => k.id !== 'commitments' ? k : {
     ...k, label: 'Outstanding PO Commitments', value: commitmentValue(c, payments.commitmentStatus), status: payments.commitmentStatus,
-    secondary: c.boundedCount && c.high !== null ? { label: 'Upper bound', value: c.high } : null,
+    secondary: c.range ? { label: 'Lower bound', value: c.low } : null,
     note: commitmentKpiText(c), partial: payments.commitmentStatus.state === 'partial',
-    formula: 'Σ unbilled amount of approved, open IT purchase orders (NetSuite amountunbilled), IT share in CAD. Billed amounts are already posted actuals, so nothing is counted twice. Where a PO mixes IT and other lines and is partly billed, the IT share is bounded; the lower bound is shown with the upper bound beneath.'
+    formula: 'Σ unbilled amount (NetSuite amountunbilled) of approved, open IT purchase orders, IT share in CAD at the PO’s own CAD rate. Billed amounts are posted actuals, so nothing is counted twice. Where the IT share can only be bounded (a PO mixing IT and other lines that is partly billed, or a PO whose document the middleware would not return), the upper bound is shown, the same figure Total Forecast adds to actuals, and the lower bound beneath it.'
   });
   const alerts = view.alerts.filter(a => a.rule !== 'partialPo');
   const keysOf = list => list.flatMap(i => i.rows.map(r => r.lineKey));
@@ -425,13 +454,17 @@ export function applyPayments(view, payments) {
     if (typeof pos.available === 'number' && pos.available < 0) alerts.push({ rule: 'overBudget', severity: 'critical', title: 'Total forecast exceeds the approved budget', detail: `Budget available ${formatCad(pos.available, { compact: true })}: actuals + hard commitments exceed the approved budget for the period.`, lineKeys: view.actualRows.map(r => r.lineKey) });
     else if (typeof pos.availablePct === 'number' && pos.availablePct < 0.1) alerts.push({ rule: 'overBudget', severity: 'warning', title: 'Less than 10% of the approved budget available', detail: `Budget available ${formatCad(pos.available, { compact: true })} (${Math.round(pos.availablePct * 1000) / 10}% of budget).`, lineKeys: view.actualRows.map(r => r.lineKey) });
   }
-  if (c.boundedCount) alerts.push({ rule: 'partialPo', severity: 'info', lineKeys: keysOf(c.outstanding.filter(g => g.low !== null && !g.exact)), title: `${c.boundedCount} open IT PO${c.boundedCount === 1 ? '' : 's'} bounded, not exact`, detail: `Mixed IT and non-IT lines, partly billed: outstanding IT share between ${formatCad(round2(c.low - c.exact), { compact: true })} and ${formatCad(round2(c.high - c.exact), { compact: true })}.` });
+  if (c.boundedCount) {
+    const why = [c.boundedCount - (c.unreadableCount ?? 0) ? `${c.boundedCount - (c.unreadableCount ?? 0)} mix IT and other lines and are partly billed` : null, c.unreadableCount ? `${c.unreadableCount} could not be read from the middleware after retries` : null].filter(Boolean).join('; ');
+    alerts.push({ rule: 'partialPo', severity: c.unreadableCount ? 'warning' : 'info', lineKeys: keysOf(c.outstanding.filter(g => g.low !== null && !g.exact)), title: `${c.boundedCount} open IT PO${c.boundedCount === 1 ? '' : 's'} bounded, not exact`,
+      detail: `${why}. Their outstanding IT share is between ${formatCad(round2(c.low - c.exact), { compact: true })} and ${formatCad(round2(c.high - c.exact), { compact: true })}; Hard Commitments and Total Forecast use the upper bound, ${formatCad(c.range, { compact: true })} above the lower bound.` });
+  }
   const order = { critical: 0, warning: 1, info: 2, ok: 3 };
   view.alerts = alerts.sort((a, b) => order[a.severity] - order[b.severity]);
   if (view.summary?.points) {
     const cs = payments.commitmentStatus;
-    const text = cs.state === 'loading' || cs.state === 'unavailable' ? `Outstanding PO commitments: ${cs.state === 'loading' ? 'loading' : NA_LABEL} (${cs.text})`
-      : `Outstanding PO commitments: ${c.boundedCount && formatCad(c.low, { compact: true }) !== formatCad(c.high, { compact: true }) ? `${formatCad(c.low, { compact: true })}–${formatCad(c.high, { compact: true })}` : c.boundedCount ? `about ${formatCad(c.low, { compact: true })} (bounded: ${formatCad(c.low)}–${formatCad(c.high)})` : formatCad(c.low, { compact: true })} unbilled on ${plural(c.resolvedCount, 'open IT PO')}${cs.state === 'partial' ? ` (partial: ${cs.text})` : ''}.`;
+    const text = cs.state === 'loading' || cs.state === 'unavailable' || cs.state === 'error' ? `Outstanding PO commitments: ${cs.state === 'loading' ? 'loading' : NA_LABEL} (${cs.text})`
+      : `Outstanding PO commitments: ${c.range ? `up to ${formatCad(c.high, { compact: true })} (lower bound ${formatCad(c.low, { compact: true })})` : formatCad(c.high, { compact: true })} unbilled on ${plural(c.resolvedCount, 'open IT PO')}${cs.state === 'partial' ? ` (partial: ${cs.text})` : ''}.`;
     view.summary = { ...view.summary, points: [...view.summary.points.slice(0, 3), text, ...view.summary.points.slice(3)] };
   }
   return view;
@@ -463,10 +496,12 @@ export function paymentKpis(p) {
       note: 'Part of unpaid: payments entered but not yet posted',
       formula: 'Σ IT amount × (amount paid by not-yet-posted payments ÷ bill total), capped at the unpaid balance. A subset of unpaid posted invoices, never an additional deduction.' },
     { id: 'commitments', label: 'Outstanding PO Commitments', icon: 'commit', value: commitmentValue(c, cs), status: cs, partial: cs.state === 'partial',
-      secondary: c.boundedCount && c.high !== null ? { label: 'Upper bound', value: c.high } : null, note: commitmentKpiText(c),
-      formula: 'Σ unbilled amount (NetSuite amountunbilled) of approved, open IT purchase orders, IT share in CAD at the PO’s own CAD rate. Billed amounts are posted actuals, so nothing is counted twice.' },
+      secondary: c.range ? { label: 'Lower bound', value: c.low } : null, note: commitmentKpiText(c),
+      formula: 'Σ unbilled amount (NetSuite amountunbilled) of approved, open IT purchase orders, IT share in CAD at the PO’s own CAD rate. Billed amounts are posted actuals, so nothing is counted twice. Where the IT share can only be bounded (a PO mixing IT and other lines that is partly billed, or a PO whose document the middleware would not return), the upper bound is shown, the same figure Total Forecast adds to actuals, and the lower bound beneath it.' },
     { id: 'totalForecast', label: 'Total Forecast', icon: 'trend', value: isNA(pos.totalForecast) && cs.state === 'loading' ? loadingValue('Hard commitments are loading.') : pos.totalForecast,
-      status: isNA(pos.totalForecast) ? (cs.state === 'loading' ? cs : dataStatus('unavailable', pos.totalForecast.reason)) : p.ledger.state === 'complete' && (cs.state === 'complete' || cs.state === 'zero') ? dataStatus('complete', 'Actuals + hard commitments.') : p.ledger.state !== 'complete' ? p.ledger : cs,
+      status: isNA(pos.totalForecast) ? (cs.state === 'loading' || cs.state === 'error' ? cs : dataStatus('unavailable', pos.totalForecast.reason))
+        : (p.ledger.state === 'complete' || p.ledger.state === 'zero') && (cs.state === 'complete' || cs.state === 'zero') ? dataStatus('complete', c.range ? 'Actuals + hard commitments at their upper bound (lower bound beneath).' : 'Actuals + hard commitments.')
+          : p.ledger.state !== 'complete' && p.ledger.state !== 'zero' ? p.ledger : cs,
       partial: p.ledger.state === 'partial' || cs.state === 'partial',
       secondary: typeof pos.totalForecastLow === 'number' && typeof pos.totalForecast === 'number' && pos.totalForecastLow !== pos.totalForecast ? { label: 'Lower bound', value: pos.totalForecastLow } : null,
       note: 'Actuals + hard commitments (no approved forecast source)',

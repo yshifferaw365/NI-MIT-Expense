@@ -47,16 +47,33 @@ export const BUDGET_NA = na('The middleware budget endpoint refuses the dashboar
 export const loadingValue = reason => Object.freeze({ na: true, loading: true, reason, needs: null });
 
 // ---------- data states ----------
-// Every KPI carries one of these, so loading, partial, unavailable, genuine zero and calculation errors are never confused.
+// Every figure carries one of five labels, so loading, partial, unavailable and failed data are never confused with
+// each other or with a genuine zero:
+//   Complete     every source record for the figure was read and reconciles (a zero is a complete zero);
+//   Partial      some records are in, others are still to come or excluded (counted, never treated as zero);
+//   Loading      nothing usable has arrived yet;
+//   Unavailable  the source does not provide it or the dashboard key is not authorised (N/A — Data Required);
+//   Error        a request failed after its retries, or a figure does not reconcile with its components.
 export const STATES = Object.freeze({
   loading: { label: 'Loading', tone: 'info' },
   partial: { label: 'Partial', tone: 'warning' },
-  unavailable: { label: 'Data required', tone: 'na' },
-  zero: { label: 'Zero · complete data', tone: 'ok' },
+  unavailable: { label: 'Unavailable', tone: 'na' },
+  zero: { label: 'Complete', tone: 'ok' },
   complete: { label: 'Complete', tone: 'ok' },
-  error: { label: 'Check calculation', tone: 'critical' }
+  error: { label: 'Error', tone: 'critical' }
 });
+export const STATE_LEGEND = Object.freeze([
+  ['complete', 'Every source record was read and reconciles; a zero here is a real zero.'],
+  ['partial', 'Some records are in, others are still loading or were excluded (counted, never treated as zero).'],
+  ['loading', 'Nothing usable has arrived yet.'],
+  ['unavailable', 'The middleware does not provide it, or the dashboard key is not authorised (N/A — Data Required).'],
+  ['error', 'A request failed after its retries, or the figure does not reconcile with its components.']
+]);
 export const dataStatus = (state, text) => Object.freeze({ state, text, ...STATES[state] });
+/** Data state of the live budget-source check: Unavailable when the key is not authorised or the source is absent, Error when the request failed. */
+export const budgetSourceState = b => (!b ? 'loading' : b.available ? 'complete' : [401, 403, 404].includes(b.httpStatus) ? 'unavailable' : 'error');
+/** Data state of the budget lines loaded for the view (GET /api/budget): Partial when some lines could not be read exactly. */
+export const budgetLoadState = b => (!b || b.state === 'loading' ? 'loading' : b.state === 'error' ? budgetSourceState({ available: false, httpStatus: b.httpStatus }) : b.complete ? 'complete' : 'partial');
 /** Status of the approved budget source from the live availability check. */
 export function budgetStatus(sources = {}) {
   const b = sources.budget;
@@ -79,6 +96,8 @@ export function ledgerStatus(view, { componentDifference = null } = {}) {
   if (!m.loadedMonths && !rowsIn.length) return dataStatus('loading', 'Loading ledger lines…');
   if (r.checkedChains && r.difference !== 0) return dataStatus('error', `Loaded lines differ from the middleware's reported totals by ${r.difference} line${Math.abs(r.difference) === 1 ? '' : 's'}.`);
   if (typeof componentDifference === 'number' && Math.abs(componentDifference) >= 0.01) return dataStatus('error', `Components differ from the total by ${formatCad(componentDifference)}.`);
+  // A load that stopped on a failed request (after its retries) is an error, not merely partial: the reason is shown.
+  if (!view.loadComplete && view.load?.error) return dataStatus('error', `Load stopped: ${view.load.error} ${m.loadedMonths} of ${m.months} months loaded; “Load more” retries the rest.`);
   if (!view.loadComplete) return dataStatus('partial', `${m.loadedMonths} of ${m.months} fiscal-year months loaded.`);
   const missing = view.actual?.missingCad ?? 0;
   if (missing) return dataStatus('partial', `All months loaded; ${missing} line${missing === 1 ? '' : 's'} without a CAD equivalent excluded (CAD impact N/A).`);

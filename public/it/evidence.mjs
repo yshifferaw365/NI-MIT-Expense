@@ -146,7 +146,7 @@ export function pendingEvidence({ rows, headers, today, postedCad = null, ageDay
  * Lines without a CAD equivalent: counts, original amounts by currency (never converted), affected GL accounts and
  * transactions, and a reconciliation of the scope. The CAD impact is unavailable (null), not zero.
  */
-export function missingCadEvidence(rows, scopeRows = rows, vendors = null) {
+export function missingCadEvidence(rows, scopeRows = rows, vendors = null, diagnosis = null) {
   const missing = rows.filter(r => itCad(r) === null);
   const byKey = (list, keyOf, amountOf) => {
     const m = new Map();
@@ -165,11 +165,99 @@ export function missingCadEvidence(rows, scopeRows = rows, vendors = null) {
     const amounts = byKey(list, r => r.baseCurrency ?? '—', r => r.amount);
     return { account: a, category: itAccount(list[0])?.category ?? '—', lines: list.length, transactions: new Set(list.map(r => String(r.transactionId))).size, amounts, rows: list };
   });
+  // Natural account × source (base) currency: where the gaps are and in which currency the amounts are held.
+  const byAccountCurrency = byKey(missing, r => `${r.accountNumber ?? '—'}|${r.baseCurrency ?? '—'}`, r => r.amount).map(e => {
+    const first = e.rows[0];
+    return { ...e, account: String(first.accountNumber ?? '—'), accountName: first.accountName ?? null, category: itAccount(first)?.category ?? '—', currency: first.baseCurrency ?? '—',
+      subsidiaries: [...new Set(e.rows.map(r => r.subsidiary ?? 'Unassigned'))].sort(), recordTypes: [...new Set(e.rows.map(r => r.recordType ?? 'other'))].sort() };
+  });
+  const bySubsidiary = byKey(missing, r => r.subsidiary ?? 'Unassigned', r => r.amount).map(e => ({ ...e, currency: e.rows[0].baseCurrency ?? '—' }));
+  const byRecordType = byKey(missing, r => r.recordType ?? 'other', r => r.amount);
   const withCad = scopeRows.filter(r => itCad(r) !== null);
   return {
     lines: missing.length, transactions: byTransaction(missing, vendors), transactionCount: new Set(missing.map(r => String(r.transactionId))).size,
-    byBaseCurrency, byTransactionCurrency, accounts, cadImpact: null, rows: missing,
+    byBaseCurrency, byTransactionCurrency, byAccountCurrency, bySubsidiary, byRecordType, accounts, cadImpact: null, rows: missing, diagnosis,
     reconciliation: { scopeLines: scopeRows.length, withCad: withCad.length, withoutCad: scopeRows.length - withCad.length,
       cadOfIncluded: round(withCad.reduce((s, r) => s + itCad(r), 0)) }
   };
 }
+
+/** Line numbers as compact ranges: [1,2,3,7] → "1–3, 7". */
+export function sequenceRanges(numbers) {
+  const sorted = [...new Set(numbers.filter(Number.isFinite))].sort((a, b) => a - b);
+  const out = [];
+  for (const n of sorted) { const last = out.at(-1); if (last && n === last[1] + 1) last[1] = n; else out.push([n, n]); }
+  return out.map(([a, b]) => (a === b ? String(a) : `${a}–${b}`)).join(', ');
+}
+
+export const MISSING_CAD_REMEDY = 'Ask the middleware owner to populate the CAD equivalent (cadAmount) on these posting lines from NetSuite, as it already does for the other lines of the same transactions, and to re-sync them. The dashboard applies no exchange rate of its own: until then the lines stay in their original currency and out of every CAD total (N/A, not zero).';
+
+/**
+ * Why posted lines lack a CAD equivalent, per transaction, from every GL line of those transactions (read-only
+ * GET /api/lines?transactionId=…). Counts and line numbers only; no amount is converted or estimated.
+ *   cad-on-other-lines    other posting lines of the same transaction carry a CAD equivalent, so the gap is on
+ *                         these lines only (a population gap in the feed, not a missing rate in NetSuite);
+ *   no-cad-on-transaction no posting line of the transaction has a CAD equivalent;
+ *   not-checked           the transaction's lines were not read (check not run, or the read failed).
+ * `pattern` is 'trailing' when every line without CAD comes after the last line with CAD.
+ */
+export function diagnoseMissingCad(missingRows, transactionLines = null, { headers = null, error = null, known = null } = {}) {
+  const groups = new Map();
+  for (const r of missingRows) {
+    const id = String(r.transactionId);
+    const g = groups.get(id) ?? { transactionId: id, tranId: r.tranId ?? null, tranDate: r.tranDate ?? null, recordType: r.recordType ?? null, subsidiary: r.subsidiary ?? null,
+      currency: r.baseCurrency ?? null, accounts: new Set(), inScope: 0 };
+    g.accounts.add(String(r.accountNumber ?? '—'));
+    g.inScope += 1;
+    groups.set(id, g);
+  }
+  const linesOf = new Map();
+  for (const l of transactionLines ?? []) {
+    if (l.glPosting === false || l.voided === true) continue;
+    const id = String(l.transactionId);
+    if (!groups.has(id)) continue;
+    (linesOf.get(id) ?? linesOf.set(id, []).get(id)).push(l);
+  }
+  const transactions = [...groups.values()].map(g => {
+    const lines = linesOf.get(g.transactionId);
+    const header = headers?.get?.(g.transactionId) ?? null;
+    const base = { ...g, accounts: [...g.accounts].sort(), headerRate: typeof header?.exchangeRate === 'number' ? true : header ? false : null };
+    const earlier = known?.get?.(g.transactionId);
+    if (earlier && !lines?.length) return { ...base, ...earlier };
+    if (!transactionLines || !lines?.length) return { ...base, classification: 'not-checked', postingLines: null, withCad: null, withoutCad: null, missingRanges: null, withCadRanges: null, pattern: null };
+    const has = lines.filter(l => itCad(l) !== null), lacks = lines.filter(l => itCad(l) === null);
+    const seqHas = has.map(l => l.lineSequence), seqLacks = lacks.map(l => l.lineSequence);
+    const trailing = has.length > 0 && lacks.length > 0 && seqHas.every(Number.isFinite) && seqLacks.every(Number.isFinite) && Math.min(...seqLacks) > Math.max(...seqHas);
+    return { ...base, classification: has.length ? 'cad-on-other-lines' : 'no-cad-on-transaction', postingLines: lines.length, withCad: has.length, withoutCad: lacks.length,
+      missingRanges: sequenceRanges(seqLacks), withCadRanges: sequenceRanges(seqHas), pattern: has.length ? (trailing ? 'trailing' : 'interleaved') : 'all' };
+  }).sort((a, b) => b.inScope - a.inScope || String(a.tranId).localeCompare(String(b.tranId)));
+  const count = c => transactions.filter(t => t.classification === c);
+  const lineCount = list => list.reduce((s, t) => s + t.inScope, 0);
+  const partial = count('cad-on-other-lines'), none = count('no-cad-on-transaction'), unchecked = count('not-checked');
+  return {
+    checked: Boolean(transactionLines) || transactions.some(t => t.classification !== 'not-checked'), error, transactions,
+    summary: { transactions: transactions.length, lines: lineCount(transactions),
+      cadOnOtherLines: { transactions: partial.length, lines: lineCount(partial), trailing: partial.filter(t => t.pattern === 'trailing').length },
+      noCad: { transactions: none.length, lines: lineCount(none) }, notChecked: { transactions: unchecked.length, lines: lineCount(unchecked) } },
+    remedy: MISSING_CAD_REMEDY
+  };
+}
+
+/** One sentence on the cause, for the KPI and alert text. */
+export function missingCadCause(diag) {
+  if (!diag?.checked) return 'Cause not checked yet: read the affected transactions in Data Health → Lines without a CAD equivalent.';
+  const s = diag.summary, parts = [];
+  if (s.cadOnOtherLines.transactions) parts.push(`${s.cadOnOtherLines.lines} line${s.cadOnOtherLines.lines === 1 ? '' : 's'} on ${s.cadOnOtherLines.transactions} transaction${s.cadOnOtherLines.transactions === 1 ? '' : 's'} where other lines of the same transaction have a CAD equivalent${s.cadOnOtherLines.trailing ? ` (${s.cadOnOtherLines.trailing} with the gap in a trailing block of lines)` : ''}`);
+  if (s.noCad.transactions) parts.push(`${s.noCad.lines} line${s.noCad.lines === 1 ? '' : 's'} on ${s.noCad.transactions} transaction${s.noCad.transactions === 1 ? '' : 's'} with no CAD equivalent on any line`);
+  if (s.notChecked.transactions) parts.push(`${s.notChecked.lines} line${s.notChecked.lines === 1 ? '' : 's'} not checked${diag.error ? ` (${diag.error})` : ''}`);
+  return parts.length ? `The middleware left cadAmount empty: ${parts.join('; ')}.` : 'No lines without a CAD equivalent.';
+}
+
+/** The line-level part of a diagnosis, by transaction id, kept between checks (counts and line numbers only). */
+export const diagnosisMemory = (diag, into = new Map()) => {
+  for (const t of diag.transactions) if (t.classification !== 'not-checked') {
+    const { transactionId, classification, postingLines, withCad, withoutCad, missingRanges, withCadRanges, pattern } = t;
+    into.set(transactionId, { classification, postingLines, withCad, withoutCad, missingRanges, withCadRanges, pattern });
+  }
+  return into;
+};

@@ -49,7 +49,9 @@ export function addDiscovery(dir, result) {
   }
   dir.months.set(result.month, {
     month: result.month, lines: result.lines, expected: result.expected, complete: result.complete, accounts: result.accounts.length,
-    withoutAccount: result.withoutAccount ?? null, cached: Boolean(result.cached), fetchedAt: result.fetchedAt, requests: result.requests ?? 0, byAccount
+    withoutAccount: result.withoutAccount ?? null, cached: Boolean(result.cached), fetchedAt: result.fetchedAt, requests: result.requests ?? 0, byAccount,
+    // Where the reading came from: read now, the server's cache, or this browser's store of completed months.
+    source: result.source ?? (result.cached ? 'server cache' : 'read'), stale: result.freshness === 'reread'
   });
   return added;
 }
@@ -137,3 +139,57 @@ export function buildScope(dir, root, { how = 'chosen', note = null } = {}) {
 
 /** What to remember in this browser: the root's name path and the ids under it (identifiers only, never amounts). */
 export const savedScope = scope => ({ root: scope.parent, ids: scope.accounts.map(a => a.id) });
+
+// ---------- reuse of completed discovery (browser storage; metadata only, never amounts) ----------
+// A month whose GL lines were read completely is kept in this browser as account ids, numbers, NetSuite names, types and
+// line counts, so the next visit can apply the remembered scope at once and load the executive KPIs without waiting
+// for discovery. The current and previous months are always read again (in the background); other months of the
+// current year are reused for 7 days, months of ended years for 30 days. Refresh reads everything again.
+export const DISCOVERY_STORE_VERSION = 1;
+const MAX_STORED_MONTHS = 36;
+const DAY_MS = 86_400_000;
+const monthIndex = month => Number(month.slice(0, 4)) * 12 + Number(month.slice(5, 7)) - 1;
+
+/** The directory's completely read months in storable form (no amounts: ids, numbers, names, types, line counts). */
+export function storableDiscovery(dir, { savedAt = new Date().toISOString() } = {}) {
+  const months = [...dir.months.values()].filter(m => m.complete && m.byAccount).sort((a, b) => b.month.localeCompare(a.month)).slice(0, MAX_STORED_MONTHS);
+  const ids = new Set(months.flatMap(m => [...m.byAccount.keys()]));
+  const accounts = {};
+  for (const id of ids) { const a = dir.accounts.get(id); if (a) accounts[id] = [a.number ?? null, a.name ?? null, a.type ?? null]; }
+  return {
+    v: DISCOVERY_STORE_VERSION, savedAt, accounts,
+    months: Object.fromEntries(months.map(m => [m.month, { lines: m.lines ?? null, expected: m.expected ?? null, withoutAccount: m.withoutAccount ?? null, fetchedAt: m.fetchedAt ?? null, a: [...m.byAccount.entries()] }]))
+  };
+}
+
+/**
+ * Whether a stored month can be reused as it is ('reuse') or must be read again ('reread', still used meanwhile).
+ * fetchedAt is when its GL lines were read. startMonth is the first month of the year basis.
+ */
+export function discoveryFreshness(month, fetchedAt, today, startMonth = 4) {
+  const t = monthIndex(today.slice(0, 7)), m = monthIndex(month);
+  if (m >= t - 1) return 'reread'; // the current and previous months can still receive postings
+  const age = fetchedAt ? (Date.parse(today + 'T23:59:59Z') - Date.parse(fetchedAt)) / DAY_MS : Infinity;
+  const [ty, tm] = today.split('-').map(Number);
+  const yearStart = monthIndex(`${tm >= startMonth ? ty : ty - 1}-${String(startMonth).padStart(2, '0')}`);
+  const maxAge = m >= yearStart ? 7 : 30;
+  return Number.isFinite(age) && age >= 0 && age <= maxAge ? 'reuse' : 'reread';
+}
+
+/** Stored months as /api/accounts results (source 'browser'), each with its freshness. Invalid entries are skipped. */
+export function restoreDiscovery(stored, { today, startMonth = 4 } = {}) {
+  if (!stored || stored.v !== DISCOVERY_STORE_VERSION || typeof stored.months !== 'object' || typeof stored.accounts !== 'object') return [];
+  const out = [];
+  for (const [month, m] of Object.entries(stored.months)) {
+    if (!/^\d{4}-(0[1-9]|1[0-2])$/.test(month) || !Array.isArray(m?.a)) continue;
+    const accounts = [];
+    for (const [id, lines] of m.a) {
+      const meta = stored.accounts[id];
+      if (!/^\d{1,12}$/.test(String(id)) || !Array.isArray(meta)) continue;
+      accounts.push({ id: String(id), number: meta[0] ?? null, name: meta[1] ?? null, type: meta[2] ?? null, lines: Number.isFinite(lines) ? lines : 0 });
+    }
+    out.push({ month, accounts, lines: m.lines ?? null, expected: m.expected ?? null, withoutAccount: m.withoutAccount ?? null, complete: true, fetchedAt: m.fetchedAt ?? null,
+      cached: true, source: 'browser', freshness: discoveryFreshness(month, m.fetchedAt, today, startMonth), requests: 0 });
+  }
+  return out.sort((a, b) => b.month.localeCompare(a.month));
+}

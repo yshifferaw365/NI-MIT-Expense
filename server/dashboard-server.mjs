@@ -9,7 +9,9 @@ import { LINES_PATH, MiddlewareError, middlewareGet, readMiddlewareConfig } from
 import { MONTH_PATTERN, createDiscovery, isoToday } from './account-discovery.mjs';
 import { BUDGET_LINES_PATH, BUDGET_SCOPE, normalizeBudgetLines } from '../lib/budget-source.mjs';
 
-const PAGE_LIMITS = new Set([10, 25, 50, 100, 250, 500]); // per middleware request; the browser pages with `cursor`
+// Per middleware request; the browser pages with `cursor`. 1000 is the middleware's own maximum (larger values are capped
+// to it), so a closed month is read in half the requests of 500-line pages.
+const PAGE_LIMITS = new Set([10, 25, 50, 100, 250, 500, 1000]);
 const DEFAULT_PAGE_LIMIT = 100;
 const RECORD_TYPE_PATTERN = /^[a-z]{1,40}$/; // NetSuite record types, e.g. vendorbill
 const DATE_PATTERN = /^\d{4}-\d{2}-\d{2}$/;
@@ -75,10 +77,12 @@ export function parseLinesQuery(searchParams) {
 
 // Settlement and commitment fields of up to 20 documents (one middleware GET /api/v1/transactions/:id each).
 const DOCUMENT_LIST_PATTERN = /^\d{1,12}(,\d{1,12}){0,19}$/;
-const DOCUMENT_CONCURRENCY = 3;
-// The middleware answers 502/503/504 intermittently under load: such per-document failures are retried with backoff.
+// Two at a time: three concurrent document reads next to the line pages drew repeated HTTP 502s from the middleware.
+const DOCUMENT_CONCURRENCY = 2;
+// The middleware answers 502/503/504 intermittently under load: such per-document failures are retried with a longer
+// backoff (the same document often succeeds a few seconds later). The browser asks again later for any still failing.
 const TRANSIENT_CODES = new Set(['HTTP_502', 'HTTP_503', 'HTTP_504', 'NETWORK_TIMEOUT', 'NETWORK_FAILURE', 'NETWORK_CONNECT']);
-const DOCUMENT_RETRY_DELAYS_MS = [400, 1200];
+const DOCUMENT_RETRY_DELAYS_MS = [1000, 3000, 6000];
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 async function getDocumentWithRetry(config, id, fetchFn) {
   for (let attempt = 0; ; attempt += 1) {
@@ -86,7 +90,7 @@ async function getDocumentWithRetry(config, id, fetchFn) {
       return await middlewareGet(config, `${TRANSACTIONS_PATH}/${id}`, {}, fetchFn);
     } catch (error) {
       const transient = error instanceof MiddlewareError && TRANSIENT_CODES.has(error.code);
-      if (!transient || attempt >= DOCUMENT_RETRY_DELAYS_MS.length) throw error;
+      if (!transient || attempt >= DOCUMENT_RETRY_DELAYS_MS.length) { if (error && typeof error === 'object') error.attempts = attempt + 1; throw error; }
       await sleep(DOCUMENT_RETRY_DELAYS_MS[attempt]);
     }
   }
@@ -344,6 +348,7 @@ export function createDashboardHandler(env, { fetchFn = fetch, readStatic = file
   const expectedTokenDigest = digest(token);
   const discovery = createDiscovery();
   const budgetCache = new Map(); // from|to → { at, result }: budget lines (normalized), 10 minutes; failures are not kept
+  let sourcesCache = null; const SOURCES_TTL_MS = 10 * 60 * 1000; // availability statuses only
 
   return async function handle(req, res) {
     if (req.method !== 'GET') return send(res, 405, { error: 'Read-only: only GET is allowed.' }, { Allow: 'GET' });
@@ -368,8 +373,12 @@ export function createDashboardHandler(env, { fetchFn = fetch, readStatic = file
       });
     }
     if (url.pathname === '/api/sources') {
-      const [budget, naturalAccounts] = await Promise.all([checkSource(config, BUDGET_PATH, fetchFn), checkSource(config, NATURAL_ACCOUNTS_PATH, fetchFn, 'account read')]);
-      return send(res, 200, { budget, naturalAccounts });
+      // Availability checks only (HTTP status, no records): kept 10 minutes so reconnecting does not ask again.
+      if (!sourcesCache || Date.now() - sourcesCache.at > SOURCES_TTL_MS || url.searchParams.get('refresh') === '1') {
+        const [budget, naturalAccounts] = await Promise.all([checkSource(config, BUDGET_PATH, fetchFn), checkSource(config, NATURAL_ACCOUNTS_PATH, fetchFn, 'account read')]);
+        sourcesCache = { at: Date.now(), body: { budget, naturalAccounts } };
+      }
+      return send(res, 200, sourcesCache.body);
     }
     // Natural accounts with GL lines in one month: id, number, name path, type and line counts. Never amounts.
     if (url.pathname === '/api/accounts') {
@@ -447,7 +456,7 @@ export function createDashboardHandler(env, { fetchFn = fetch, readStatic = file
             if (!result.payload?.data || typeof result.payload.data !== 'object') { rows.push({ transactionId: id, error: 'Unexpected middleware response shape.' }); continue; }
             rows.push(toDocument(result.payload.data));
           } catch (error) {
-            rows.push({ transactionId: id, error: error instanceof MiddlewareError ? error.code : 'Request failed', httpStatus: error?.httpStatus ?? null });
+            rows.push({ transactionId: id, error: error instanceof MiddlewareError ? error.code : 'Request failed', httpStatus: error?.httpStatus ?? null, attempts: error?.attempts ?? 1 });
           }
         }
       };

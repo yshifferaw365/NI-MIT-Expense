@@ -5,7 +5,7 @@
 // Natural accounts are discovered from the GL (/api/accounts: identifiers, names, types and line counts only); the
 // scope is the accounts under the NetSuite parent chosen here. No account, name or amount is written in the code.
 import { DATA_START, EMPTY_SCOPE, FISCAL, IT_MAPPING, YEAR_BASES, setItScope, setYearBasis } from './mapping.mjs';
-import { addDiscovery, buildScope, emptyDirectory, resolveRoot, savedScope, scopeCandidates } from './scope.mjs';
+import { addDiscovery, buildScope, emptyDirectory, resolveRoot, restoreDiscovery, savedScope, scopeCandidates, storableDiscovery } from './scope.mjs';
 import {
   BUDGET_NA, FORECAST_NA, NA_LABEL, STAGES, buildItView, itCad, fiscalYearOf, fyLabel, isItActual, isNA, itAccount,
   itAccountIds, itAccounts, currentMapping, loadPlan, periodOptions, stageOf, vendorOf, formatDate, fiscalMonths, fiscalRange, monthLabel, na
@@ -13,6 +13,7 @@ import {
 import { budgetFor, budgetOfAccounts } from './budget.mjs';
 import { RENDERERS, planningTotal } from './views.mjs';
 import { applyPayments, documentsNeeded, paymentPosition, reconcileYear } from './payments.mjs';
+import { diagnoseMissingCad, diagnosisMemory } from './evidence.mjs';
 import { indexTransactions, readableLines, recordLabel } from './drill.mjs';
 import { closeReport, isReportOpen, openReport } from './report.mjs';
 import { dateTime, downloadCsv, el, hideTip, icon, num } from './ui.mjs';
@@ -24,10 +25,12 @@ try { setYearBasis(localStorage.getItem(BASIS_KEY) ?? 'fiscal'); } catch { /* st
 const currentFy = () => fiscalYearOf(TODAY); // of the active year basis
 const CONCURRENCY = 2;            // the middleware returns intermittent 502s under heavier load
 const MAX_LINES = 150_000;        // per load (both fiscal years); “Load more” resumes
-const PAGE_SIZE = '500';          // lines per request: the middleware answers 500-line pages as fast as 100-line ones
+const PAGE_SIZE = '1000';         // lines per request: the middleware's maximum page, answered about as fast as 100 lines
 const RETRIES = 3;                // for 502/503/504 and network errors
 const ID_CHUNK = 50;               // natural-account ids per request (server limit)
 const SCOPE_KEY = 'ni-mit-it-scope'; // the chosen NetSuite parent and the ids under it: identifiers only, never amounts
+// Completed discovery months (account ids, numbers, NetSuite names, types, line counts; never amounts), reused next visit.
+const DISCOVERY_KEY = 'ni-mit-it-discovery';
 const chunked = (list, n) => Array.from({ length: Math.ceil(list.length / n) }, (_, i) => list.slice(i * n, i * n + n));
 const monthShift = (month, k) => { const [y, m] = month.split('-').map(Number); const d = new Date(Date.UTC(y, m - 1 + k, 1)); return d.toISOString().slice(0, 7); };
 // Five sidebar sections; each holds one or more views (URL hash = view, so earlier links and saved views still open).
@@ -57,6 +60,10 @@ const state = {
   documents: new Map(), docPending: new Map(), docRetries: new Map(), docLoad: { requested: 0, loaded: 0, failed: 0, retried: 0, busy: 0 },
   chunks: { current: [], prior: [] }, po: null, pendingIds: new Set(), vendorLoad: { requested: 0, resolved: 0, done: false },
   requests: 0, retries: 0, failures: 0, firstFetchedAt: null, lastFetchedAt: null,
+  // When the load started and when the executive KPIs' sources (current year, POs, their headers and documents) were in.
+  loadStartedAt: null, kpiReadyAt: null, docAttempts: new Map(),
+  // Diagnosis of lines without a CAD equivalent: the other lines of the same transactions (counts only), on request.
+  cadDiagnosis: null,
   generation: 0, loading: false, error: null,
   explorer: { search: '', stage: 'all', sort: 'tranDate', dir: 'desc', page: 0, pageSize: 50, lineKeys: null, lineKeysLabel: '' },
   alertFilter: 'all', panelModes: new Map(),
@@ -142,7 +149,11 @@ function yearList() {
   for (let fy = currentFy(); fy >= fiscalYearOf(DATA_START); fy -= 1) out.push({ fy, from: fiscalMonths(fy)[0] + '-01', to: null, lines: null, verified: false });
   return out;
 }
-/** Each listed year's GL line count, one request at a time, newest first, while no lines are loading. Errors are kept per year. */
+/**
+ * Each listed year's GL line count, one request at a time, newest first, while no lines are loading. Errors are kept
+ * per year. On request only (Data Health → Years): a count is informational, and a large year takes the middleware
+ * most of a minute, so it is not read on every visit.
+ */
 async function countYears(run, { retry = false } = {}) {
   for (const y of yearList().filter(x => x.verified)) {
     const key = yearKey(y.fy), known = state.yearCounts.get(key);
@@ -176,6 +187,7 @@ async function discoverAccounts(months, { refresh = false } = {}) {
       const result = await getJson('/api/accounts', refresh ? { month, refresh: '1' } : { month });
       noteRequest(result);
       addDiscovery(state.directory, result);
+      if (result.complete) persistDiscovery();
       state.discovery.incomplete = [...state.directory.months.values()].filter(m => !m.complete).map(m => monthLabel(m.month));
     }
   } catch (error) {
@@ -188,6 +200,24 @@ async function discoverAccounts(months, { refresh = false } = {}) {
   }
 }
 const rememberedScope = () => { try { return JSON.parse(localStorage.getItem(SCOPE_KEY) ?? 'null'); } catch { return null; } };
+/** Keeps the completely read months in this browser (metadata only), so the next visit need not wait for discovery. */
+function persistDiscovery() {
+  try { localStorage.setItem(DISCOVERY_KEY, JSON.stringify(storableDiscovery(state.directory))); } catch { /* storage unavailable or full: read again next time */ }
+}
+/**
+ * Fills the directory from the months stored by an earlier visit. Months still fresh are reused as they are; the
+ * current and previous months and older readings are used meanwhile and read again in the background (stale).
+ * Returns the number of months restored.
+ */
+function hydrateDiscovery() {
+  let stored = null;
+  try { stored = JSON.parse(localStorage.getItem(DISCOVERY_KEY) ?? 'null'); } catch { stored = null; }
+  const months = restoreDiscovery(stored, { today: TODAY, startMonth: FISCAL.startMonth }).filter(m => !state.directory.months.get(m.month)?.complete);
+  for (const m of months) addDiscovery(state.directory, m);
+  state.discovery.restored = { months: months.length, reused: months.filter(m => m.freshness === 'reuse').length, savedAt: stored?.savedAt ?? null };
+  return months.length;
+}
+const staleMonths = () => [...state.directory.months.values()].filter(m => m.stale).map(m => m.month);
 /**
  * Sets the scope: the given NetSuite parent, or the remembered one (followed after a rename or move), or the
  * server default. Without any, the scope stays empty and the dashboard asks for the parent. Returns true when set.
@@ -227,28 +257,22 @@ async function whileLoading(run) {
   return run === discoveryRun && state.connected;
 }
 /**
- * In the background, one request at a time and never while lines load: the selected year's months not read yet
- * (newest first; a past year's months are cached by the server for days, so they are read once), then each listed
- * year's line count.
+ * In the background, one request at a time and never while lines load (so the executive KPIs are never held up):
+ * first the months restored from this browser that must be read again (the current and previous months, and older
+ * readings past their reuse period), then the selected year's months not read yet, newest first. Months already read
+ * completely, in this session, by the server's cache or within their reuse period in this browser, are not read
+ * again. Year line counts are read on request only (Data Health → Years).
  */
 async function discoverRemaining() {
   const run = ++discoveryRun;
-  const readMonths = async () => {
-    const months = fyMonthsToDate(state.fy).filter(m => !state.directory.months.get(m)?.complete).reverse();
-    for (const month of months) {
-      if (!(await whileLoading(run))) return false;
-      try { await discoverAccounts([month]); } catch { return true; }
-      if (run !== discoveryRun) return false;
-      extendScope();
-    }
-    return true;
-  };
-  // The current year's months first (the scope in use now); a past year's months, which can take many requests,
-  // after the year counts.
-  const current = state.fy === currentFy();
-  if (current && !(await readMonths())) return;
-  await countYears(run);
-  if (!current && run === discoveryRun) await readMonths();
+  const months = [...new Set([...staleMonths().sort().reverse(), ...fyMonthsToDate(state.fy).filter(m => !state.directory.months.get(m)?.complete).reverse()])];
+  for (const month of months) {
+    if (!(await whileLoading(run))) return;
+    if (state.directory.months.get(month)?.complete && !state.directory.months.get(month)?.stale) continue;
+    try { await discoverAccounts([month]); } catch { return; }
+    if (run !== discoveryRun) return;
+    if (IT_MAPPING.parent) extendScope(); else if (applyScope()) { void load({ resume: false }); }
+  }
 }
 /** Coverage of the reporting year by the account discovery: which of its months were read completely. */
 function coverageOf() {
@@ -278,7 +302,8 @@ function renderDiscovery() {
 async function loadBudget({ refresh = false } = {}) {
   const { from, to } = fiscalRange(state.fy);
   const key = from + '|' + to;
-  if (!refresh && state.budget?.key === key && state.budget.state !== 'error') return;
+  // A refusal for missing authorisation (403) is not asked again until Refresh; other errors are retried.
+  if (!refresh && state.budget?.key === key && (state.budget.state !== 'error' || state.budget.httpStatus === 403)) return;
   state.budget = { key, state: 'loading', fromDate: from, toDate: to };
   try {
     const r = await getJson('/api/budget', refresh ? { fromDate: from, toDate: to, refresh: '1' } : { fromDate: from, toDate: to });
@@ -321,6 +346,7 @@ function resetData() {
   state.vendors = new Map(); state.pendingIds = new Set(); state.vendorLoad = { requested: 0, resolved: 0, done: false };
   state.documents = new Map(); state.docPending = new Map(); state.docRetries = new Map(); state.docLoad = { requested: 0, loaded: 0, failed: 0, retried: 0, busy: 0 };
   state.requests = 0; state.retries = 0; state.failures = 0; state.firstFetchedAt = null; state.lastFetchedAt = null;
+  state.loadStartedAt = Date.now(); state.kpiReadyAt = null; state.priorStarted = false; state.docAttempts = new Map(); state.cadDiagnosis = null;
   state.explorer.page = 0;
   transactionCache.clear();
   drillCache = null;
@@ -336,6 +362,18 @@ function resetData() {
 }
 // Newest months of the selected year first, then open purchase orders, then the prior year for comparison.
 const chainOrder = () => [...state.chunks.current, state.po, ...(state.poExtra ?? []), ...state.chunks.prior].filter(Boolean);
+// What the executive KPIs need: the selected year's lines and the purchase-order lines (with their headers and the
+// open POs' documents). The prior year is for comparisons and is read after them.
+const kpiChains = () => [...state.chunks.current, state.po, ...(state.poExtra ?? [])].filter(Boolean);
+/** True once the KPI sources are in: every KPI chain done, no header pending and no open-PO document outstanding. */
+function kpiSourcesIn() {
+  if (kpiChains().some(c => !c.done)) return false;
+  // Headers of the selected year's lines and the POs only (prior-year headers are for comparisons).
+  const waiting = id => state.pendingIds.has(id) || (state.vendors.has(id) && state.vendors.get(id) === null);
+  if ([...state.rows, ...state.poRows].some(r => waiting(String(r.transactionId)))) return false;
+  const poIds = new Set(state.poRows.map(r => String(r.transactionId)));
+  return !documentsNeeded({ rows: state.rows, priorRows: [], poRows: state.poRows, headers: state.vendors, documents: state.documents }).some(id => poIds.has(id) || state.docPending.has(id));
+}
 const loadedLines = () => state.rows.length + state.priorRows.length + state.poRows.length;
 const VENDOR_TYPES = /^(vendorbill|vendorcredit|purchaseorder)$/;
 // Journal headers carry the stated purpose (memo) and the reversal flag used by the drill-down reports.
@@ -381,14 +419,18 @@ async function vendorJob(ids) {
   }
 }
 
-// Settlement fields: open (not paid-in-full) posted bills and approved open POs, 10 documents per request.
+// Settlement fields: approved open POs first (the hard commitments behind the executive KPIs), then open posted bills
+// of the selected year, then those of the prior year; 10 documents per request.
 const DOC_BATCH = 10;
 function documentIds() {
+  const poIds = new Set(state.poRows.map(r => String(r.transactionId)));
+  const current = new Set(state.rows.map(r => String(r.transactionId)));
+  const rank = id => (poIds.has(id) ? 0 : current.has(id) ? 1 : 2) * 10 + (state.docRetries.get(id) ?? 0);
   return documentsNeeded({ rows: state.rows, priorRows: state.priorRows, poRows: state.poRows, headers: state.vendors, documents: state.documents })
     .filter(id => !state.docPending.has(id))
-    .sort((a, b) => (state.docRetries.get(a) ?? 0) - (state.docRetries.get(b) ?? 0));
+    .sort((a, b) => rank(a) - rank(b));
 }
-const DOC_RETRIES = 2;
+const DOC_RETRIES = 1; // the server already retried each document three times with backoff
 const TRANSIENT_DOC_ERRORS = /^(HTTP_50[234]|NETWORK_(TIMEOUT|FAILURE|CONNECT))$/;
 function documentJob(ids) {
   const job = runDocumentJob(ids);
@@ -406,6 +448,10 @@ async function runDocumentJob(ids) {
     const byId = new Map((result.rows ?? []).map(d => [String(d.transactionId), d]));
     for (const id of ids) {
       const doc = byId.get(id) ?? { transactionId: id, error: 'Not returned' };
+      // Attempts across every request for this document (the server retries each one), shown with a lasting error.
+      const attempts = (state.docAttempts.get(id) ?? 0) + (doc.error ? (doc.attempts ?? 1) : 1);
+      state.docAttempts.set(id, attempts);
+      if (doc.error) doc.attempts = attempts;
       // A transient middleware failure (already retried by the server) is asked again later, at most twice.
       const tries = (state.docRetries.get(id) ?? 0) + 1;
       if (TRANSIENT_DOC_ERRORS.test(doc.error ?? '') && tries <= DOC_RETRIES) { state.docRetries.set(id, tries); state.docLoad.retried += 1; continue; }
@@ -452,10 +498,20 @@ async function load({ resume }) {
   for (const [id, header] of state.vendors) if (header === null) { state.vendors.delete(id); state.pendingIds.add(id); }
   updateProgress();
 
+  // Order: the KPI chains; then their headers and the open POs' documents (hard commitments); then the prior year for
+  // comparisons; then any remaining headers and bill documents. The KPIs therefore never wait for the prior year.
   const nextJob = () => {
     if (state.pendingIds.size >= 100) return { type: 'vendors', ids: takeIds() };
-    const c = loadedLines() < cap ? chainOrder().find(x => !x.done && !x.busy) : null;
-    if (c) return { type: 'page', chain: c };
+    const room = loadedLines() < cap;
+    const k = room ? kpiChains().find(x => !x.done && !x.busy) : null;
+    if (k) return { type: 'page', chain: k };
+    const kpiBusy = kpiChains().some(x => x.busy);
+    // The KPI rows' headers are flushed once, before the prior year starts; after that headers go in batches of 100
+    // (or when no chain is busy), so prior-year pages do not each trigger a small header request.
+    if (state.pendingIds.size && !kpiBusy && !state.priorStarted) return { type: 'vendors', ids: takeIds() };
+    if (!state.docLoad.busy && !kpiBusy) { const ids = documentIds().slice(0, DOC_BATCH); if (ids.length) return { type: 'documents', ids }; }
+    const p = room ? state.chunks.prior.find(x => !x.done && !x.busy) : null;
+    if (p) { state.priorStarted = true; return { type: 'page', chain: p }; }
     if (state.pendingIds.size && !chainOrder().some(x => x.busy)) return { type: 'vendors', ids: takeIds() };
     if (!state.docLoad.busy && !state.pendingIds.size) { const ids = documentIds().slice(0, DOC_BATCH); if (ids.length) return { type: 'documents', ids }; }
     return null;
@@ -489,12 +545,14 @@ async function load({ resume }) {
         if (job.type === 'vendors') for (const id of job.ids) if (state.vendors.get(id) === null) { state.vendors.delete(id); state.pendingIds.add(id); }
         return;
       }
+      if (!state.kpiReadyAt && kpiSourcesIn()) state.kpiReadyAt = Date.now();
       updateProgress();
       scheduleRender();
     }
   }
   await Promise.all(Array.from({ length: CONCURRENCY }, worker));
   if (generation !== state.generation) return;
+  if (!state.kpiReadyAt && kpiSourcesIn()) state.kpiReadyAt = Date.now();
 
   state.loading = false;
   document.body.classList.remove('is-loading');
@@ -506,7 +564,32 @@ async function load({ resume }) {
   render();
   if (state.error) setStatus(state.error.message + (loadedLines() ? ' Lines already loaded are shown; “Load more” retries the rest.' : ''), true);
   else if (incomplete) setStatus(`Loaded ${num(loadedLines())} lines (up to ${num(MAX_LINES)} per load). Figures are partial: use “Load more”.`, true);
-  else setStatus(`Live middleware data loaded: ${num(state.rows.length)} lines on the ${num(itAccountIds().length)} natural accounts in scope for ${fyLabel(state.fy)}, ${num(state.priorRows.length)} for the prior year, ${num(state.poRows.length)} purchase-order lines and settlement fields of ${num(state.docLoad.loaded)} open documents${state.docLoad.failed ? ` (${num(state.docLoad.failed)} unavailable)` : ''}${state.cachedChains ? `; ${num(state.cachedChains)} closed month chain(s) reused from this session, not read again` : ''}.`);
+  else setStatus(`Live middleware data loaded: ${num(state.rows.length)} lines on the ${num(itAccountIds().length)} natural accounts in scope for ${fyLabel(state.fy)}, ${num(state.priorRows.length)} for the prior year, ${num(state.poRows.length)} purchase-order lines and settlement fields of ${num(state.docLoad.loaded)} open documents${state.docLoad.failed ? ` (${num(state.docLoad.failed)} unavailable)` : ''}${state.cachedChains ? `; ${num(state.cachedChains)} closed month chain(s) reused from this session, not read again` : ''}${kpiTiming()}.`);
+  // Documents that still failed (e.g. HTTP 502 after the server's retries) are asked once more, one at a time, after a pause.
+  if (!state.error && [...state.documents.values()].some(d => d.error)) void retryFailedDocuments({ auto: true, generation });
+}
+const kpiTiming = () => (state.kpiReadyAt && state.loadStartedAt ? `; executive KPI sources in after ${Math.max(1, Math.round((state.kpiReadyAt - state.loadStartedAt) / 1000))} s` : '');
+/**
+ * Asks the middleware again (read-only GET), one document per request, for documents whose settlement or unbilled
+ * fields could not be read. Automatically once after a load (after a pause, so the middleware is not under load), and
+ * on request (Retry). A document that still fails keeps its error and attempt count.
+ */
+async function retryFailedDocuments({ auto = false, generation = state.generation, onProgress = () => {} } = {}) {
+  if (auto) await sleep(4000);
+  if (generation !== state.generation || state.loading) return 0;
+  const failed = [...state.documents.values()].filter(d => d.error).map(d => String(d.transactionId));
+  for (const [i, id] of failed.entries()) {
+    if (generation !== state.generation) return i;
+    state.documents.delete(id);
+    state.docRetries.set(id, DOC_RETRIES); // this pass is the last: a failure is kept with its error, not queued again
+    state.docLoad.failed = Math.max(0, state.docLoad.failed - 1);
+    await documentJob([id]);
+    onProgress(i + 1, failed.length);
+    render();
+  }
+  const still = [...state.documents.values()].filter(d => d.error).length;
+  if (failed.length) setStatus(still ? `${num(still)} of ${num(failed.length)} document(s) still unreadable after another attempt (shown with the middleware error; open POs among them are bounded by their open lines).` : `All ${num(failed.length)} previously unreadable document(s) read on another attempt.`, Boolean(still));
+  return failed.length;
 }
 
 function updateProgress() {
@@ -519,7 +602,7 @@ function updateProgress() {
 }
 function renderSource() {
   $('source').textContent = state.requests
-    ? `Source: ${num(state.requests)} read-only GET requests via this server (${num(state.retries)} retried) · last response ${dateTime(state.lastFetchedAt)} · held in this browser tab only, nothing stored.`
+    ? `Source: ${num(state.requests)} read-only GET requests via this server (${num(state.retries)} retried) · last response ${dateTime(state.lastFetchedAt)} · financial records held in this browser tab only (the browser keeps only natural-account discovery: account names and line counts per month).`
     : '';
 }
 function setStatus(text, warn = false) {
@@ -535,6 +618,46 @@ function scheduleRender() {
 }
 
 /** All GL lines of one transaction (every account, paged) and its header. Cached for the session. */
+/**
+ * Data Health → Lines without a CAD equivalent: reads every GL line of the affected transactions (read-only GET,
+ * up to 100 transactions a request, 1,000-line pages) and keeps only counts and line numbers per transaction, so the
+ * cause can be shown (CAD present on other lines of the same transaction, or on none). Nothing is converted.
+ */
+async function checkMissingCad(onProgress = () => {}) {
+  if (state.cadDiagnosis?.busy) return;
+  const missing = (view?.actualRows ?? []).filter(r => itCad(r) === null);
+  const ids = [...new Set(missing.map(r => String(r.transactionId)))].filter(id => /^\d{1,12}$/.test(id));
+  const known = state.cadDiagnosis?.known ?? new Map();
+  state.cadDiagnosis = { busy: true, known, requests: 0, checkedAt: state.cadDiagnosis?.checkedAt ?? null, error: null };
+  render();
+  const lines = [];
+  let error = null;
+  try {
+    for (let i = 0; i < ids.length; i += 100) {
+      const chunk = ids.slice(i, i + 100).join(',');
+      let cursor = null, pages = 0;
+      do {
+        const params = { limit: PAGE_SIZE, transactionId: chunk };
+        if (cursor) params.cursor = cursor;
+        const page = await getJson('/api/lines', params);
+        noteRequest(page.source);
+        state.cadDiagnosis.requests += 1;
+        if (!Array.isArray(page.rows)) throw new Error('Invalid response: no lines returned.');
+        // Only what the diagnosis needs; the lines themselves are not kept.
+        for (const l of page.rows) lines.push({ transactionId: l.transactionId, lineSequence: l.lineSequence, glPosting: l.glPosting, voided: l.voided, amount: l.amount, baseCurrency: l.baseCurrency, cadAmount: l.cadAmount });
+        cursor = page.hasMore ? page.nextCursor : null;
+        pages += 1;
+        onProgress(`Read ${lines.length} lines of ${Math.min(i + 100, ids.length)} of ${ids.length} transactions…`);
+      } while (cursor && pages < 40);
+      if (cursor) { error = 'More than 40 pages of lines for one group of transactions; the rest was not read.'; break; }
+    }
+  } catch (e) { error = e.message; }
+  const diag = diagnoseMissingCad(missing, lines, { headers: state.vendors, error });
+  state.cadDiagnosis = { busy: false, known: diagnosisMemory(diag, known), requests: state.cadDiagnosis.requests, checkedAt: new Date().toISOString(), error };
+  render();
+  return diag;
+}
+
 async function fetchTransaction(id) {
   if (!/^\d{1,12}$/.test(String(id))) throw new Error('Not a NetSuite internal id.');
   if (transactionCache.has(id)) return transactionCache.get(id);
@@ -573,14 +696,11 @@ const ctx = {
   openTransaction: row => ctx.openReport({ kind: 'transaction', transactionId: String(row.transactionId), label: `${row.tranId ?? 'Transaction'} · ${recordLabel(row.recordType)}` }),
   fetchTransaction,
   loadDocuments,
-  /** Asks the middleware again (read-only GET) for documents whose settlement or unbilled fields could not be read. */
-  retryDocuments: async (onProgress = () => {}) => {
-    const failed = [...state.documents.values()].filter(d => d.error).map(d => String(d.transactionId));
-    for (const id of failed) { state.documents.delete(id); state.docRetries.delete(id); }
-    state.docLoad.failed = Math.max(0, state.docLoad.failed - failed.length);
-    render();
-    return loadDocuments(failed, onProgress);
-  },
+  /** Asks the middleware again (read-only GET, one document per request) for documents that could not be read. */
+  retryDocuments: (onProgress = () => {}) => retryFailedDocuments({ onProgress }),
+  /** Reads all lines of the transactions behind the lines without a CAD equivalent and classifies the gap (counts only). */
+  checkMissingCad: (onProgress = () => {}) => checkMissingCad(onProgress),
+  cadDiagnosis: () => state.cadDiagnosis,
   /** Settlement fields of one document (cached for the session). */
   fetchDocument: async id => { await loadDocuments([id]); return state.documents.get(String(id)) ?? null; },
   /** Shared context for drill dimensions: headers, transaction index (all loaded lines), planning workbook. */
@@ -618,6 +738,8 @@ const ctx = {
     for (const [k, v] of state.yearCounts) if (v.state === 'error') state.yearCounts.delete(k);
     void countYears(discoveryRun, { retry: true });
   },
+  /** Reads each listed year's GL line count (on request; closed years are kept by the server for days). */
+  countYears: () => { void countYears(discoveryRun, { retry: true }); },
   // Approved budget source (Data Health) and the budget version, when the source holds several.
   budgetSource: () => state.budget,
   budgetVersion: () => state.budgetVersion,
@@ -649,7 +771,8 @@ const viewInput = ({ filters = state.filters, period = state.period } = {}) => (
     current: state.chunks.current, prior: state.chunks.prior,
     po: (() => { const pos = [state.po, ...(state.poExtra ?? [])].filter(Boolean); return { done: pos.every(c => c.done), total: pos.every(c => Number.isFinite(c.total)) ? pos.reduce((t, c) => t + c.total, 0) : null, loaded: pos.reduce((t, c) => t + c.loaded, 0) }; })(),
     vendors: { ...state.vendorLoad, done: state.vendorLoad.done || (!state.loading && !state.pendingIds.size && chainOrder().every(c => c.done)) },
-    requests: state.requests, retries: state.retries, failures: state.failures, firstFetchedAt: state.firstFetchedAt, lastFetchedAt: state.lastFetchedAt
+    requests: state.requests, retries: state.retries, failures: state.failures, firstFetchedAt: state.firstFetchedAt, lastFetchedAt: state.lastFetchedAt,
+    error: state.error && !state.loading ? state.error.message : null
   },
   sources: state.sources, coverage: coverageOf(), discovery: { ...state.discovery, months: [...state.directory.months.values()], accounts: state.directory.accounts.size, periods: state.periods }
 });
@@ -918,7 +1041,12 @@ async function connect(event) {
   setTabFromHash();
   await start();
 }
-/** Years and natural accounts from the source, then the scope's lines; the rest of the year in the background. */
+/**
+ * Years and natural accounts from the source, then the scope's lines; the rest in the background.
+ * When this browser remembers the scope and holds completed discovery months, the scope is applied at once and the
+ * executive KPIs load immediately; the current and previous months are read again in the background afterwards.
+ * Only a first visit (nothing stored) or Refresh waits for the current months to be discovered.
+ */
 async function start({ refresh = false } = {}) {
   if (refresh) {
     // Refresh reads everything again: the years, the current months' accounts and every line (no cached months).
@@ -929,10 +1057,16 @@ async function start({ refresh = false } = {}) {
   // The years are listed at once (a quick request), so every year is selectable while the lines load.
   void discoverPeriods({ refresh });
   if (refresh) void loadBudget({ refresh: true });
+  if (!refresh && hydrateDiscovery() && applyScope()) {
+    setStatus(`Natural accounts reused from ${state.discovery.restored.months} month(s) discovered earlier in this browser (no amounts stored); loading the executive KPIs. The current months are checked again in the background.`);
+    void load({ resume: false });
+    void discoverRemaining();
+    return;
+  }
   try {
     const now = TODAY.slice(0, 7);
     // The latest complete month and the current month first: the accounts in use now.
-    await discoverAccounts([now, monthShift(now, -1)].filter(m => refresh || !state.directory.months.get(m)?.complete), { refresh });
+    await discoverAccounts([now, monthShift(now, -1)].filter(m => refresh || !state.directory.months.get(m)?.complete || state.directory.months.get(m)?.stale), { refresh });
   } catch (error) {
     setStatus('Natural accounts could not be discovered: ' + error.message, true);
     render();

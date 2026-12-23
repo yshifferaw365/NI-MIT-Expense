@@ -2,7 +2,7 @@
 // Every figure comes from the view built by model.mjs over live middleware lines in memory. Every amount, chart mark,
 // table row and exception opens a drill-down report (report.mjs) that traces it to its source GL lines.
 import {
-  BUDGET_NA, COST_CENTRE_NA, FORECAST_NA, NA_LABEL, RULES, STAGES, THRESHOLDS, itCad, fyLabel, isItActual, isNA, na,
+  BUDGET_NA, COST_CENTRE_NA, FORECAST_NA, NA_LABEL, RULES, STAGES, STATES, STATE_LEGEND, THRESHOLDS, budgetLoadState, budgetSourceState, itCad, fyLabel, isItActual, isNA, na,
   itAccount, monthLabel, monthLong, monthShort, monthEnd, monthOf, daysBetween, fiscalRange, queryLedger, stageOf, vendorOf, formatDate
 } from './model.mjs';
 import { CATEGORY_COLORS, FISCAL, IT_MAPPING } from './mapping.mjs';
@@ -11,7 +11,7 @@ import { budgetReference, detectColumns, MEASURES, TEXT_ROLES, measureLabel, rea
 import {
   COLORS, allocationBar, columnChart, donut, dotMap, gauge, groupedBars, hbarList, heatmapChart, lineChart, paretoChart, smallMultiples, sparkline, treemap
 } from './charts.mjs';
-import { anomalyEvidence, duplicateEvidence, missingCadEvidence, pendingEvidence } from './evidence.mjs';
+import { anomalyEvidence, diagnoseMissingCad, duplicateEvidence, missingCadCause, missingCadEvidence, pendingEvidence } from './evidence.mjs';
 import { PAYMENT_STATUS, SCHEDULED_NA, budgetPosition, commitmentDisplay, commitmentStatus, paymentKpis, poCommitments } from './payments.mjs';
 import { BUDGET_CONFIGURATION, budgetOfAccounts } from './budget.mjs';
 import { cad, chip, dataTable, dateTime, downloadCsv, el, icon, kpiCard, meter, money, naBlock, num, panel, pct, signedPct } from './ui.mjs';
@@ -57,6 +57,9 @@ const stageTone = r => (isItActual(r) ? 'ok' : stageOf(r) === 'po' ? 'info' : st
 const stageChip = r => ({ node: chip(stageTone(r), STAGES[stageOf(r)]), text: STAGES[stageOf(r)] });
 /** A table cell holding a chip, exported to CSV as its text. */
 const chipCell = (tone, text) => ({ node: chip(tone, text), text });
+/** A data-state chip with one of the five labels (Complete, Partial, Loading, Unavailable, Error) and an optional note. */
+const stateChip = (state, note = '') => chip(STATES[state].tone, STATES[state].label + (note ? ` · ${note}` : ''));
+const stateCell = (state, note = '') => { const node = stateChip(state, note); return { node, text: node.textContent }; };
 let searchTimer = null;
 
 // ---------- drill-down report specs ----------
@@ -304,8 +307,10 @@ function primaryKpis(ctx) {
   const list = v.payments ? paymentKpis(v.payments) : v.kpis;
   // Compact cards: the status line carries the data state; the note states the calculation.
   const NOTE = {
-    budget: 'Approved budget for the natural accounts in scope', commitments: 'Unbilled amount of approved, open purchase orders',
-    totalForecast: 'Total Forecast = Actuals + Hard Commitments', available: 'Budget Available = Budget − Total Forecast', availablePct: 'Budget Available ÷ Budget × 100'
+    budget: 'Approved budget for the natural accounts in scope',
+    commitments: v.payments?.commitments?.range ? 'Unbilled amount of approved, open purchase orders · upper bound (bounded POs), lower bound beneath' : 'Unbilled amount of approved, open purchase orders',
+    totalForecast: v.payments?.commitments?.range ? 'Total Forecast = Actuals + Hard Commitments (both at the upper bound)' : 'Total Forecast = Actuals + Hard Commitments',
+    available: 'Budget Available = Budget − Total Forecast', availablePct: 'Budget Available ÷ Budget × 100'
   };
   return Object.keys(PRIMARY).map(id => { const k = list.find(x => x.id === id); return k ? { ...k, label: PRIMARY[id], note: NOTE[id] ?? k.note } : null; }).filter(Boolean);
 }
@@ -416,8 +421,8 @@ function groupBudgetPanel(ctx) {
         const cm = commitmentDisplay(g.commitments.cm, cad, g.commitments.status);
         const forecast = g.forecast === null ? (cm.status.state === 'loading' ? 'Loading…' : NA_LABEL)
           : { text: g.forecastLow !== null && g.forecastLow !== g.forecast ? `${cad(g.forecastLow)} – ${cad(g.forecast)}` : cad(g.forecast), value: g.forecast };
-        return Object.assign([g.label, g.accounts.map(a => a.label).join('; '), NA_LABEL, { text: cad(g.actual), value: g.actual }, { text: cm.text, value: cm.value, title: cm.status.text }, forecast,
-          NA_LABEL, NA_LABEL, NA_LABEL, NA_LABEL, g.share === null ? '—' : pct(g.share, 1), g.prior === null ? 'N/A' : { text: cad(g.prior), value: g.prior }, g.change === null ? '—' : signedPct(g.change)], { g });
+        return Object.assign([g.label, g.accounts.map(a => a.label).join('; '), measure(g.budget), { text: cad(g.actual), value: g.actual }, { text: cm.text, value: cm.value, title: cm.status.text }, forecast,
+          measure(g.available), measure(g.availablePct, x => pct(x, 1)), measure(g.remaining), measure(g.utilization, x => pct(x, 1)), g.share === null ? '—' : pct(g.share, 1), g.prior === null ? 'N/A' : { text: cad(g.prior), value: g.prior }, g.change === null ? '—' : signedPct(g.change)], { g });
       }),
       onRow: cells => openGroup(ctx, cells.g)
     }),
@@ -631,12 +636,37 @@ function categorySummary(ctx) {
           formula: 'Per row: Actuals = Σ CAD equivalent (ledger sign) of posted lines on its natural accounts; Hard Commitments = unbilled amount of approved, open POs on them; Total Forecast = Actuals + Hard Commitments; Budget Available = Budget − Total Forecast; Budget Available % = Budget Available ÷ Budget; Remaining (variance) = Budget − Actuals; Utilization = Actuals ÷ Budget. Budget-based columns are N/A while the budget source is unreadable.', explain: [budgetCheckText(v)] })) }, icon('info', 14), el('span', { text: 'Details' })))),
     el('div', { class: 'sum-tools' }, search, status), body);
 }
+/**
+ * The line under the KPI cards that reconciles them: Actuals + Hard Commitments = Total Forecast, at the bound the
+ * cards show (upper) and at the lower bound, with the source of any difference between the bounds.
+ */
+export function forecastReconciliation(v) {
+  const p = v.payments;
+  if (!p) return null;
+  const c = p.commitments, pos = p.position, a = typeof v.actual.cad === 'number' ? v.actual.cad : null;
+  const cs = p.commitmentStatus;
+  if (a === null || typeof pos.totalForecast !== 'number' || c.high === null) {
+    return { state: cs.state === 'loading' || (a === null && !v.loadComplete) ? 'loading' : cs.state === 'error' ? 'error' : 'unavailable', text: `Total Forecast = Actuals + Hard Commitments: ${cs.state === 'loading' ? 'waiting for the open purchase orders' : cs.text}` };
+  }
+  const r2 = x => Math.round(x * 100) / 100;
+  const agrees = Math.abs(r2(a + c.high) - pos.totalForecast) < 0.005;
+  const mixed = c.boundedCount - (c.unreadableCount ?? 0);
+  const parts = [`Actuals ${cad(a)} + Hard Commitments ${cad(c.high)}${c.range ? ' (upper bound)' : ''} = Total Forecast ${cad(pos.totalForecast)}${agrees ? ' ✓' : ` — differs by ${cad(r2(a + c.high - pos.totalForecast))}`}.`];
+  if (c.range) parts.push(`At the lower bound: ${cad(a)} + ${cad(c.low)} = ${cad(r2(a + c.low))}. The ${cad(c.range)} between the bounds comes from ${[mixed ? `${mixed} PO${mixed === 1 ? '' : 's'} mixing IT and other lines that ${mixed === 1 ? 'is' : 'are'} partly billed (billed amounts per line are not exposed)` : null, c.unreadableCount ? `${c.unreadableCount} PO${c.unreadableCount === 1 ? '' : 's'} the middleware would not return after retries (bounded by ${c.unreadableCount === 1 ? 'its' : 'their'} open IT lines)` : null].filter(Boolean).join(' and ')}.`);
+  if (c.unresolved) parts.push(`${c.unresolved} open PO${c.unresolved === 1 ? '' : 's'} not in either figure (${cs.text})`);
+  // Complete only when the arithmetic agrees and every input is complete; a bounded PO is complete (its range is shown).
+  const state = !agrees ? 'error' : cs.state === 'partial' || !v.loadComplete ? 'partial' : 'complete';
+  if (!v.loadComplete) parts.push('Actuals are still loading.');
+  return { state, text: parts.join(' '), agrees, actual: a, high: c.high, low: c.low, range: c.range ?? 0 };
+}
 export function renderOverview(root, ctx) {
   const v = ctx.view;
   const sparkValues = v.series.filter(p => !p.future).map(p => p.cad);
   const cards = primaryKpis(ctx).map(k => kpiCard(k, { spark: k.id === 'actual' ? sparkline(sparkValues) : null, onDetails: () => ctx.openReport(primarySpec(ctx, k)) }));
+  const recon = forecastReconciliation(v);
   root.replaceChildren(
     el('div', { class: 'kpi-grid six' }, ...cards),
+    recon ? el('p', { class: 'caption forecast-recon', id: 'forecast-recon' }, stateChip(recon.state, recon.agrees ? 'reconciled' : recon.state === 'error' ? 'does not reconcile' : ''), el('span', { text: ' ' + recon.text })) : null,
     el('div', { class: 'row two-one stretch' }, groupBudgetPanel(ctx), attentionPanel(ctx)),
     el('div', { class: 'row two stretch' }, monthlyTrendPanel(ctx), cumulativePanel(ctx)),
     el('div', { class: 'row two stretch' }, heatPanel(ctx), vendorPanel(ctx, 'pareto')),
@@ -646,6 +676,8 @@ export function renderOverview(root, ctx) {
 // ---------- IT Budget & Payment Monitoring ----------
 /** Outstanding commitment cell: exact, a low–high range, or loading. */
 const commitCell = (cm, st) => { const d = commitmentDisplay(cm, cad, st); return { text: d.text, value: d.value, title: d.status.text }; };
+/** A budget measure as a table cell: the number, or Loading… / N/A with the reason (never zero for a missing budget). */
+const measure = (x, fmt = cad) => (typeof x === 'number' ? { text: fmt(x), value: x } : { text: x?.loading ? 'Loading…' : NA_LABEL, value: null, title: isNA(x) ? x.reason : '' });
 const PAY_COLORS = { paid: '#257de0', unpaid: '#A4343A', other: '#6a4ce2', commitments: '#f2a600', available: '#00b894', unknown: '#8a9bab' };
 const PAY_START = {
   paid: { pay: 'invoices', key: 'paid', label: 'Paid / Settled' },
@@ -704,12 +736,12 @@ function allocationParts(ctx) {
     { key: 'unpaid', label: 'Unpaid posted invoices', value: t.unpaid, color: PAY_COLORS.unpaid, sub: { label: 'payments in process', value: t.inProcess }, onSelect: go('unpaid') },
     t.unknownCount ? { key: 'unknown', label: 'Bills, settlement not loaded', value: t.unknownCad, color: PAY_COLORS.unknown, onSelect: go('unknown') } : null,
     { key: 'other', label: 'Other posted: journals, credits, other', value: Math.round(other * 100) / 100, color: PAY_COLORS.other, onSelect: go('journals') },
-    !commitmentDisplay(c, C, p.commitmentStatus).drawable ? null : { key: 'commitments', label: (c.boundedCount ? 'Outstanding PO commitments (lower bound)' : 'Outstanding PO commitments') + (p.commitmentStatus.state === 'partial' ? ` — partial, ${c.resolvedCount} of ${c.total} POs` : ''), value: c.low, color: PAY_COLORS.commitments, onSelect: go('commitments') },
+    !commitmentDisplay(c, C, p.commitmentStatus).drawable ? null : { key: 'commitments', label: (c.range ? 'Outstanding PO commitments (upper bound)' : 'Outstanding PO commitments') + (c.unresolved ? ` — partial, ${c.resolvedCount} of ${c.total} POs` : ''), value: c.high, color: PAY_COLORS.commitments, onSelect: go('commitments') },
     typeof pos.available === 'number' ? { key: 'available', label: pos.available < 0 ? 'Over budget' : 'Available budget', value: pos.available, color: PAY_COLORS.available, onSelect: go('available') } : null
   ].filter(Boolean);
   const naSegments = [!commitmentDisplay(c, C, p.commitmentStatus).drawable ? { label: 'Outstanding PO commitments', reason: p.commitmentStatus.text } : null, typeof pos.available === 'number' ? null : { label: 'Available budget', reason: pos.available.reason }].filter(Boolean);
   const caption = ['Components sit end to end and never overlap: paid + unpaid + other posted = posted actuals; payments in process are drawn inside unpaid.',
-    c.boundedCount ? `Commitments at the lower bound; ${c.boundedCount} mixed, partly billed PO${c.boundedCount === 1 ? '' : 's'} could add up to ${C(c.high - c.low)}.` : null,
+    c.range ? `Commitments at the upper bound, as in Total Forecast; ${c.boundedCount} bounded PO${c.boundedCount === 1 ? '' : 's'} could resolve up to ${C(c.range)} lower.` : null,
     typeof pos.available === 'number' ? null : 'Approved budget is N/A, so there is no budget frame and available budget is not drawn.'].filter(Boolean).join(' ');
   return { segments, naSegments, caption };
 }
@@ -892,25 +924,29 @@ export function renderBudget(root, ctx) {
     // Each account's in-scope PO lines, bounded against everything else on the same PO (see poCommitments).
     const cm = poCommitments(ctx.state.poRows.filter(r => itAccount(r)?.id === a.id), { documents: ctx.state.documents, filters: ctx.state.filters, vendors: ctx.state.vendors });
     const commitStatus = commitmentStatus(cm, { poLoaded: v.payments?.poLoaded ?? false }), known = commitmentDisplay(cm, cad, commitStatus).drawable;
-    const commit = known ? cm.low : null, commitHigh = known ? cm.high : null, commitOpen = cm.total;
+    const commit = known ? cm.high : null, commitLow = known ? cm.low : null, commitOpen = cm.total; // upper bound, as in Total Forecast
     const planned = plan ? ref.lines.filter(l => l.account === a.number).reduce((s, l) => s + (l.values[plan.key] ?? 0), 0) : null;
-    return { ...a, actual: found?.cad ?? 0, lines: found?.lines ?? 0, commit, commitHigh, commitOpen, commitUnresolved: cm.unresolved, cm, commitStatus, planned, prior: v.prior.state === 'available' ? (priorAcc.find(x => x.key === a.number)?.cad ?? 0) : null };
+    // Budget measures per natural account from the authorised budget lines (budget.mjs); N/A with the reason otherwise.
+    const position = budgetPosition({ budget: v.budget ? budgetOfAccounts(v.budget, [a.id]) : BUDGET_NA, actual: found?.cad ?? 0, commitments: known ? cm : { low: null, high: null } });
+    return { ...a, actual: found?.cad ?? 0, lines: found?.lines ?? 0, commit, commitLow, commitOpen, commitUnresolved: cm.unresolved, cm, commitStatus, planned, position, prior: v.prior.state === 'available' ? (priorAcc.find(x => x.key === a.number)?.cad ?? 0) : null };
   });
+  const budgetReadable = typeof pos?.budget === 'number';
   const openAccount = a => open(ctx, { title: 'IT Budget Lines', start: [crumb('account', accountKey(v, a.number), a.label)], path: ['account', 'product', 'vendor', 'transaction'],
-    formula: 'Per IT account: Actual = Σ posted CAD (ledger sign); Outstanding commitments = unbilled amount of approved, open IT POs on the account (bounded where a PO is mixed and partly billed); Remaining = Budget − Actual; Available = Remaining − Commitments (budget N/A).' });
+    formula: 'Per IT account: Actual = Σ posted CAD (ledger sign); Outstanding commitments = unbilled amount of approved, open IT POs on the account (bounded where a PO is mixed and partly billed); Remaining = Budget − Actual; Available = Remaining − Commitments' + (budgetReadable ? ' (budget from the authorised budget lines).' : ' (budget N/A).') });
   const banner = el('section', { class: 'card banner na-banner' }, icon('budget', 22),
     el('div', {}, el('strong', { text: `Budgets: ${NA_LABEL}` }),
       el('p', { text: (budget ? `Live check of ${budget.path}: ${budget.httpStatus ? 'HTTP ' + budget.httpStatus + ' — ' : ''}${budget.reason} ` : '') + BUDGET_NA.needs + ` The transaction feed carries ${v.budgetEntries.list.length} IT budget transaction${v.budgetEntries.list.length === 1 ? '' : 's'} (${v.budgetEntries.approved} approved), listed below but not used. Until an approved budget is available, budget, remaining budget, utilization and budget alerts stay N/A; actuals and commitments are live.` })));
   const lines = panel(ctx, {
     id: 'budget-lines', icon: 'table', title: 'IT Budget Lines', subtitle: 'One line per natural account in scope (named from NetSuite) · CAD equivalent · select an account to drill down',
     chart: (cx, body) => columnChart({ width: body.clientWidth, labels: accounts.map(a => a.number), format: C,
-      series: [{ name: 'Actual', color: COLORS.CARMINE, values: accounts.map(a => a.actual) }, { name: 'Outstanding commitments (lower bound)', color: '#257de0', values: accounts.map(a => a.commit) }], naSeries: ['Budget — N/A'],
+      series: [...(budgetReadable ? [{ name: 'Approved budget', color: COLORS.CONTEXT, values: accounts.map(a => (typeof a.position.budget === 'number' ? a.position.budget : null)) }] : []),
+        { name: 'Actual', color: COLORS.CARMINE, values: accounts.map(a => a.actual) }, { name: 'Outstanding commitments (upper bound where bounded)', color: '#257de0', values: accounts.map(a => a.commit) }], naSeries: budgetReadable ? [] : ['Budget — N/A'],
       onSelect: i => openAccount(accounts[i]) }),
     table: () => ({
       headers: ['Natural account', 'Group', 'Approved budget', ...(plan ? [`Planning ref. ${plan.label} (unverified)`] : []), 'Actual', 'Outstanding commitments', 'Remaining', 'Utilization', 'Same period last year', 'Change'], numeric: plan ? [3, 4, 5, 8, 9] : [3, 4, 7, 8],
-      rows: [...accounts.map(a => Object.assign([a.label, a.category, NA_LABEL, ...(plan ? [a.planned ? { text: cad(a.planned), value: a.planned } : '—'] : []), { text: cad(a.actual), value: a.actual }, commitCell(a.cm, a.commitStatus), NA_LABEL, NA_LABEL,
+      rows: [...accounts.map(a => Object.assign([a.label, a.category, measure(a.position.budget), ...(plan ? [a.planned ? { text: cad(a.planned), value: a.planned } : '—'] : []), { text: cad(a.actual), value: a.actual }, commitCell(a.cm, a.commitStatus), measure(a.position.remaining), measure(a.position.utilization, x => pct(x, 1)),
         a.prior === null ? 'N/A' : { text: cad(a.prior), value: a.prior }, a.prior ? signedPct((a.actual - a.prior) / Math.abs(a.prior)) : '—'], { a })),
-      ['Total', '', NA_LABEL, ...(plan ? [{ text: cad(plan.value), value: plan.value, title: 'All workbook lines, including those without a GL account' }] : []), { text: cad(v.actual.cad), value: v.actual.cad }, pc ? commitCell(pc, v.payments.commitmentStatus) : NA_LABEL, NA_LABEL, NA_LABEL,
+      ['Total', '', measure(pos?.budget ?? BUDGET_NA), ...(plan ? [{ text: cad(plan.value), value: plan.value, title: 'All workbook lines, including those without a GL account' }] : []), { text: cad(v.actual.cad), value: v.actual.cad }, pc ? commitCell(pc, v.payments.commitmentStatus) : NA_LABEL, measure(pos?.remaining ?? BUDGET_NA), measure(pos?.utilization ?? BUDGET_NA, x => pct(x, 1)),
         v.prior.state === 'available' ? { text: cad(v.prior.summary.cad), value: v.prior.summary.cad } : 'N/A', signedPct(v.change)]],
       onRow: cells => (cells.a ? openAccount(cells.a) : open(ctx, { title: 'IT Budget Lines', formula: 'All natural accounts in scope.' }))
     }),
@@ -922,17 +958,18 @@ export function renderBudget(root, ctx) {
   const commitSpec = () => paymentSpec(ctx, 'commitments');
   // Unresolved commitments stay Loading…/N/A here: never 0, and committed spend is not computed from an unknown.
   const pcDisplay = pc ? commitmentDisplay(pc, C, v.payments.commitmentStatus) : { text: 'Loading…', value: null, drawable: false };
-  const low = pcDisplay.drawable ? pc.low : null, committed = low === null || typeof v.actual.cad !== 'number' ? null : v.actual.cad + low;
+  // Drawn at the upper bound, the figure Total Forecast uses, so the waterfall ends on the Total Forecast.
+  const low = pcDisplay.drawable ? pc.high : null, committed = low === null || typeof v.actual.cad !== 'number' ? null : Math.round((v.actual.cad + low) * 100) / 100;
   const naOr = (value, label) => (typeof value === 'number' ? { text: cad(value), value } : label);
   const waterfall = panel(ctx, {
     id: 'commit-waterfall', icon: 'chart', title: 'Commitments Waterfall', subtitle: 'Posted actuals + outstanding PO commitments = committed spend · available balance needs a budget',
     chart: () => {
       const items = [
         { label: 'Posted actuals', cad: v.actual.cad ?? 0, share: undefined, go: () => ctx.openReport(paymentSpec(ctx, 'actual')) },
-        low === null ? null : { label: '+ Outstanding PO commitments' + (pc?.boundedCount ? ' (lower bound)' : '') + (pcDisplay.status.state === 'partial' ? ' — partial' : ''), cad: low, color: '#257de0', go: () => ctx.openReport(commitSpec()) },
-        committed === null ? null : { label: '= Committed spend', cad: committed, color: COLORS.INK, noSelect: true }
+        low === null ? null : { label: '+ Outstanding PO commitments' + (pc?.range ? ' (upper bound)' : '') + (pc?.unresolved ? ' — partial' : ''), cad: low, color: '#257de0', go: () => ctx.openReport(commitSpec()) },
+        committed === null ? null : { label: '= Total Forecast (committed spend)', cad: committed, color: COLORS.INK, noSelect: true }
       ].filter(Boolean);
-      const notes = [pc?.boundedCount ? `Upper bound of commitments: ${C(pc.high)} (${pc.boundedCount} mixed, partly billed PO${pc.boundedCount === 1 ? '' : 's'}).` : null,
+      const notes = [pc?.range ? `Lower bound of commitments: ${C(pc.low)}, Total Forecast ${C(Math.round(((v.actual.cad ?? 0) + pc.low) * 100) / 100)} (${pc.boundedCount} bounded PO${pc.boundedCount === 1 ? '' : 's'}).` : null,
         pc?.unresolved ? `${pc.unresolved} open PO${pc.unresolved === 1 ? '' : 's'} loading or unavailable, not counted.` : null,
         low === null ? `Outstanding PO commitments: ${pcDisplay.text} — ${pcDisplay.status?.text ?? 'purchase orders still loading'} Committed spend is not computed until they are read.` : null, pc?.pendingApproval.length ? `${pc.pendingApproval.length} PO${pc.pendingApproval.length === 1 ? '' : 's'} awaiting approval are not commitments.` : null].filter(Boolean);
       return el('div', {}, hbarList({ items, format: C, caption: notes.join(' ') || null, onSelect: i => i.go() }),
@@ -940,8 +977,8 @@ export function renderBudget(root, ctx) {
         el('div', { class: 'na-row' }, el('span', { text: 'Approved budget' }), typeof pos?.budget === 'number' ? el('strong', { text: cad(pos.budget) }) : naBlock(pos?.budget ?? BUDGET_NA, true)),
         el('div', { class: 'na-row' }, el('span', { text: 'Available balance' }), typeof pos?.available === 'number' ? el('strong', { text: cad(pos.available) }) : naBlock(pos?.available ?? BUDGET_NA, true)));
     },
-    table: () => ({ headers: ['Step', 'CAD equivalent'], numeric: [1], rows: [['Posted actuals', { text: cad(v.actual.cad), value: v.actual.cad }], ['Outstanding PO commitments' + (pc?.boundedCount ? ' (lower bound)' : ''), low === null ? { text: pcDisplay.text, value: null, title: pcDisplay.status?.text } : { text: pcDisplay.text, value: low }],
-      ...(pc?.boundedCount ? [['Outstanding PO commitments (upper bound)', { text: cad(pc.high), value: pc.high }]] : []), ['Committed spend', committed === null ? { text: low === null ? 'Not computed: commitments unresolved' : NA_LABEL, value: null } : { text: cad(committed), value: committed }],
+    table: () => ({ headers: ['Step', 'CAD equivalent'], numeric: [1], rows: [['Posted actuals', { text: cad(v.actual.cad), value: v.actual.cad }], ['Outstanding PO commitments' + (pc?.range ? ' (upper bound)' : ''), low === null ? { text: pcDisplay.text, value: null, title: pcDisplay.status?.text } : { text: cad(low), value: low }],
+      ...(pc?.range ? [['Outstanding PO commitments (lower bound)', { text: cad(pc.low), value: pc.low }]] : []), ['Total Forecast (committed spend)', committed === null ? { text: low === null ? 'Not computed: commitments unresolved' : NA_LABEL, value: null } : { text: cad(committed), value: committed }],
       ['Approved budget', naOr(pos?.budget, NA_LABEL)], ['Remaining = approved budget − posted actuals', naOr(pos?.remaining, NA_LABEL)], ['Available = remaining − commitments', naOr(pos?.available, NA_LABEL)]] }),
     trend: 'Commitments are a point-in-time balance; no monthly history is available.', map: NO_MAP,
     details: () => commitSpec()
@@ -955,12 +992,12 @@ export function renderBudget(root, ctx) {
       rows: poGroups.map(([g, t]) => Object.assign([g.tranId ?? g.id, g.tranDate ?? '—', g.vendor ?? '(not resolved)', String(g.status ?? '').replace('Purchase Order : ', ''),
         [g.contract?.code, g.contract?.title].filter(Boolean).join(' · ') || '—',
         typeof g.baseTotal === 'number' ? { text: money(g.baseTotal, g.baseCurrency ?? 'CAD'), value: g.baseTotal } : '—', typeof g.unbilledBase === 'number' ? { text: money(g.unbilledBase, g.baseCurrency ?? 'CAD'), value: g.unbilledBase } : '—',
-        { text: cad(g.lineCad), value: g.lineCad }, t.startsWith('Not') ? '—' : g.low === null ? { text: g.basis === 'loading' ? 'Loading…' : NA_LABEL, value: null, title: g.note ?? '' } : { text: g.exact ? cad(g.low) : `${cad(g.low)} – ${cad(g.high)}`, value: g.low }, { text: g.basis ?? '—', title: g.note ?? '' }, t], { g })),
+        { text: cad(g.lineCad), value: g.lineCad }, t.startsWith('Not') ? '—' : g.low === null ? { text: g.basis === 'loading' ? 'Loading…' : NA_LABEL, value: null, title: g.note ?? '' } : { text: g.exact ? cad(g.high) : `${cad(g.low)} – ${cad(g.high)}`, value: g.high, title: g.note ?? '' }, g.unreadable ? { node: chip('critical', 'Error'), text: `Unreadable: ${g.readError} (bounded by open lines)`, title: g.note ?? '' } : { text: g.basis ?? '—', title: g.note ?? '' }, t], { g })),
       empty: 'No approved, open IT purchase orders in the current scope.',
       onRow: cells => ctx.openTransaction({ transactionId: cells.g.id, tranId: cells.g.tranId, recordType: 'purchaseorder' })
     }),
     trend: 'Point-in-time list.', map: NO_MAP,
-    footer: () => el('p', { class: 'caption', text: `${pc ? `${pc.settled.length} other IT PO${pc.settled.length === 1 ? '' : 's'} are fully billed, closed or rejected: no outstanding commitment. ` : ''}Received and billed quantities per line, and bill-to-PO links, are not exposed by the middleware; mixed, partly billed POs are therefore bounded.` }),
+    footer: () => el('p', { class: 'caption', text: `${pc ? `${pc.settled.length} other IT PO${pc.settled.length === 1 ? '' : 's'} are fully billed, closed or rejected: no outstanding commitment. ` : ''}Received and billed quantities per line, and bill-to-PO links, are not exposed by the middleware; mixed, partly billed POs are therefore bounded, as are POs whose document the middleware would not return after retries (between 0 and their open IT lines). Outstanding amounts sort by the upper bound, the figure Hard Commitments and Total Forecast use.` }),
     details: () => commitSpec()
   });
   const be = v.budgetEntries;
@@ -981,7 +1018,7 @@ export function renderBudget(root, ctx) {
     el('div', { class: 'gauge-wrap center' }, gauge({ value: typeof pos?.utilization === 'number' ? pos.utilization : BUDGET_NA, label: typeof pos?.utilization === 'number' ? 'Budget utilization (posted actuals)' : 'Available budget balance', naText: 'Budget data required' })),
     el('p', { class: 'na-reason', text: 'Available balance = approved budget − posted actuals − outstanding PO commitments. ' + (typeof pos?.available === 'number' ? '' : BUDGET_NA.needs) }),
     el('button', { type: 'button', class: 'link-btn', text: 'View details →', onclick: () => ctx.openReport(paymentSpec(ctx, 'available')) }));
-  root.replaceChildren(banner, ...(v.payments ? [paymentMonitoring(ctx)] : []), workbookCard(ctx), ...(ref ? [planningPanel(ctx)] : []), el('div', { class: 'row two-one' }, lines, el('div', { class: 'stack' }, waterfall, gaugeCard)), heatPanel(ctx, 'account'), poPanel, entriesPanel);
+  root.replaceChildren(...(budgetReadable ? [] : [banner]), ...(v.payments ? [paymentMonitoring(ctx)] : []), workbookCard(ctx), ...(ref ? [planningPanel(ctx)] : []), el('div', { class: 'row two-one' }, lines, el('div', { class: 'stack' }, waterfall, gaugeCard)), heatPanel(ctx, 'account'), poPanel, entriesPanel);
 }
 
 // ---------- 3. Transaction Explorer ----------
@@ -1247,12 +1284,13 @@ function warningEvidence(ctx, a) {
   }
   if (a.rule === 'missingCad') {
     const rows = v.actualRows.filter(r => itCad(r) === null);
-    const e = missingCadEvidence(rows, v.actualRows, s.vendors);
+    const memo = ctx.cadDiagnosis?.() ?? null;
+    const e = missingCadEvidence(rows, v.actualRows, s.vendors, diagnoseMissingCad(rows, null, { headers: s.vendors, known: memo?.known, error: memo?.error ?? null }));
     return detailsSpec(ctx, { ...base, supporting: rows, path: ['account', 'transaction'], amountLabel: 'CAD impact', inclusion: [{ label: 'No CAD equivalent: excluded from CAD totals', included: false, rows }],
       headline: { label: 'CAD impact', value: 'Unavailable (N/A, not zero)', detail: `${e.lines} line${e.lines === 1 ? '' : 's'} on ${e.transactionCount} transaction${e.transactionCount === 1 ? '' : 's'} · ${e.byBaseCurrency.map(c => money(c.amount, c.key)).join(' · ')} in original currency`, tone: 'warning', state: 'Excluded' },
       evidence: { kind: 'missingCad', data: e },
       formula: 'Lines whose middleware CAD equivalent is empty. They are counted and listed in their original currency and excluded from every CAD total. The dashboard applies no exchange rate of its own.',
-      recommendation: 'Ask Finance Systems why the middleware returns no CAD equivalent for these lines (exchange rate or consolidation setting) and to correct it at source; until then report them in their original currency.' });
+      recommendation: `${missingCadCause(e.diagnosis)} ${e.diagnosis.remedy}` });
   }
   return null;
 }
@@ -1335,17 +1373,23 @@ export function renderHealth(root, ctx) {
   };
   const budget = h.budget;
   const req = h.requests;
+  const ledgerState = v.loadComplete ? 'complete' : v.load?.error ? 'error' : ctx.state.loading ? (v.actualRows.length ? 'partial' : 'loading') : 'partial';
+  const docs = ctx.state.docLoad ?? { loaded: 0, failed: 0 };
   const sources = [
-    ['IT GL lines', 'GET /api/v1/transactions/lines (accountId filter: the scope’s accounts)', chip(v.loadComplete ? 'ok' : 'warning', v.loadComplete ? 'Available' : 'Partial'), `${num(req.count)} requests · ${num(req.retries)} retries · ${num(req.failures)} failed`],
+    ['IT GL lines', 'GET /api/v1/transactions/lines (accountId filter: the scope’s accounts)', stateChip(ledgerState), `${num(req.count)} requests · ${num(req.retries)} retries · ${num(req.failures)} failed${v.load?.error ? ` · ${v.load.error}` : ''}`],
     ['Transaction drill-down', 'GET /api/v1/transactions/lines (transactionId filter)', chip('ok', 'On demand'), 'All GL lines of one transaction, loaded when a transaction report opens.'],
-    ['IT purchase orders', 'GET /api/v1/transactions/lines (recordType purchaseorder)', chip(h.completeness.po?.done ? 'ok' : 'warning', h.completeness.po?.done ? 'Available' : 'Loading'), `${num(h.completeness.po?.loaded ?? 0)} lines since the data start`],
-    ['Transaction headers', 'GET /api/v1/transactions (transactionId list)', chip(h.vendors.done ? 'ok' : 'warning', h.vendors.done ? 'Available' : 'Loading'), `${num(h.vendors.resolved ?? 0)} of ${num(h.vendors.requested ?? 0)} vendor documents resolved; journal headers give the stated purpose and reversal flag.`],
-    ['Prior fiscal year', 'Same endpoint, previous fiscal year', chip(v.prior.state === 'available' ? 'ok' : v.prior.state === 'loading' ? 'warning' : 'na', v.prior.state === 'available' ? 'Available' : v.prior.state === 'loading' ? 'Loading' : 'N/A before data start'), `${h.completeness.priorLoaded} of ${h.completeness.priorMonths} months loaded`],
-    ['Budget entries in the transaction feed', 'GET /api/v1/transactions/lines (budget record type)', chip(v.budgetEntries.approved ? 'info' : 'na', v.budgetEntries.list.length ? `${v.budgetEntries.list.length} found · ${v.budgetEntries.approved} approved` : 'None found'), 'Budget records are never counted as spend. Pending entries are not used as the approved budget.'],
-    ['Budgets', budget?.path ?? '/api/v1/budget', chip(budget?.available ? 'ok' : 'na', budget ? (budget.available ? 'Readable' : `N/A — HTTP ${budget.httpStatus ?? '?'}`) : 'Not checked'), budget?.reason ?? BUDGET_NA.reason],
-    ['Planning workbook', 'Loaded in this browser tab only', chip(ctx.state.workbook ? 'info' : 'na', ctx.state.workbook ? 'Loaded (unverified)' : 'Not loaded'), 'Dated planning reference; never uploaded, stored or used as the approved budget.'],
-    ['Approved forecast', 'No source', chip('na', 'N/A'), FORECAST_NA.reason],
-    ['Exchange rates', 'cadAmount on each line', chip(h.cad.coverage === 1 ? 'ok' : 'info', pct(h.cad.coverage, 1) + ' of posted lines'), `No rate table is applied: the middleware CAD magnitude is used with the ledger sign (debit − credit). Sign taken from the ledger on ${num(h.cad.signCorrected.length)} posted line${h.cad.signCorrected.length === 1 ? '' : 's'} where the middleware CAD figure is unsigned.`]
+    ['IT purchase orders', 'GET /api/v1/transactions/lines (recordType purchaseorder)', stateChip(h.completeness.po?.done ? 'complete' : 'loading'), `${num(h.completeness.po?.loaded ?? 0)} lines since the data start`],
+    ['PO and bill documents (unbilled, settlement)', 'GET /api/v1/transactions/:id (one document a request, retried)', stateChip(docs.failed ? 'error' : !v.payments || v.payments.commitmentStatus?.state === 'loading' || v.payments.commitments.unresolvedLoading ? 'loading' : 'complete', docs.failed ? `${num(docs.failed)} unreadable` : ''),
+      `${num(docs.loaded)} read · ${num(docs.failed)} unreadable after retries. An unreadable PO is bounded between 0 and its open line value; retried automatically once the load completes.`],
+    ['Transaction headers', 'GET /api/v1/transactions (transactionId list)', stateChip(h.vendors.done ? 'complete' : 'loading'), `${num(h.vendors.resolved ?? 0)} of ${num(h.vendors.requested ?? 0)} vendor documents resolved; journal headers give the stated purpose and reversal flag.`],
+    ['Prior fiscal year', 'Same endpoint, previous fiscal year', stateChip(v.prior.state === 'available' ? 'complete' : v.prior.state === 'loading' ? 'loading' : 'unavailable'), v.prior.state === 'available' || v.prior.state === 'loading' ? `${h.completeness.priorLoaded} of ${h.completeness.priorMonths} months loaded` : 'Before the data start (N/A, not zero).'],
+    ['Budget entries in the transaction feed', 'GET /api/v1/transactions/lines (budget record type)', stateChip(v.loadComplete ? 'complete' : 'loading'), `${v.budgetEntries.list.length ? `${v.budgetEntries.list.length} found · ${v.budgetEntries.approved} approved.` : 'None found.'} Budget records are never counted as spend. Pending entries are not used as the approved budget.`],
+    // The budget lines the view loaded decide the state; the endpoint check is shown until they are requested.
+    (bl => ['Budgets', bl ? '/api/v1/budget/lines' : budget?.path ?? '/api/v1/budget', bl ? budgetLoadChip(bl) : stateChip(budgetSourceState(budget), budget && !budget.available && budget.httpStatus ? `HTTP ${budget.httpStatus}` : ''),
+      bl?.state === 'ok' ? `${num(bl.rows?.length ?? 0)} budget line(s) read for the selected year; see Approved Budget Source below.` : bl?.state === 'error' ? bl.error : budget?.reason ?? BUDGET_NA.reason])(ctx.budgetSource()),
+    ['Planning workbook', 'Loaded in this browser tab only', stateChip(ctx.state.workbook ? 'complete' : 'unavailable', ctx.state.workbook ? 'reference only' : 'not loaded'), 'Dated planning reference; never uploaded, stored or used as the approved budget.'],
+    ['Approved forecast', 'No source', stateChip('unavailable'), FORECAST_NA.reason],
+    ['Exchange rates (CAD equivalent)', 'cadAmount on each line', stateChip(h.cad.coverage === 1 ? 'complete' : h.cad.coverage === null ? 'loading' : 'partial', h.cad.coverage === null ? '' : pct(h.cad.coverage, 1) + ' of posted lines'), `No rate table is applied: the middleware CAD magnitude is used with the ledger sign (debit − credit). Sign taken from the ledger on ${num(h.cad.signCorrected.length)} posted line${h.cad.signCorrected.length === 1 ? '' : 's'} where the middleware CAD figure is unsigned.`]
   ];
   const chainRows = set => (set === 'current' ? ctx.state.rows : set === 'prior' ? ctx.state.priorRows : ctx.state.poRows);
   const recon = panel(ctx, {
@@ -1406,11 +1450,13 @@ export function renderHealth(root, ctx) {
         dataTable({ headers: ['Needs attention', 'Lines', ''], numeric: [1], rows: attention.map(([label, rows]) => [label, rows.length, { node: rows.length ? el('span', { class: 'row-actions' },
           el('button', { type: 'button', class: 'link-btn', text: 'Analyse', onclick: () => healthReport(label, { supporting: rows, path: ['account', 'treatment', 'transaction'], formula: label + '.' }) }),
           el('button', { type: 'button', class: 'link-btn', text: 'View records', onclick: () => ctx.goExplorer(rows.map(r => r.lineKey), label) })) : el('span', { class: 'muted', text: 'None' }), text: '' }]) }))),
+    missingCadPanel(ctx),
     reconciliationPanel(ctx),
     budgetSourcePanel(ctx),
     yearsPanel(ctx),
     discoveryPanel(ctx),
-    naturalSource);
+    naturalSource,
+    stateLegendPanel());
 }
 
 /**
@@ -1442,11 +1488,12 @@ function reconciliationPanel(ctx) {
 }
 
 /** The approved budget source: authorisation, lines read and excluded, the field mapping, versions and what is needed. */
+/** Data state of the budget lines this view loaded (GET /api/budget → /api/v1/budget/lines). */
+const budgetLoadChip = b => stateChip(budgetLoadState(b), b?.state === 'error' && b.httpStatus ? `HTTP ${b.httpStatus}${b.missingScope ? `, missing ${b.missingScope}` : ''}` : b?.state === 'ok' && !b.complete ? 'read incompletely' : '');
 function budgetSourcePanel(ctx) {
   const b = ctx.budgetSource();
   const result = ctx.view.budget;
-  const st = !b || b.state === 'loading' ? chip('info', 'Loading') : b.state === 'error' ? chip(b.httpStatus === 403 ? 'na' : 'critical', b.httpStatus === 403 ? `N/A — HTTP 403${b.missingScope ? ` (missing ${b.missingScope})` : ''}` : 'Read failed')
-    : !b.complete ? chip('warning', 'Read incompletely') : chip('ok', 'Readable');
+  const st = budgetLoadChip(b);
   const fields = b?.state === 'ok' ? Object.entries(b.fieldsUsed ?? {}).map(([field, names]) => [field, names.map(n => `${n.name} (${num(n.count)})`).join(', ')]) : [];
   const versionSelect = result?.versions?.length > 1 ? el('label', { class: 'inline-field' }, 'Budget version ',
     el('select', { 'aria-label': 'Budget version', onchange: e => ctx.setBudgetVersion(e.target.value) }, el('option', { value: '', text: 'Choose the approved version…' }),
@@ -1467,26 +1514,75 @@ function yearsPanel(ctx) {
   const ys = ctx.yearsState();
   const years = ctx.years();
   const status = y => {
-    if (!y.verified) return chipCell('warning', ys.busy ? 'Listing…' : 'Not verified');
-    if (!y.count) return chipCell('info', 'Count queued');
-    if (y.count.state === 'counting') return chipCell('info', 'Counting…');
-    if (y.count.state === 'error') return chipCell('critical', 'Count unavailable');
-    return y.count.lines === 0 ? chipCell('na', 'No GL lines') : chipCell('ok', 'Listed and counted');
+    if (!y.verified) return chipCell('warning', ys.busy ? 'Loading' : 'Partial');
+    if (!y.count) return chipCell('ok', 'Complete');
+    if (y.count.state === 'counting') return chipCell('info', 'Loading');
+    if (y.count.state === 'error') return chipCell('critical', 'Error');
+    return chipCell('ok', 'Complete');
   };
   const failed = years.filter(y => y.count?.state === 'error');
   return el('section', { class: 'card panel wide', id: 'panel-years' },
     el('div', { class: 'panel-head' }, el('div', { class: 'panel-titles' }, el('h3', { class: 'panel-title' }, icon('clock', 16), el('span', { text: `Years in the Source (${ys.basis.basis})` })),
-      el('p', { class: 'panel-sub', text: 'Listed from the general ledger when the dashboard connects: the oldest year with lines is found by counting the small early years; every year from it to today is listed. Each year’s GL line count (all accounts, meta.total only) is read afterwards, one year at a time, and kept by the server for days once the year has ended.' }))),
+      el('p', { class: 'panel-sub', text: 'Listed from the general ledger when the dashboard connects: the oldest year with lines is found by counting the small early years; every year from it to today is listed. Each year’s GL line count (all accounts, meta.total only) is informational and read on request, one year at a time (a large year takes the middleware most of a minute); the server keeps the counts of ended years for days.' }))),
     ys.error ? el('p', { class: 'caption' }, chip('critical', 'Years not listed'), ` The middleware listing failed: ${ys.error} The years since the NetSuite cutover are offered meanwhile and marked “not verified”.`) : null,
     failed.length ? el('p', { class: 'caption' }, chip('warning', 'Counts missing'), ` ${failed.map(y => `${fyLabel(y.fy)}: ${y.count.error}`).join(' · ')}`) : null,
     el('div', { class: 'row-actions' },
       el('button', { type: 'button', class: 'btn', text: ys.error ? 'Retry the year listing' : 'Retry failed counts', disabled: ys.busy || (!ys.error && !failed.length), onclick: () => void ctx.retryYears() }),
+      el('button', { type: 'button', class: 'btn ghost', text: 'Count GL lines per year', title: 'One read-only count request per year not counted yet (meta.total only)', disabled: ys.busy || Boolean(ys.error) || years.every(y => y.count), onclick: () => ctx.countYears() }),
       el('span', { class: 'muted', text: ys.busy ? 'Listing the years…' : ys.fetchedAt ? `Listed ${dateTime(ys.fetchedAt)}${ys.oldestFy ? ` · oldest year with lines: ${fyLabel(ys.oldestFy)}` : ''}.` : '' })),
     dataTable({ headers: ['Year', 'Dates', 'GL lines (all accounts)', 'Status', ''], numeric: [2],
       rows: years.map(y => Object.assign([fyLabel(y.fy), y.from ? `${formatDate(y.from)} – ${formatDate(y.to ?? y.from)}` : '—',
-        y.count?.state === 'ok' ? y.count.lines : y.count?.state === 'error' ? 'N/A' : '—', status(y),
+        y.count?.state === 'ok' ? y.count.lines : y.count?.state === 'error' ? 'N/A' : y.count?.state === 'counting' ? 'Counting…' : 'Not counted (on request)', status(y),
         y.fy === ctx.view.fy ? 'Selected' : { node: el('button', { type: 'button', class: 'link-btn', text: 'Select', onclick: e => { e.stopPropagation(); ctx.selectYear(y.fy); } }), text: '' }], { y })),
       onRow: cells => ctx.selectYear(cells.y.fy) }));
+}
+
+// ---------- data states and lines without a CAD equivalent ----------
+/** The five data states used on every KPI, table and source in the dashboard. */
+function stateLegendPanel() {
+  return el('section', { class: 'card panel wide', id: 'panel-states' },
+    el('div', { class: 'panel-head' }, el('div', { class: 'panel-titles' }, el('h3', { class: 'panel-title' }, icon('info', 16), el('span', { text: 'Data States' })),
+      el('p', { class: 'panel-sub', text: 'Every KPI, source and reconciliation carries one of these states. A missing figure is never shown as zero.' }))),
+    el('dl', { class: 'facts state-legend' }, ...STATE_LEGEND.flatMap(([k, text]) => [el('dt', {}, stateChip(k)), el('dd', { text })])));
+}
+
+/**
+ * Posted lines without a CAD equivalent: by natural account × source currency, by subsidiary and record type, and the
+ * cause per transaction (read on request). Nothing is converted: the lines stay in their original currency.
+ */
+const cadCheck = { text: '' };
+function missingCadPanel(ctx) {
+  const v = ctx.view;
+  const rows = v.actualRows.filter(r => itCad(r) === null);
+  const priorRows = v.priorActualRows?.filter(r => itCad(r) === null) ?? null;
+  const memo = ctx.cadDiagnosis?.() ?? null;
+  const diag = diagnoseMissingCad(rows, null, { headers: ctx.state.vendors, known: memo?.known, error: memo?.error ?? null });
+  const e = missingCadEvidence(rows, v.actualRows, ctx.state.vendors, diag);
+  const cause = rows.length ? missingCadCause(diag) : '';
+  const CAUSE = { 'cad-on-other-lines': ['warning', 'CAD on other lines'], 'no-cad-on-transaction': ['warning', 'No CAD on any line'], 'not-checked': ['info', 'Not checked'] };
+  const check = el('button', { type: 'button', class: 'btn', id: 'check-missing-cad', text: memo?.busy ? 'Reading the transactions…' : diag.checked ? 'Check the cause again' : 'Check the cause',
+    disabled: Boolean(memo?.busy) || !rows.length || ctx.state.loading,
+    title: 'Reads every GL line of the affected transactions (read-only GET, up to 100 transactions a request) and keeps only counts and line numbers.',
+    onclick: async () => { await ctx.checkMissingCad(t => { cadCheck.text = t; }); cadCheck.text = ''; } });
+  const state = !v.loadComplete && !rows.length ? 'loading' : rows.length ? 'partial' : 'complete';
+  const open = (list, label) => ctx.goExplorer(list.map(r => r.lineKey), label);
+  return el('section', { class: 'card panel wide', id: 'panel-missing-cad' },
+    el('div', { class: 'panel-head' }, el('div', { class: 'panel-titles' }, el('h3', { class: 'panel-title' }, icon('alert', 16), el('span', { text: 'Lines Without a CAD Equivalent' })),
+      el('p', { class: 'panel-sub', text: `${periodText(v)} · posted IT lines whose middleware CAD equivalent (cadAmount) is empty. They are kept in their original currency and excluded from every CAD total (N/A, not zero); the dashboard applies no exchange rate of its own.` }))),
+    el('p', { class: 'caption' }, stateChip(state, rows.length ? `${num(rows.length)} of ${num(v.actualRows.length)} posted lines without CAD` : ''), ' ',
+      rows.length ? `${num(e.transactionCount)} transaction(s) on ${num(e.accounts.length)} natural account(s), in ${e.byBaseCurrency.map(c => c.key).join(', ')}. ${cause}` : v.loadComplete ? 'Every posted line in scope has a CAD equivalent.' : 'Lines are still loading.',
+      priorRows ? ` Same period last year: ${num(priorRows.length)} of ${num(v.priorActualRows.length)} posted lines without CAD.` : ''),
+    rows.length ? el('div', { class: 'stack' },
+      dataTable({ headers: ['Natural account', 'Group', 'Source currency', 'Subsidiary', 'Record types', 'Lines', 'Transactions', 'Amount (source currency, ledger sign)', 'CAD'], numeric: [5, 6, 7],
+        rows: e.byAccountCurrency.map(x => Object.assign([`${x.account}${x.accountName ? ' · ' + String(x.accountName).split(' : ').at(-1) : ''}`, x.category, x.currency, x.subsidiaries.join(', '), x.recordTypes.map(recordLabel).join(', '), x.lines, x.transactions,
+          { text: money(x.amount, x.currency), value: x.amount }, 'N/A (not zero)'], { x })),
+        onRow: cells => open(cells.x.rows, `No CAD equivalent · ${cells.x.account} · ${cells.x.currency}`) }),
+      el('div', { class: 'row-actions' }, check, el('span', { class: 'muted', text: memo?.busy ? cadCheck.text || 'Reading…' : memo?.checkedAt ? `Checked ${dateTime(memo.checkedAt)} · ${num(memo.requests ?? 0)} request(s)${memo.error ? ` · stopped: ${memo.error}` : ''}` : 'Not checked yet: reads only the affected transactions.' })),
+      dataTable({ headers: ['Transaction', 'Type', 'Date', 'Source currency', 'In scope without CAD', 'Posting lines', 'With CAD', 'Without CAD', 'Line numbers without CAD', 'Cause'], numeric: [4, 5, 6, 7],
+        rows: diag.transactions.map(t => Object.assign([t.tranId ?? t.transactionId, recordLabel(t.recordType), t.tranDate ?? '—', t.currency ?? '—', t.inScope, t.postingLines ?? '—', t.withCad ?? '—', t.withoutCad ?? '—',
+          t.missingRanges ? `${t.missingRanges}${t.pattern === 'trailing' ? ' (trailing block)' : ''}` : '—', chipCell(...CAUSE[t.classification])], { t })),
+        onRow: cells => ctx.openTransaction({ transactionId: cells.t.transactionId, tranId: cells.t.tranId, recordType: cells.t.recordType }) }),
+      el('p', { class: 'caption', text: `Remedy: ${diag.remedy}` })) : null);
 }
 
 // ---------- natural account discovery and scope ----------
@@ -1505,15 +1601,19 @@ function discoveryPanel(ctx) {
     title: 'Reads every month again from the middleware (bypasses the server cache), to pick up renamed, moved or new natural accounts.',
     onclick: () => void ctx.discoverMonths([...dir.months.keys()].sort().reverse(), { refresh: true }) });
   const months = [...dir.months.values()].sort((a, b) => b.month.localeCompare(a.month));
+  const restored = ctx.state.discovery?.restored ?? null;
+  const staleCount = months.filter(m => m.stale).length;
+  const SOURCE_LABEL = { browser: 'This browser (reused)', 'server cache': 'Server cache', read: 'Middleware' };
   return el('section', { class: 'card panel wide', id: 'panel-discovery' },
     el('div', { class: 'panel-head' }, el('div', { class: 'panel-titles' }, el('h3', { class: 'panel-title' }, icon('refresh', 16), el('span', { text: 'Natural Account Discovery (General Ledger)' })),
       el('p', { class: 'panel-sub', text: 'The middleware has no chart-of-accounts endpoint, so natural accounts are read from every GL line of each month: internal id, number, NetSuite name path, type and line counts only (never amounts). The selected year’s months are read in the background, one at a time and never while lines load; months of ended years are kept by the server for days.' }))),
-    el('p', { class: 'caption' }, chip(cov.state === 'complete' ? 'ok' : cov.state === 'checking' ? 'info' : cov.state === 'none' ? 'na' : 'warning', cov.state === 'complete' ? 'Year covered' : cov.state === 'checking' ? 'Reading' : cov.state === 'none' ? 'No months' : 'Gap'), ' ', cov.text),
+    el('p', { class: 'caption' }, stateChip(cov.state === 'complete' ? 'complete' : cov.state === 'checking' ? 'loading' : cov.state === 'none' ? 'unavailable' : 'partial', cov.state === 'complete' ? 'year covered' : cov.state === 'none' ? 'no months' : cov.state === 'checking' ? '' : 'gap'), ' ', cov.text),
+    restored?.months ? el('p', { class: 'caption', id: 'discovery-reuse' }, stateChip(staleCount ? 'partial' : 'complete', staleCount ? 're-reading' : ''), ' ', `${num(restored.reused)} completed month(s) reused from this browser (saved ${dateTime(restored.savedAt)}) instead of being read again; ${num(restored.months - restored.reused)} recent month(s) re-read in the background${staleCount ? `, ${num(staleCount)} still to go` : ''}. The current and previous months are always re-read, other months of the current year after 7 days, months of ended years after 30 days. Account names and line counts only: no amounts.`) : null,
     el('div', { class: 'row-actions discovery-controls' }, yearSelect, readYear, reread,
       el('span', { class: 'muted', text: busy ? 'Reading the general ledger…' : `${num(dir.accounts.size)} GL accounts discovered in ${num(dir.months.size)} month(s).` })),
     dataTable({ headers: ['Month', 'GL lines read', 'Reported by middleware', 'Lines without an account', 'Accounts found', 'Status', 'Source', 'Read at'], numeric: [1, 2, 3, 4],
       rows: months.map(m => [monthLabel(m.month), m.lines, m.expected ?? '—', m.withoutAccount ?? '—', m.accounts,
-        m.complete ? chipCell('ok', 'Complete') : chipCell('warning', 'Incomplete (re-read)'), m.cached ? 'Server cache' : 'Middleware', dateTime(m.fetchedAt)]) }));
+        m.complete ? (m.stale ? stateCell('complete', 're-read due') : stateCell('complete')) : stateCell('partial', 'incomplete, re-read'), SOURCE_LABEL[m.source] ?? (m.cached ? 'Server cache' : 'Middleware'), dateTime(m.fetchedAt)]) }));
 }
 
 /** Shown in every module until a scope root is chosen: the NetSuite parents found on the GL that hold expense accounts. */
