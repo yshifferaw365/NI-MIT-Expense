@@ -128,7 +128,8 @@ export function downloadCsv(filename, headers, rows) {
 // ---------- panel with functional view controls ----------
 const VIEW_META = { chart: ['chart', 'Chart'], table: ['table', 'Table'], trend: ['trend', 'Trend'], map: ['map', 'Map'] };
 /**
- * spec: { id, title, subtitle, icon, chart(ctx)->Node, table(ctx)->{headers,rows,numeric}, trend(ctx)->Node | string(reason),
+ * spec: { id, title, subtitle, icon, chart(ctx)->Node, table(ctx)->{headers,rows,numeric}, tableView(ctx)->Node (drawn in table mode instead of
+ *         the plain table; table still feeds the CSV export), trend(ctx)->Node | string(reason),
  *         map(ctx)->Node | string(reason), details(ctx)->detailsSpec, footer(ctx)->Node, compact }
  * A view given as a string is shown disabled, with that string as the explanation.
  */
@@ -144,7 +145,8 @@ export function panel(ctx, spec) {
   const draw = () => {
     body.replaceChildren();
     try {
-      if (mode === 'table') {
+      if (mode === 'table' && spec.tableView) body.append(spec.tableView(ctx, body)); // e.g. an expandable report; spec.table still exports
+      else if (mode === 'table') {
         const t = spec.table(ctx);
         body.append(t.rows.length ? dataTable(t) : el('p', { class: 'empty', text: t.empty ?? 'No rows in the current scope.' }));
       } else body.append(spec[mode](ctx, body));
@@ -223,6 +225,8 @@ export function kpiCard(kpi, { spark, onDetails } = {}) {
   how.addEventListener('click', () => { const open = formula.hidden; formula.hidden = !open; how.setAttribute('aria-expanded', String(open)); });
   return el('article', { class: 'card kpi' + (isNA(kpi.value) && !loading ? ' is-na' : '') + (loading ? ' is-loading' : '') + (kpi.partial ? ' is-partial' : '') + (st ? ' state-' + st.state : ''), 'data-kpi': kpi.id ?? null, 'aria-busy': loading ? 'true' : null },
     el('div', { class: 'kpi-head' }, el('span', { class: 'kpi-icon' }, icon(kpi.icon, 18)), el('span', { class: 'kpi-label', text: kpi.label })),
+    // The reporting basis of the figure (e.g. full-year budget vs year-to-date actuals), so different bases are never read as one.
+    kpi.basis ? el('div', { class: 'kpi-basis', title: kpi.basis.title ?? kpi.basis.text }, el('b', { text: kpi.basis.tag + ' · ' }), el('span', { text: kpi.basis.text })) : null,
     value, exact, secondary, change, status,
     kpi.note ? el('div', { class: 'kpi-note', text: kpi.note }) : isNA(kpi.value) && !loading ? el('div', { class: 'kpi-note', text: kpi.value.reason }) : null,
     spark ?? null,

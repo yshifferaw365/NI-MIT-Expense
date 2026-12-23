@@ -205,15 +205,17 @@ main{padding:6px 20px 32px;outline:none}
 .discovery-controls select{max-width:280px}
 /* Six pastel KPI cards: tinted background, accent top border and icon per measure; equal height in a row. */
 .kpi{--kpi-bg:#fff;--kpi-accent:var(--carmine);display:flex;flex-direction:column;gap:5px;padding:14px 14px 10px;background:var(--kpi-bg);border:1px solid color-mix(in srgb,var(--kpi-accent) 20%,#fff);border-top:4px solid var(--kpi-accent);border-radius:12px;box-shadow:0 1px 3px rgba(16,24,40,.06)}
-.kpi[data-kpi="budget"]{--kpi-bg:#eef4fc;--kpi-accent:#2f6db5}
-.kpi[data-kpi="actual"]{--kpi-bg:#fbeef0;--kpi-accent:#9D2130}
-.kpi[data-kpi="commitments"]{--kpi-bg:#fff5e3;--kpi-accent:#b7791f}
-.kpi[data-kpi="totalForecast"]{--kpi-bg:#f3effb;--kpi-accent:#6b4fa3}
-.kpi[data-kpi="available"]{--kpi-bg:#ebf7ef;--kpi-accent:#1e7b47}
-.kpi[data-kpi="availablePct"]{--kpi-bg:#e9f3fa;--kpi-accent:#1f6f99}
+.kpi[data-kpi="budget"],.kpi[data-kpi="br-budget"]{--kpi-bg:#eef4fc;--kpi-accent:#2f6db5}
+.kpi[data-kpi="actual"],.kpi[data-kpi="br-actual"]{--kpi-bg:#fbeef0;--kpi-accent:#9D2130}
+.kpi[data-kpi="commitments"],.kpi[data-kpi="br-commitments"]{--kpi-bg:#fff5e3;--kpi-accent:#b7791f}
+.kpi[data-kpi="totalForecast"],.kpi[data-kpi="br-totalForecast"]{--kpi-bg:#f3effb;--kpi-accent:#6b4fa3}
+.kpi[data-kpi="available"],.kpi[data-kpi="br-available"]{--kpi-bg:#ebf7ef;--kpi-accent:#1e7b47}
+.kpi[data-kpi="availablePct"],.kpi[data-kpi="br-availablePct"]{--kpi-bg:#e9f3fa;--kpi-accent:#1f6f99}
 .kpi-head{display:flex;align-items:center;gap:9px}
 .kpi-icon{color:var(--kpi-accent,var(--carmine));background:#fff;border-radius:999px;width:34px;height:34px;flex:none;display:grid;place-items:center;box-shadow:0 1px 2px rgba(16,24,40,.1)}
 .kpi-label{font-size:11.5px;font-weight:700;color:#3d4b57;text-transform:uppercase;letter-spacing:.05em;line-height:1.25}
+.kpi-basis{font-size:11.5px;font-weight:600;color:var(--bluegrey);line-height:1.3;margin-top:-1px}
+.kpi-basis b{font-weight:700;color:#2c3a46}
 .kpi-value{font-size:26px;font-weight:750;color:var(--ink);font-variant-numeric:tabular-nums;letter-spacing:-.01em;line-height:1.15;margin-top:2px}
 .kpi-secondary{font-size:12px;color:var(--bluegrey)}
 .kpi-change{font-size:12px;color:var(--bluegrey)}
@@ -439,6 +441,39 @@ body.report-open{overflow:hidden}
 @media (max-width:600px){.report-strip{grid-template-columns:repeat(2,minmax(0,1fr));gap:8px}.strip-item{padding:8px 10px}.strip-item strong{font-size:14px;overflow-wrap:normal;word-break:break-word}}
 .strip-item.negative strong{color:var(--critical)}
 .strip-item.warn strong{color:var(--warning)}
+.strip-link{font:inherit;text-align:left;cursor:pointer;color:inherit}
+.strip-link:hover{border-color:var(--carmine)}
+.strip-link:focus-visible{outline:2px solid var(--carmine);outline-offset:1px}
+.annual-ref{display:flex;flex-direction:column;gap:12px}
+.annual-strip{grid-template-columns:repeat(auto-fit,minmax(150px,1fr))}
+.annual-strip strong{font-size:15.5px;white-space:nowrap;overflow-wrap:normal}
+.annual-strip .muted{font-size:12px}
+.panel-foot{display:flex;flex-wrap:wrap;align-items:baseline;justify-content:space-between;gap:6px 14px;padding:8px 2px 0}
+.panel-foot .budget-status{flex:1 1 480px;margin:0}
+.cell-link{font:inherit;font-weight:600;font-variant-numeric:tabular-nums;padding:0;text-align:inherit}
+.br-head{display:flex;flex-direction:column;gap:10px}
+.br-title{display:flex;flex-wrap:wrap;align-items:center;gap:8px 12px}
+.br-title h2{margin:0;font-size:18px}
+.br-checks{display:flex;flex-wrap:wrap;gap:6px}
+.br-tree td.lvl-1{padding-left:26px}
+.br-tree td.lvl-2{padding-left:46px;color:var(--muted)}
+.br-tree tr.br-group td{font-weight:650;background:var(--tint)}
+.br-tree tr.br-total td{font-weight:700;border-top:2px solid var(--border)}
+.br-toggle{background:none;border:0;cursor:pointer;padding:0 6px 0 0;color:var(--bluegrey);font:inherit;font-weight:inherit;text-align:left}
+.br-toggle:hover{color:var(--carmine)}
+.br-toggle .caret{display:inline-block;width:12px;transition:transform .15s}
+.br-toggle[aria-expanded="true"] .caret{transform:rotate(90deg)}
+.br-more td{font-size:12px}
+.br-tree td.num{white-space:nowrap}
+.br-tree td:first-child{min-width:210px}
+.br-tree th,.br-tree td{padding-left:7px;padding-right:7px}
+.br-tree th{font-size:12px}
+.br-tree .cell-link{color:var(--ink);text-decoration:underline dotted var(--bluegrey);text-underline-offset:3px}
+.br-tree .cell-link:hover,.br-tree .cell-link:focus-visible{color:var(--carmine);text-decoration-color:var(--carmine)}
+.br-tree td.negative .cell-link,.br-tree td.negative{color:var(--critical)}
+.br-tree tr.br-line td{font-size:12.5px;padding-top:6px;padding-bottom:6px}
+.br-line-id{color:var(--muted);font-size:11.5px}
+.br-line-meta{color:var(--muted);font-size:12px}
 .report-section{background:var(--surface);border:1px solid var(--border);border-radius:var(--radius);box-shadow:var(--shadow);padding:14px 16px;display:flex;flex-direction:column;gap:10px;min-width:0}
 .report-section h3{margin:0;font-size:12.5px;text-transform:uppercase;letter-spacing:.05em;color:var(--carmine)}
 .report-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:14px}
@@ -569,6 +604,7 @@ td .link-btn{white-space:nowrap}
     </div>
     <div class="nav-group" role="group" aria-labelledby="nav-g1">
       <p class="nav-group-label" id="nav-g1">Budget &amp; Forecast</p>
+      <a href="#budgetreport" data-route="budgetreport" title="Budget Report"><svg class="icon" viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 4h18v16H3zM3 9h18M9 9v11M15 9v11"/></svg><span class="nav-label">Budget Report</span></a>
       <a href="#budget" data-route="budget" title="Budget vs. Actual"><svg class="icon" viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 20V10M10 20V4M16 20v-7M22 20H2"/></svg><span class="nav-label">Budget vs. Actual</span></a>
       <a href="#commitments" data-route="commitments" title="Forecast & Commitments"><svg class="icon" viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 17l6-6 4 4 7-8M15 7h5v5"/></svg><span class="nav-label">Forecast &amp; Commitments</span></a>
       <a href="#availability" data-route="availability" title="Budget Availability"><svg class="icon" viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 7h15a3 3 0 0 1 3 3v7a3 3 0 0 1-3 3H3zM3 7l12-4v4M17 13h.01"/></svg><span class="nav-label">Budget Availability</span></a>
@@ -680,6 +716,7 @@ td .link-btn{white-space:nowrap}
 <main id="main" tabindex="-1">
   <div class="page-head"><h2 id="page-title">Executive Overview</h2><p id="page-sub" class="muted"></p></div>
   <section class="tab" id="tab-overview" aria-label="Executive Overview"></section>
+  <section class="tab" id="tab-budgetreport" aria-label="Budget Report" hidden></section>
   <section class="tab" id="tab-budget" aria-label="Budget and Payments" hidden></section>
   <section class="tab" id="tab-transactions" aria-label="Transaction Explorer" hidden></section>
   <section class="tab" id="tab-vendors" aria-label="Vendors" hidden></section>

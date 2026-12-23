@@ -17,7 +17,7 @@ const month = (accountId, m, cad, o = {}) => ({ accountId, accountNumber: null, 
 
 test('budget lines are read only under known field names; anything inexact is excluded with its reason', () => {
   assert.deepEqual(normalizeBudgetLine({ accountId: '9101', month: '2026-04', currency: 'CAD', amount: '12.345' }).row,
-    { lineId: null, budgetId: null, accountId: '9101', accountNumber: null, accountName: null, from: '2026-04-01', to: '2026-04-30', month: '2026-04', granularity: 'month', subsidiary: null, subsidiaryId: null, currency: 'CAD', amount: 12.345, cad: 12.35, category: null, version: null });
+    { lineId: null, budgetId: null, budgetName: null, accountId: '9101', accountNumber: null, accountName: null, from: '2026-04-01', to: '2026-04-30', month: '2026-04', granularity: 'month', subsidiary: null, subsidiaryId: null, currency: 'CAD', amount: 12.345, cad: 12.35, category: null, version: null, segments: {} });
   // A NetSuite posting-period name and nested account/subsidiary objects.
   const named = normalizeBudgetLine({ account: { id: 9102, number: '7102' }, postingPeriod: 'May 2026', subsidiary: { name: 'Syn Sub A', id: '3' }, currency: 'USD', amount: 10, amountCad: 13.5 });
   assert.deepEqual([named.row.accountId, named.row.month, named.row.subsidiary, named.row.cad], ['9102', '2026-05', 'Syn Sub A', 13.5]);

@@ -7,11 +7,11 @@
 import { DATA_START, EMPTY_SCOPE, FISCAL, IT_MAPPING, YEAR_BASES, setItScope, setYearBasis } from './mapping.mjs';
 import { addDiscovery, buildScope, emptyDirectory, resolveRoot, restoreDiscovery, savedScope, scopeCandidates, storableDiscovery } from './scope.mjs';
 import {
-  BUDGET_NA, FORECAST_NA, NA_LABEL, STAGES, buildItView, itCad, fiscalYearOf, fyLabel, isItActual, isNA, itAccount,
-  itAccountIds, itAccounts, currentMapping, loadPlan, periodOptions, stageOf, vendorOf, formatDate, fiscalMonths, fiscalRange, monthLabel, na
+  NA_LABEL, STAGES, buildItView, itCad, fiscalYearOf, fyLabel, isItActual, isNA, itAccount,
+  itAccountIds, itAccounts, currentMapping, loadPlan, periodOptions, periodRange, stageOf, vendorOf, formatDate, fiscalMonths, fiscalRange, monthLabel, na
 } from './model.mjs';
-import { budgetFor, budgetOfAccounts } from './budget.mjs';
-import { RENDERERS, planningTotal } from './views.mjs';
+import { budgetFor, budgetOfAccounts, budgetReport } from './budget.mjs';
+import { RENDERERS, budgetReportOf, planningTotal } from './views.mjs';
 import { applyPayments, documentsNeeded, paymentPosition, reconcileYear } from './payments.mjs';
 import { diagnoseMissingCad, diagnosisMemory } from './evidence.mjs';
 import { indexTransactions, readableLines, recordLabel } from './drill.mjs';
@@ -736,6 +736,13 @@ const ctx = {
   onLayout: fn => layoutFns.push(fn),
   openReport: spec => openReport(ctx, { module: ROUTES[state.route]?.label ?? TAB_LABEL[state.tab], ...spec }),
   openDetails: spec => ctx.openReport(spec),
+  /**
+   * The budget report model behind a budget figure: 'annual' = the full-year approved budget against actuals of the
+   * fiscal year to date (the Budget Report page's model); 'period' = the selected period's own budget lines.
+   */
+  budgetReport: basis => (basis === 'period'
+    ? budgetReport(view, { result: view.budget, total: view.payments?.position?.budget, basis: 'period', poRows: state.poRows, documents: state.documents, vendors: state.vendors, filters: state.filters, poLoaded: view.payments?.poLoaded })
+    : budgetReportOf(ctx)),
   openTransaction: row => ctx.openReport({ kind: 'transaction', transactionId: String(row.transactionId), label: `${row.tranId ?? 'Transaction'} · ${recordLabel(row.recordType)}` }),
   fetchTransaction,
   loadDocuments,
@@ -853,10 +860,54 @@ function noteYearCheck() {
 }
 
 let lastPriorState = '';
+// ---------- annual budget basis ----------
+/**
+ * The full fiscal year, for the annual budget: the selected year's approved budget (NetSuite holds it as one full-year
+ * amount per natural account) against the actuals posted in the fiscal year to date and the open purchase orders, with
+ * the filters in force. It is the Full fiscal year view itself (same lines, same rules), kept while nothing it depends on
+ * changes. Never a phased or pro-rated budget.
+ */
+let annualMemo = { sig: '', full: null };
+function fullYearView() {
+  const sig = [FISCAL.startMonth, state.fy, TODAY, state.requests, state.loading, state.rows.length, state.poRows.length, state.documents.size, state.vendors.size,
+    chainOrder().filter(c => c.done).length, state.budget?.key, state.budget?.state, state.budget?.complete, state.budget?.fetchedAt, state.budgetVersion,
+    JSON.stringify(state.filters), IT_MAPPING.parent, itAccountIds().join(','), state.sources?.budget?.httpStatus ?? ''].join('|');
+  if (annualMemo.sig === sig && annualMemo.full) return annualMemo.full;
+  const full = buildItView(viewInput({ period: 'full' }));
+  applyPayments(full, paymentPosition(full, { headers: state.vendors, documents: state.documents, poRows: state.poRows, filters: state.filters, budget: budgetOfView(full) }));
+  annualMemo = { sig, full };
+  return full;
+}
+/**
+ * The budget basis of the view. The period's own budget when NetSuite states one for it exactly (the full fiscal year, or
+ * phased lines). Otherwise, when the period runs from the first day of the fiscal year to date (Year to date), its
+ * actuals are the fiscal year's actuals to date, so the budget figures are the full-year budget's, on the annual basis
+ * and labelled so. Any other period (a quarter, a month) keeps its budget N/A: an annual budget is never phased.
+ */
+function budgetBasisOf(v, periodBudget) {
+  // While the budget is not read yet (loading, or refused), the full year has nothing to add when its window is the
+  // period's (Year to date of the current year): the period view stands for it and the full-year view is not built.
+  const settled = state.budget?.state === 'ok';
+  const fullRange = v.range.period === 'full' ? v.range : periodRange(state.fy, 'full', TODAY);
+  if (v.range.period === 'full' || (!settled && fullRange.from === v.range.from && fullRange.to === v.range.to)) return { full: null, sameWindow: true, basis: 'period', budget: periodBudget };
+  const full = fullYearView();
+  const sameWindow = !full || (full.range.from === v.range.from && full.range.to === v.range.to);
+  const annualBudget = full ? full.payments.position.budget : periodBudget;
+  const useAnnual = Boolean(full) && sameWindow && typeof periodBudget !== 'number' && !periodBudget?.loading && typeof annualBudget === 'number';
+  return { full, sameWindow, basis: useAnnual ? 'annual' : 'period', budget: useAnnual ? annualBudget : periodBudget };
+}
 function render({ keepFocus } = {}) {
   if (!state.connected) return;
   view = buildItView(viewInput());
-  applyPayments(view, paymentPosition(view, { headers: state.vendors, documents: state.documents, poRows: state.poRows, filters: state.filters, planning: planningTotal(ctx), budget: budgetOfView(view) }));
+  const periodBudget = budgetOfView(view);
+  const b = budgetBasisOf(view, periodBudget);
+  if (b.basis === 'annual') view.budget = b.full.budget; // the full year's matched lines, per natural account
+  view.budgetBasis = b.basis;
+  view.periodBudget = periodBudget;
+  applyPayments(view, paymentPosition(view, { headers: state.vendors, documents: state.documents, poRows: state.poRows, filters: state.filters, planning: planningTotal(ctx), budget: b.budget, basis: b.basis }));
+  const full = b.full ?? view;
+  view.annual = { view: full, sameWindow: b.sameWindow, basis: b.basis, fy: full.fy, from: full.range.from, to: full.range.nominalTo, actualsTo: full.range.to,
+    budget: full.payments.position.budget, result: full.budget, position: full.payments.position, payments: full.payments, actual: full.actual.cad };
   noteYearCheck();
   // The prior-year comparison state (not loaded, loading, available, unavailable) is on the page for styling and
   // tests; an open report follows it when it changes.
@@ -1214,4 +1265,4 @@ document.querySelector('.shell').addEventListener('click', event => {
   if (link && !state.connected) { event.preventDefault(); setStatus('Connect first to open the modules.', true); }
 });
 $('today').textContent = formatDate(TODAY);
-$('budget-note').textContent = `${NA_LABEL}: ${BUDGET_NA.reason} ${FORECAST_NA.reason}`;
+$('budget-note').textContent = 'Approved budgets come from the NetSuite budget lines (read-only budget:read) and are used only once read completely and reconciled; where they cannot be read, budget figures show N/A with the reason, never zero. No approved forecast source is available, so forecast figures show N/A.';

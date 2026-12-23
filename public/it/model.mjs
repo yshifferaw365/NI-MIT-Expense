@@ -79,7 +79,7 @@ export function budgetStatus(sources = {}) {
   const b = sources.budget;
   if (!b) return dataStatus('loading', 'Checking the budget source…');
   if (b.httpStatus === 403) return dataStatus('unavailable', 'Budget endpoint answers HTTP 403: the key lacks budget:read.');
-  if (b.available) return dataStatus('unavailable', 'Budget endpoint readable; its fields are not yet confirmed for use.');
+  if (b.available) return dataStatus('complete', `Budget endpoint readable (HTTP ${b.httpStatus ?? 200}, read-only budget:read). Approved figures come from its budget lines once read completely and reconciled.`);
   return dataStatus('unavailable', `Budget source unavailable: ${b.reason ?? 'no response'}`);
 }
 /**
@@ -613,7 +613,7 @@ function kpis(view) {
     : prior.state === 'loading' ? 'Prior-year comparison loading…' : prior.state === 'notLoaded' ? 'Prior-year comparison not loaded'
       : 'Prior year: N/A before data start';
   const budget = budgetStatus(view.sources);
-  const needsBudget = dataStatus('unavailable', 'Needs the approved budget (budget source: HTTP 403).');
+  const needsBudget = dataStatus('unavailable', `Needs the approved budget (${budget.text})`);
   const ledger = ledgerStatus(view);
   const runRate = projection && !projection.complete ? { label: 'Run-rate projection (arithmetic, not a forecast)', value: projection.projection }
     : projection?.complete ? null : { label: 'Run-rate projection (arithmetic, not a forecast)', text: view.loadComplete ? 'N/A for this period' : 'Loading…' };
@@ -702,7 +702,7 @@ function alerts(view) {
   if (actual.large.length) push('large', 'info', `${actual.large.length} IT posting${actual.large.length === 1 ? '' : 's'} of ${formatCad(THRESHOLDS.largeCad, { compact: true })} or more`, `Largest: ${actual.large[0].tranId ?? '—'} · ${formatCad(itCad(actual.large[0]), { compact: true })}.`, keys(actual.large));
   if (health.freshness.ageHours !== null && health.freshness.ageHours > THRESHOLDS.staleHours) push('stale', 'warning', 'Source data may be stale', `Newest modification in the loaded lines is about ${Math.round(health.freshness.ageHours)} hours old.`);
   push('costCentre', 'info', 'Cost-centre rules unavailable', COST_CENTRE_NA.reason);
-  push('overBudget', 'info', 'Budget-based alerts unavailable', BUDGET_NA.reason + ' ' + BUDGET_NA.needs);
+  { const bs = view.sources?.budget; push('overBudget', 'info', 'Budget-based alerts unavailable', bs?.httpStatus === 403 ? BUDGET_NA.reason + ' ' + BUDGET_NA.needs : 'They need the approved budget for the period and natural accounts in view; until it is stated, no account is reported as over or under budget.'); }
   return out.sort((a, b) => SEVERITY[a.severity] - SEVERITY[b.severity]);
 }
 

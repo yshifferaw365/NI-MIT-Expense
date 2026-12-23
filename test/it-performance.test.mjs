@@ -233,7 +233,7 @@ test('every earlier module hash still opens, and every sidebar link has a route'
   const html = readFileSync(new URL('../public/it/index.html', import.meta.url), 'utf8');
   const links = [...html.matchAll(/data-route="([a-z]+)"/g)].map(m => m[1]);
   assert.deepEqual(links, NAV_GROUPS.flatMap(([, routes]) => routes), 'the static sidebar matches the navigation groups, in order');
-  assert.equal(links.length, 10);
+  assert.equal(links.length, 11);
   for (const id of links) assert.ok(ROUTES[id], id);
   for (const r of Object.values(ROUTES)) assert.ok(html.includes(`id="tab-${r.tab}"`), r.tab);
   for (const views of Object.values(SUBVIEWS)) for (const v of views) assert.ok(ROUTES[v]);

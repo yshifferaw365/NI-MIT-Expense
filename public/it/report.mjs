@@ -4,7 +4,7 @@
 // workbook loaded for this session only. Unavailable evidence is stated, never filled in.
 import { CATEGORY_COLORS, IT_MAPPING } from './mapping.mjs';
 import {
-  BUDGET_NA, FORECAST_NA, NA_LABEL, STATES, budgetLoadState, budgetSourceState, cadSignCorrected, formatDate, fyLabel, isItActual, itAccount, itCad, monthShort, underItParent, vendorOf
+  BUDGET_NA, FORECAST_NA, NA_LABEL, STATES, budgetLoadState, budgetSourceState, cadSignCorrected, formatDate, fyLabel, isItActual, isNA, itAccount, itCad, monthShort, underItParent, vendorOf
 } from './model.mjs';
 import {
   DIMENSIONS, RECOMMENDATIONS, UNIDENTIFIED, breakdown, changeDecomposition, dimensionKey, isJournal, monthlyTotals, monthsSpanned,
@@ -147,6 +147,7 @@ function draw() {
       });
     }
     else if (R.spec.kind === 'planning') drawPlanning(body);
+    else if (R.spec.kind === 'budget') drawBudget(body);
     else if (R.spec.kind === 'payments') drawPayments(body);
     else drawLines(body);
   } catch (error) {
@@ -775,6 +776,124 @@ function offsetText(a) {
   if (a.kind === 'reclass') return `IT debits ${fmt(a.it.debit)} are offset by IT credits ${fmt(a.it.credit)} on IT accounts within the same journal (net ${fmt(a.it.cad)}).`;
   if (a.offsetAccounts.length) return `The IT lines (net ${fmt(a.it.cad)}) are offset on ${a.offsetAccounts.map(x => `${x.accountNumber} ${x.accountName ? '· ' + String(x.accountName).split(' : ').at(-1) : ''} (${fmt(x.cadNet)})`).join(', ')}.`;
   return `All lines are on IT accounts (net ${fmt(a.it.cad)}).`;
+}
+
+// ---------- NetSuite budget lines (kind 'budget') ----------
+const BUDGET_SEGMENT_KEYS = ['project', 'restriction', 'region', 'costCentre', 'expenseCategory', 'fundCode', 'areaOfWork', 'activityCode', 'budgetLine'];
+const SEGMENT_NAMES = { project: 'Project', restriction: 'Restriction', region: 'Region', costCentre: 'Cost centre', expenseCategory: 'Expense category', fundCode: 'Fund code', areaOfWork: 'Area of work', activityCode: 'Activity code', budgetLine: 'Budget line' };
+const valueOf = x => (typeof x === 'number' ? x : null);
+const budText = x => (typeof x === 'number' ? fmt(x) : x?.loading ? 'Loading…' : NA_LABEL);
+const pctText = x => (typeof x === 'number' ? pct(x, 1) : x?.loading ? 'Loading…' : NA_LABEL);
+function budgetRowState(x, ledger) {
+  if (x.budget?.loading) return 'loading';
+  if (x.budget?.na) return 'unavailable';
+  const cs = x.commitmentStatus?.state;
+  if (cs === 'loading' || ledger?.state === 'loading') return 'loading';
+  if (cs === 'partial' || cs === 'error' || ledger?.state === 'partial' || x.commitments?.range) return 'partial';
+  return 'complete';
+}
+const commitShown = x => commitmentDisplay(x.commitments, fmt, x.commitmentStatus);
+/** The drill crumb of a natural account in the posted GL lines (the key the account dimension gives its lines). */
+function glAccountCrumb(src, account) {
+  const sample = [...(src.fyActualRows ?? []), ...src.actualRows].find(r => String(r.accountId ?? '') === String(account.id) || (account.number != null && String(r.accountNumber) === String(account.number)));
+  return { dim: 'account', key: sample ? DIMENSIONS.account.key(sample) : String(account.number ?? account.id), label: account.label };
+}
+/**
+ * The NetSuite budget behind a budget figure: groups → natural accounts → the budget lines themselves (line id, NetSuite
+ * budget, version, period, entity, currency, segments, amount), with Budget, Actuals, Hard Commitments, Total Forecast,
+ * Budget Available and Budget Available % at every level (the dashboard's budget report model, never recomputed here).
+ * On the annual basis: the full-year approved budget against actuals posted in the fiscal year to date.
+ */
+function drawBudget(body) {
+  R.exportTables = [];
+  const ctx = R.ctx, v = ctx.view;
+  const rep = ctx.budgetReport(R.spec.basis);
+  const a = v.annual;
+  const annual = R.spec.basis !== 'period';
+  const src = annual ? a?.view : v;
+  if (!rep || !src) { body.append(el('p', { class: 'empty', text: 'The budget appears once the selected year has loaded.' })); R.exports = { name: R.spec.title, scope: [['Status', 'Not loaded']], tables: [] }; return; }
+  const ledger = src.payments?.ledger;
+  // The level: a crumb names a group or a natural account (a natural account alone finds its group).
+  let groupKey = R.crumbs.find(c => c.bud === 'group')?.key ?? null;
+  const accountId = R.crumbs.find(c => c.bud === 'account')?.key ?? null;
+  if (accountId && !groupKey) groupKey = rep.groups.find(g => g.accounts.some(x => String(x.id) === String(accountId)))?.key ?? null;
+  const group = groupKey ? rep.groups.find(g => g.key === groupKey) : null;
+  const account = accountId ? (group ?? { accounts: rep.accounts }).accounts.find(x => String(x.id) === String(accountId)) : null;
+  const x = account ?? group ?? rep.total;
+  const levelName = account ? account.label : group ? group.label : 'All natural accounts in scope';
+  const actualsSpan = `${formatDate(src.range.from)} – ${formatDate(src.range.to)}`;
+  const basisText = annual ? `${fyLabel(v.fy)} · full-year approved budget (${formatDate(a.from)} – ${formatDate(a.to)}, not phased) · actuals posted ${actualsSpan} · open purchase orders at ${formatDate(v.today)}`
+    : `${fyLabel(v.fy)} · ${v.range.label} · budget, actuals and commitments for ${actualsSpan}`;
+  const st = budgetRowState(x, ledger);
+  const cm = commitShown(x);
+  body.append(el('header', { class: 'report-head' },
+    el('p', { class: 'eyebrow', text: `Budget Report · ${annual ? 'annual basis' : 'reporting period'} · NetSuite budget lines` }),
+    el('h2', { id: 'report-title', text: levelName }),
+    el('p', { class: 'report-scope', text: basisText + (activeFilters().length ? ' · ' + activeFilters().join(' · ') : '') }),
+    el('p', {}, chip(STATES[st].tone, STATES[st].label), el('span', { class: 'muted', text: ` ${isNA(x.budget) ? x.budget.reason : st === 'complete' ? 'Budget, actuals and commitments read completely; the figures below reconcile with their source.' : st === 'partial' ? (x.commitmentStatus?.text ?? ledger?.text ?? '') : ''}` }))));
+  body.append(strip([
+    [annual ? 'Budget (full year)' : 'Budget', budText(x.budget), isNA(x.budget) ? (x.budget.loading ? 'budget lines loading' : 'no budget lines read') : `${num(x.budgetLines.length)} budget line${x.budgetLines.length === 1 ? '' : 's'}`],
+    ['Actuals', fmt(x.actual ?? null), annual ? 'fiscal year to date' : v.range.label],
+    ['Hard Commitments', cm.text, 'open POs'],
+    ['Total Forecast', budText(x.totalForecast), 'actuals + commitments'],
+    [annual ? 'Remaining (annual)' : 'Remaining', budText(x.remaining), 'budget − actuals', valueOf(x.remaining) < 0 ? 'negative' : null],
+    [annual ? 'Budget Available (annual)' : 'Budget Available', budText(x.available), 'budget − Total Forecast', valueOf(x.available) < 0 ? 'negative' : null],
+    [annual ? 'Budget Available % (annual)' : 'Budget Available %', pctText(x.availablePct), 'available ÷ budget']
+  ]));
+  const measureRow = y => [{ text: budText(y.budget), value: valueOf(y.budget) }, { text: fmt(y.actual ?? null), value: y.actual ?? null }, { text: commitShown(y).text, value: commitShown(y).value },
+    { text: budText(y.totalForecast), value: valueOf(y.totalForecast) }, { text: budText(y.available), value: valueOf(y.available), cls: valueOf(y.available) < 0 ? 'negative' : '' }, { text: pctText(y.availablePct), value: valueOf(y.availablePct) },
+    { node: chip(STATES[budgetRowState(y, ledger)].tone, STATES[budgetRowState(y, ledger)].label), text: STATES[budgetRowState(y, ledger)].label }];
+  const measureHeaders = [annual ? 'Budget (full year)' : 'Budget', annual ? 'Actuals (FY to date)' : 'Actuals', 'Hard Commitments', 'Total Forecast', 'Budget Available', 'Budget Available %', 'Status'];
+  if (!account) {
+    const items = group ? group.accounts : rep.groups;
+    const headers = [group ? 'Natural account' : 'Natural account group', group ? 'Number' : 'Natural accounts', 'Budget lines', ...measureHeaders];
+    const rows = items.map(y => Object.assign([y.label, group ? String(y.number ?? '—') : y.accounts.length, y.budgetLines.length, ...measureRow(y)],
+      { next: group ? { bud: 'account', key: y.id, label: y.label } : { bud: 'group', key: y.key, label: y.label } }));
+    R.exportTables.push({ name: group ? 'Natural accounts' : 'Groups', primary: true, headers, rows });
+    body.append(section(group ? `Natural accounts of ${group.label}` : 'Natural account groups',
+      hbarList({ items: items.filter(y => typeof y.budget === 'number').map(y => ({ label: y.label, cad: y.budget, next: rows.find(r => r[0] === y.label).next })), format: fmt, limit: 12, onSelect: i => push(i.next),
+        caption: `${annual ? 'Full-year budget' : 'Budget'} by ${group ? 'natural account' : 'group'}. Select one to open its ${group ? 'budget lines' : 'natural accounts'}.` }),
+      dataTable({ headers, numeric: [2, 3, 4, 5, 6, 7, 8], rows, onRow: cells => push(cells.next) })));
+  } else {
+    const lines = [...account.budgetLines].sort((p1, p2) => Math.abs(p2.cad) - Math.abs(p1.cad) || String(p1.lineId).localeCompare(String(p2.lineId)));
+    const segs = BUDGET_SEGMENT_KEYS.filter(k => lines.some(r => r.segments?.[k]));
+    const lineSum = Math.round(lines.reduce((t, r) => t + r.cad, 0) * 100) / 100;
+    const agrees = typeof account.budget === 'number' && Math.abs(lineSum - account.budget) < 0.005;
+    body.append(section('Natural account', facts([['Natural account', account.label], ['Number', String(account.number ?? '—')], ['NetSuite path', account.name ?? account.path?.join(' : ') ?? '—'], ['Group', group?.label ?? account.category ?? '—'],
+      ['Budget lines', `${num(lines.length)} (each counted once, by its line id)`], ['Σ budget lines', `${fmt(lineSum)} ${typeof account.budget === 'number' ? (agrees ? '= Budget ✓' : `≠ Budget ${fmt(account.budget)} ✗`) : `(Budget ${NA_LABEL}: ${account.budget?.reason ?? ''})`}`]]),
+    el('div', { class: 'report-controls' },
+      el('button', { type: 'button', class: 'btn ghost small', id: 'budget-gl-lines', text: 'Posted GL lines on this account →', onclick: () => ctx.openReport({ title: `Actuals · ${account.label}`, rows: src.actualRows, path: ['vendor', 'product', 'transaction'], start: [glAccountCrumb(src, account)], measure: 'Actual expenditure (posted GL)', scope: basisText, compare: null, formula: 'Σ CAD equivalent (ledger sign) of posted GL lines on the natural account.' }) }),
+      el('button', { type: 'button', class: 'btn ghost small', text: 'Open purchase orders →', onclick: () => ctx.openReport({ kind: 'payments', title: 'Hard Commitments', focus: 'commitments' }) }))));
+    const headers = ['Line id', 'NetSuite budget', 'Version', 'Period', 'Entity', 'Currency', ...segs.map(k => SEGMENT_NAMES[k]), 'Amount', 'CAD'];
+    const rowsAll = lines.map(r => [r.lineId ?? '—', r.budgetName ?? r.budgetId ?? '—', r.version ?? '—', `${formatDate(r.from)} – ${formatDate(r.to)}`, r.subsidiary ?? '—', r.currency ?? '—', ...segs.map(k => r.segments?.[k] ?? '—'),
+      { text: money(r.amount, r.currency ?? 'CAD'), value: r.amount }, { text: fmt(r.cad), value: r.cad, cls: r.cad < 0 ? 'negative' : '' }]);
+    R.exportTables.push({ name: 'Budget lines', primary: true, headers, rows: rowsAll });
+    const pages = Math.max(1, Math.ceil(rowsAll.length / PAGE));
+    R.page = Math.min(R.page, pages - 1);
+    const shown = rowsAll.slice(R.page * PAGE, (R.page + 1) * PAGE);
+    body.append(section(`NetSuite budget lines (${num(lines.length)})`,
+      lines.length ? dataTable({ headers, numeric: [headers.length - 2, headers.length - 1], rows: [...shown, ['Total', '', '', '', '', '', ...segs.map(() => ''), '', { text: fmt(lineSum), value: lineSum }]] }) : el('p', { class: 'empty', text: 'No approved budget line on this natural account for the fiscal year (budget 0).' }),
+      rowsAll.length > PAGE ? el('div', { class: 'pager' }, el('span', { text: `${num(R.page * PAGE + 1)}–${num(Math.min(rowsAll.length, (R.page + 1) * PAGE))} of ${num(rowsAll.length)}, largest first` }),
+        el('button', { type: 'button', class: 'btn ghost small', text: '‹ Previous', disabled: R.page === 0, onclick: () => { R.page -= 1; draw(); } }),
+        el('button', { type: 'button', class: 'btn ghost small', text: 'Next ›', disabled: R.page >= pages - 1, onclick: () => { R.page += 1; draw(); } })) : null,
+      el('p', { class: 'caption', text: 'Lines with the same account, period, entity and segments are separate NetSuite budget lines (distinct line ids), so each is added. Export (CSV or Excel) holds every line.' })));
+  }
+  const ck = rep.checks;
+  body.append(section('Reconciliation', list([
+    `Σ budget lines ${fmt(ck.linesSum)} on ${num(ck.lines)} line(s) (${num(ck.distinctLines)} distinct line ids) = Σ natural accounts ${ck.accountSum === null ? NA_LABEL : fmt(ck.accountSum)} ${ck.linesOk ? '✓' : '✗'}.`,
+    `Σ groups ${ck.groupSum === null ? NA_LABEL : fmt(ck.groupSum)} = Budget ${budText(rep.total.budget)} ${ck.groupsOk && ck.totalOk ? '✓' : '✗'}.`,
+    `Σ natural account actuals ${fmt(ck.actualSum)} = Actuals ${fmt(ck.actualTotal)} ${ck.actualOk ? '✓' : '✗'}.`,
+    'Total Forecast = Actuals + Hard Commitments; Budget Available = Budget − Total Forecast; Budget Available % = Budget Available ÷ Budget × 100; Remaining = Budget − Actuals.',
+    'Line totals per NetSuite budget record (line count and total) are checked when the lines are read: Data Health → Approved Budget Source.'
+  ])));
+  body.append(section('How the budget is read', list([
+    'Source: GET /api/v1/budget (the NetSuite budget records) and /api/v1/budget/lines?budgetId= through this server, read-only (scope budget:read). Only a complete read whose lines reconcile to the record’s line count and total is used.',
+    'Lines are matched to the scope by natural account internal id (or number), period, entity, currency and budget version. Several versions are never combined.',
+    annual ? 'The budget is the full-year amount NetSuite holds per natural account; it is never phased, pro-rated or converted. Actuals are the posted GL lines of the fiscal year to date.' : 'The period has its own budget lines in NetSuite.',
+    'A figure that cannot be stated is N/A with its reason, never zero.'
+  ])));
+  R.exports = { name: `Budget Report - ${levelName}`, scope: [['Basis', basisText], ['Level', levelName], ['Budget', valueOf(x.budget) ?? budText(x.budget)], ['Actuals', x.actual ?? ''], ['Hard Commitments', cm.value ?? cm.text],
+    ['Total Forecast', valueOf(x.totalForecast) ?? budText(x.totalForecast)], ['Budget Available', valueOf(x.available) ?? budText(x.available)], ['Budget Available %', valueOf(x.availablePct) ?? pctText(x.availablePct)], ['Status', STATES[st].label], ['Generated', new Date().toISOString()]], tables: R.exportTables };
 }
 
 // ---------- planning reference (session workbook) ----------
