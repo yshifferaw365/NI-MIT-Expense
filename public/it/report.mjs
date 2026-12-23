@@ -217,7 +217,7 @@ const treatmentLabel = kind => ({ credit: 'Credits', reversal: 'Reversals', jour
 /** Planning-reference figures for the scope, where the scope maps to workbook lines (account, category, product, group). */
 function planningScope(rows) {
   const c = dctx(), ref = c.reference;
-  if (!ref) return { na: 'Load the planning workbook in Budget Monitoring (session only) to compare.' };
+  if (!ref) return { na: 'Load the planning workbook in Budget vs. Actual › Budget & Payments (session only) to compare.' };
   const allowed = new Set(['category', 'account', 'product', 'planningGroup']);
   if (R.crumbs.some(x => x.rows || (x.dim && !allowed.has(x.dim)))) return { na: 'Not comparable at this level: the workbook is not split by this dimension.' };
   let lines = ref.lines;
@@ -287,7 +287,8 @@ function breakdownSection(rows, dim, b, decomposition) {
     tableRows.push(Object.assign([`${p.label} (prior period only)`, amountCell(0), '—', amountCell(0), amountCell(0), 0, 0, amountCell(p.prior), amountCell(p.change)], { item: null }));
   }
   R.exportTables.push({ name: 'Breakdown', headers, rows: tableRows });
-  const slot = dim === 'category' ? k => IT_MAPPING.accounts.findIndex(a => a.category === k) : () => -1;
+  const groups = R.ctx.view.mapping.groups ?? [];
+  const slot = dim === 'category' ? k => groups.find(g => g.key === k)?.slot ?? -1 : () => -1;
   const select2 = item => drillInto(dim, item);
   queueMicrotask(() => {
     if (R.mode === 'table' || (R.mode === 'trend' && trendReason)) {
@@ -328,7 +329,7 @@ function recordsSection(rows, title = 'Contributing source records') {
   const shown = sorted.slice(R.page * PAGE, (R.page + 1) * PAGE);
   const exportRow = r => [r.tranId, r.transactionId, r.lineKey, r.tranDate, r.postingPeriod, recordLabel(r.recordType), r.status, vendorText(r), r.accountNumber, r.accountName, itAccount(r)?.category ?? '',
     r.project, r.region, r.subsidiary, r.memo, treatmentOf(r, dctx()).label, productOf(r, dctx()).label, productOf(r, dctx()).evidence, r.baseCurrency, r.amount, itCad(r)];
-  R.exportTables.push({ name: 'Records', primary: true, headers: ['Txn ID', 'Internal ID', 'Line key', 'Date', 'Posting period', 'Source document', 'Status', 'Vendor', 'GL account', 'GL account name', 'IT category', 'Project', 'Region', 'Subsidiary', 'Description', 'Treatment', 'Product / service', 'Product evidence', 'Base currency', 'Amount (base)', 'CAD (ledger sign)'], rows: sorted.map(exportRow) });
+  R.exportTables.push({ name: 'Records', primary: true, headers: ['Txn ID', 'Internal ID', 'Line key', 'Date', 'Posting period', 'Source document', 'Status', 'Vendor', 'GL account', 'GL account name', 'Natural account group', 'Project', 'Region', 'Subsidiary', 'Description', 'Treatment', 'Product / service', 'Product evidence', 'Base currency', 'Amount (base)', 'CAD (ledger sign)'], rows: sorted.map(exportRow) });
   const head = el('tr', {}, ...RECORD_COLUMNS.map(([key, label], i) => {
     const th = el('th', { scope: 'col', class: i >= 8 ? 'num' : '', 'aria-sort': R.sort.key === key ? (R.sort.dir === 'asc' ? 'ascending' : 'descending') : 'none' });
     th.append(el('button', { type: 'button', class: 'sort', text: label + (R.sort.key === key ? (R.sort.dir === 'asc' ? ' ▲' : ' ▼') : ''), onclick: () => { R.sort = { key, dir: R.sort.key === key && R.sort.dir === 'desc' ? 'asc' : 'desc' }; R.page = 0; draw(); } }));
@@ -373,13 +374,13 @@ function observationsSection() {
 }
 
 function methodologySection(dim) {
-  const v = R.ctx.view, m = IT_MAPPING, h = v.health;
+  const v = R.ctx.view, m = v.mapping, h = v.health;
   return section('Methodology, scope and data availability', list([
     `Formula: ${R.spec.formula ?? 'Σ CAD equivalent of the contributing lines, keeping the ledger sign (debit positive, credit negative).'}`,
     `Reporting scope: ${scopeText()}.`,
     `Drill path: ${[R.spec.title, ...R.crumbs.map(c => (c.dim ? `${DIMENSIONS[c.dim].label} = ${c.label}` : c.label))].join(' › ')}; now broken down by ${DIMENSIONS[dim]?.label.toLowerCase() ?? dim}.`,
     'Currency: amounts are the middleware CAD equivalent; no exchange rate is applied in the dashboard. Lines without a CAD equivalent are counted but excluded from CAD totals. The sign always follows the ledger (debit − credit).',
-    `IT mapping: ${m.basis}, ${m.accounts.length} accounts under “${m.parent}” (version ${m.version}; ${m.status}).`,
+    `IT scope: ${m.basis}, ${m.accounts.length} approved natural accounts (numbers and internal ids) under “${m.parent}” (version ${m.version}; ${m.status}). Names, parents and groups are read from NetSuite on the loaded lines; no Natural Account Group field is available, so groups follow the NetSuite hierarchy below that parent.`,
     `Product or service: taken only from a genuine NetSuite item on the line or a unique, unconfirmed planning-workbook suggestion; otherwise “${UNIDENTIFIED}”. Memo text is shown, never used to classify.`,
     `Completeness: ${h.completeness.loadedMonths} of ${h.completeness.months} fiscal-year months loaded${v.loadComplete ? '' : ' (figures partial)'}; prior year ${h.completeness.priorLoaded} of ${h.completeness.priorMonths} months.`,
     ...(R.spec.notes ?? [])
@@ -438,6 +439,12 @@ function completenessSection(rows, t, b) {
     add('Fiscal-year months loaded', `${h.completeness.loadedMonths} of ${h.completeness.months}`, v.loadComplete ? 'ok' : 'warning', v.loadComplete ? 'Complete' : 'Partial');
     add('Line counts against the middleware totals', `${h.reconciliation.checkedChains} month chains checked · difference ${num(h.reconciliation.difference)} lines`, h.reconciliation.difference ? 'critical' : 'ok', h.reconciliation.difference ? 'Check' : 'Reconciled');
   }
+  if (h?.categories && !R.crumbs.length && R.spec.rows === v.actualRows) {
+    const c = h.categories;
+    add('Natural account groups add back to posted IT actual', `Σ ${fmt(c.sum)} across ${num(c.count)} groups vs ${fmt(c.total)}`, c.reconciled ? 'ok' : 'critical', c.reconciled ? 'Reconciled' : 'Check');
+  }
+  if (h?.mapping?.idMismatch) add('Approved natural-account internal ids match NetSuite', h.mapping.idMismatch.length ? h.mapping.idMismatch.map(a => `${a.number}: approved ${a.id}, seen ${a.seenIds.join('/')}`).join('; ') : `${num(h.mapping.items.filter(a => a.named).length)} of ${num(h.mapping.items.length)} accounts seen; all ids match`,
+    h.mapping.idMismatch.length ? 'critical' : 'ok', h.mapping.idMismatch.length ? 'Check' : 'Verified');
   add('CAD equivalents in this selection', `${num(t.lines - t.missingCad)} of ${num(t.lines)} lines`, t.missingCad ? 'warning' : 'ok', t.missingCad ? `${num(t.missingCad)} excluded (N/A)` : 'Complete');
   if (b) {
     const sum = Math.round(b.items.reduce((s, i) => s + (i.cad ?? 0), 0) * 100) / 100;
@@ -514,7 +521,7 @@ function evidenceSections(ev) {
         ['Difference (CAD)', fmt(d.difference)], ['Deviation', d.deviation === null ? 'N/A' : signedPct(d.deviation)], ['Lines in the month', num(d.lines)], ['Lines without CAD (excluded)', num(d.missingCad)]]),
         rowTable('Anomaly months', ['Month', 'CAD', 'Basis'], [1], months)),
       el('div', { class: 'report-grid' },
-        section('Contribution by IT category', contrib('Contribution by category', d.categories, 'IT category')),
+        section('Contribution by natural account group', contrib('Contribution by category', d.categories, 'Natural account group')),
         section('Contribution by vendor', contrib('Contribution by vendor', d.vendors, 'Vendor'))),
       section('Contribution by GL account', contrib('Contribution by account', d.accounts, 'GL account')),
       section(`Largest transactions in ${d.month}`, rowTable('Anomaly transactions', ['Txn ID', 'Date', 'Vendor', 'Document', 'GL accounts', 'Amount (base)', 'CAD'], [5, 6], d.transactions.slice(0, 25).map(t => txnRow(t)), openTx),
@@ -536,6 +543,18 @@ function evidenceSections(ev) {
       el('div', { class: 'report-grid' }, section('Pending by vendor', by('Pending by vendor', d.byVendor, 'Vendor')), section('Pending by GL account', by('Pending by account', d.byAccount, 'GL account')))
     ];
   }
+  if (ev.kind === 'accounts') {
+    // The natural accounts behind a KPI: NetSuite names and groups, the approved-id check, actual and budget fields.
+    const rows = d.accounts.map(a => Object.assign([a.group, a.number, a.name ?? 'Not seen on loaded lines', a.id ?? '—',
+      a.idMatches === false ? { node: chip('critical', 'Id differs'), text: 'Id differs' } : a.named ? { node: chip('ok', 'Verified'), text: 'Verified' } : { node: chip('na', 'No lines'), text: 'No lines' },
+      amountCell(a.actual), a.share === null ? '—' : pct(a.share, 1), num(a.lines), d.budgetText, d.budgetText, d.budgetText], { a }));
+    return [section(`Contributing natural accounts (${num(d.accounts.length)} approved IT accounts · ${num(d.groups)} groups)`,
+      facts([['Source', 'NetSuite GL account on each posted line (GET /api/v1/transactions/lines): internal id, number, name path, type'], ['Scope', d.scope], ['Grouping', d.grouping], ['Period', d.period],
+        ['Σ natural accounts', `${fmt(d.sum)} · posted IT actual ${fmt(d.total)} · ${d.reconciled ? 'reconciled' : 'difference ' + fmt(d.sum - d.total)}`]]),
+      rowTable('Natural accounts', ['Group', 'Account', 'NetSuite name', 'Internal id', 'Id check', 'Actual (CAD)', 'Share', 'Lines', 'Approved budget', 'Remaining', 'Utilization'], [5, 6, 7], rows,
+        cells => cells.a?.lines && push({ dim: 'account', key: cells.a.key, label: cells.a.label })),
+      el('p', { class: 'caption', text: 'Select an account for its vendors, products and transactions. Budget columns stay N/A until an approved budget by natural account is readable.' }))];
+  }
   if (ev.kind === 'missingCad') {
     const r = d.reconciliation;
     const cur = (name, list, label, amountLabel) => rowTable(name, [label, 'Lines', 'Transactions', amountLabel, 'CAD impact'], [1, 2, 3],
@@ -548,7 +567,7 @@ function evidenceSections(ev) {
       el('div', { class: 'report-grid' },
         section('Original amounts by base currency', cur('By base currency', d.byBaseCurrency, 'Base currency', 'Amount (base)')),
         section('Original amounts by transaction currency', d.byTransactionCurrency.length ? cur('By transaction currency', d.byTransactionCurrency, 'Transaction currency', 'Amount (transaction currency)') : el('p', { class: 'muted', text: 'No transaction currency on these lines.' }))),
-      section('Affected GL accounts', rowTable('Affected accounts', ['GL account', 'IT category', 'Lines', 'Transactions', 'Original amounts', 'CAD'], [2, 3], accounts, cells => push({ rows: cells.a.rows, label: `No CAD · ${cells.a.account}` }))),
+      section('Affected GL accounts', rowTable('Affected accounts', ['GL account', 'Natural account group', 'Lines', 'Transactions', 'Original amounts', 'CAD'], [2, 3], accounts, cells => push({ rows: cells.a.rows, label: `No CAD · ${cells.a.account}` }))),
       section(`Exception list (${num(d.transactions.length)} transactions)`, rowTable('Exception list', ['Txn ID', 'Date', 'Vendor', 'Document', 'GL accounts', 'Amount (base)', 'CAD'], [5], d.transactions.map(t => txnRow(t)), openTx))
     ];
   }
@@ -680,7 +699,7 @@ async function drawTransaction(body, crumb, seq) {
       acct ? treatmentOf(l, c).label : 'Offset (not IT spend)', p ? { text: p.label, title: p.evidence, cls: p.label === UNIDENTIFIED ? 'muted' : '' } : '—',
       acct ? (l.accountName && !underItParent(l) ? 'Unmatched: outside IT parent' : 'Verified IT mapping') : '—'];
   });
-  const linesHeaders = ['Line', 'GL account', 'IT category', 'Project', 'Region', 'Subsidiary', 'Line memo', 'Amount (base, ledger sign)', 'CAD', 'Treatment', 'Product / service', 'Mapping'];
+  const linesHeaders = ['Line', 'GL account', 'Natural account group', 'Project', 'Region', 'Subsidiary', 'Line memo', 'Amount (base, ledger sign)', 'CAD', 'Treatment', 'Product / service', 'Mapping'];
   R.exportTables.push({ name: 'GL lines', primary: true, headers: linesHeaders, rows: lineRows });
   const pages = Math.max(1, Math.ceil(lineRows.length / PAGE));
   R.page = Math.min(R.page, pages - 1);
@@ -723,7 +742,7 @@ function drawPlanning(body) {
   const v = R.ctx.view;
   if (!ref) {
     body.append(el('header', { class: 'report-head' }, el('h2', { id: 'report-title', text: R.spec.title })),
-      section('Planning reference not loaded', list(['Load the budget review workbook in Budget Monitoring (“Load workbook, session only”). It is read in this browser tab only: never uploaded, stored or committed.', `Approved budget: ${NA_LABEL}. ${BUDGET_NA.reason}`])));
+      section('Planning reference not loaded', list(['Load the budget review workbook in Budget vs. Actual › Budget & Payments (“Load workbook, session only”). It is read in this browser tab only: never uploaded, stored or committed.', `Approved budget: ${NA_LABEL}. ${BUDGET_NA.reason}`])));
     R.exports = { name: 'Planning reference', scope: [['Status', 'Not loaded']], tables: [] };
     return;
   }
@@ -738,7 +757,7 @@ function drawPlanning(body) {
   const linked = pred => actualRows.filter(r => { const p = productOf(r, c); return p.status === 'suggested' && pred(p.line); });
   const title = lineNo ? `Planning line (row ${lineNo})` : item ?? group ?? R.spec.title;
   body.append(el('header', { class: 'report-head' },
-    el('p', { class: 'eyebrow', text: 'Budget Monitoring · Planning reference (workbook, unverified)' }),
+    el('p', { class: 'eyebrow', text: 'Budget & Payments · Planning reference (workbook, unverified)' }),
     el('h2', { id: 'report-title', text: title }),
     el('p', { class: 'report-scope', text: `${ref.fileName} · imported ${new Date(ref.importedAt).toLocaleString('en-CA')} · session only · not the approved budget · FY${fyTag} read as ${fyLabel(v.fy)}` })));
   let tableSpec, linkedRows;

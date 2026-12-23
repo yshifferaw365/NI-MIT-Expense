@@ -2,21 +2,21 @@
 // Every figure comes from the view built by model.mjs over live middleware lines in memory. Every amount, chart mark,
 // table row and exception opens a drill-down report (report.mjs) that traces it to its source GL lines.
 import {
-  BUDGET_NA, COST_CENTRE_NA, FORECAST_NA, NA_LABEL, RULES, STAGES, THRESHOLDS, itCad, fyLabel, isItActual, na,
+  BUDGET_NA, COST_CENTRE_NA, FORECAST_NA, NA_LABEL, RULES, STAGES, THRESHOLDS, itCad, fyLabel, isItActual, isNA, na,
   itAccount, monthLabel, monthLong, monthShort, monthEnd, monthOf, daysBetween, fiscalRange, queryLedger, stageOf, vendorOf, formatDate
 } from './model.mjs';
 import { CATEGORY_COLORS } from './mapping.mjs';
 import { DIMENSIONS, RECOMMENDATIONS, exceptionImpact, fiscalQuarterOf, quarterMonths, recordLabel, totals } from './drill.mjs';
 import { budgetReference, detectColumns, MEASURES, TEXT_ROLES, measureLabel, readXlsx } from './workbook.mjs';
 import {
-  COLORS, allocationBar, columnChart, donut, dotMap, gauge, hbarList, heatmapChart, lineChart, paretoChart, smallMultiples, sparkline, treemap
+  COLORS, allocationBar, columnChart, donut, dotMap, gauge, groupedBars, hbarList, heatmapChart, lineChart, paretoChart, smallMultiples, sparkline, treemap
 } from './charts.mjs';
 import { anomalyEvidence, duplicateEvidence, missingCadEvidence, pendingEvidence } from './evidence.mjs';
 import { PAYMENT_STATUS, SCHEDULED_NA, commitmentDisplay, commitmentStatus, paymentKpis, poCommitments } from './payments.mjs';
-import { cad, chip, dataTable, dateTime, el, icon, kpiCard, meter, money, naBlock, num, panel, pct, signedPct } from './ui.mjs';
+import { cad, chip, dataTable, dateTime, downloadCsv, el, icon, kpiCard, meter, money, naBlock, num, panel, pct, signedPct } from './ui.mjs';
 
 const C = v => cad(v, true);
-const NO_MAP = 'This analysis has no geographic dimension. Use “Spend by region” in Spending Analytics for the map.';
+const NO_MAP = 'This analysis has no geographic dimension. Use “Spend by region” in Vendors › Spend Analysis for the map.';
 const ALREADY_TREND = 'This analysis is already shown over time.';
 const catColor = slot => CATEGORY_COLORS[slot % CATEGORY_COLORS.length];
 const ACTUAL_PATH = ['account', 'product', 'vendor', 'transaction'];
@@ -113,46 +113,23 @@ export function planningTotal(ctx, prefix = 'budget') {
 }
 
 // ---------- reusable panels ----------
-function budgetVsActualPanel(ctx) {
-  const v = ctx.view;
-  const anomalyMonths = new Set(v.anomalies.map(a => a.month));
-  return panel(ctx, {
-    id: 'bva', icon: 'chart', title: 'Budget vs. Actual by Month', subtitle: 'CAD equivalent · posted IT GL lines · lighter = partial month · faded = outside period · select a month to drill down',
-    chart: (c, body) => columnChart({
-      width: body.clientWidth, labels: v.series.map(p => monthShort(p.month)), format: C,
-      series: [{ name: 'Actual (CAD)', color: COLORS.CARMINE, values: v.series.map(p => p.cad), partial: v.series.map(p => p.partial) }],
-      naSeries: ['Budget — N/A, data required'], dim: v.series.map(p => !p.inPeriod), marks: v.series.map(p => anomalyMonths.has(p.month)),
-      onSelect: i => openMonth(c, v.series[i].month, 'Budget vs. Actual by Month')
-    }),
-    table: () => ({
-      headers: ['Month', 'Budget', 'Actual (CAD)', 'Prior year (CAD)', 'Posted lines', 'Coverage'], numeric: [2, 3, 4],
-      rows: v.series.map(p => Object.assign([monthLong(p.month), NA_LABEL, p.cad === null ? 'N/A' : { text: cad(p.cad), value: p.cad }, p.prior === null ? 'N/A' : { text: cad(p.prior), value: p.prior }, p.lines,
-        p.future ? 'Future' : p.monthToDate ? 'Month to date' : p.partial ? 'Partial' : 'Complete'], { month: p.month })),
-      onRow: cells => openMonth(ctx, cells.month, 'Budget vs. Actual by Month')
-    }),
-    trend: ALREADY_TREND, map: NO_MAP,
-    details: c => detailsSpec(c, { title: 'Budget vs. Actual by Month', supporting: v.fyActualRows, path: ['quarter', 'month', 'category', 'transaction'], compare: fyCompare(v), scope: fyScope(v),
-      formula: 'Actual = Σ CAD equivalent of posted IT GL lines per calendar month. Budget per month needs budget phasing from the middleware budget endpoint (N/A).', rules: ['anomaly', 'load', 'yoy'], explain: FORECAST_ASSUMPTIONS.slice(2) })
-  });
-}
-
 function categoryPanel(ctx, kind = 'donut') {
   const v = ctx.view;
-  const items = v.mapping.accounts.map((a, slot) => {
-    const found = v.actual.categories.find(c => c.key === a.category);
-    return { key: a.category, label: a.category, value: found?.cad ?? 0, cad: found?.cad ?? 0, lines: found?.lines ?? 0, color: catColor(slot), account: a.number };
+  const items = v.mapping.groups.map(g => {
+    const found = v.actual.categories.find(c => c.key === g.key);
+    return { key: g.key, label: g.label, value: found?.cad ?? 0, cad: found?.cad ?? 0, lines: found?.lines ?? 0, color: catColor(g.slot), account: g.accounts.map(a => a.number).join(', ') };
   });
   const priorCats = v.prior.summary?.categories ?? [];
   const select = item => open(ctx, { title: 'IT Spend by Category', start: [crumb('category', item.key)], path: ['category', 'product', 'vendor', 'transaction'],
     formula: 'Σ CAD equivalent (ledger sign) of posted IT GL lines on the category’s mapped GL account.' });
   return panel(ctx, {
-    id: 'category-' + kind, icon: kind === 'donut' ? 'gauge' : 'chart', title: kind === 'donut' ? 'IT Spend by Category' : 'Category Treemap',
-    subtitle: 'IT category = GL sub-account under Information Technology · CAD equivalent · select a category to drill down',
+    id: 'category-' + kind, icon: kind === 'donut' ? 'gauge' : 'chart', title: kind === 'donut' ? 'IT Spend by Natural Account Group' : 'Natural Account Group Treemap',
+    subtitle: 'Groups from the NetSuite account hierarchy below Information Technology · CAD equivalent · select a group to drill down',
     chart: (c, body) => kind === 'donut'
       ? donut({ items, format: C, centerTop: C(v.actual.cad), centerBottom: 'IT spend', onSelect: select })
       : treemap({ width: body.clientWidth, items, format: C, onSelect: select }),
     table: () => ({
-      headers: ['Category', 'GL account', 'CAD equivalent', 'Share', 'Lines', 'Same period last year', 'Change'], numeric: [2, 3, 4, 5, 6],
+      headers: ['Natural account group', 'Natural accounts', 'CAD equivalent', 'Share', 'Lines', 'Same period last year', 'Change'], numeric: [2, 3, 4, 5, 6],
       rows: items.map(i => {
         const p = priorCats.find(x => x.key === i.key);
         const prior = v.prior.state === 'available' ? (p?.cad ?? 0) : null;
@@ -161,8 +138,8 @@ function categoryPanel(ctx, kind = 'donut') {
       }),
       onRow: cells => select(cells.item)
     }),
-    trend: (c, body) => multiples(c, body, items, r => itAccount(r).category, select), map: NO_MAP,
-    details: c => detailsSpec(c, { title: 'IT Spend by Category', path: ['category', 'product', 'vendor', 'transaction'], formula: 'Σ CAD equivalent of posted IT GL lines grouped by mapped IT account. Category colours follow the account, not the rank.' })
+    trend: (c, body) => multiples(c, body, items, r => itAccount(r, v.mapping).category, select), map: NO_MAP,
+    details: c => detailsSpec(c, { title: 'IT Spend by Natural Account Group', path: ['category', 'account', 'product', 'vendor', 'transaction'], formula: 'Σ CAD equivalent of posted IT GL lines grouped by natural account group (NetSuite hierarchy below the IT parent). Colours follow the group, not the rank.' })
   });
 }
 
@@ -170,19 +147,21 @@ function vendorPanel(ctx, mode = 'pareto') {
   const v = ctx.view;
   const p = v.pareto;
   const items = mode === 'pareto' ? p.items : p.all;
-  const select = item => open(ctx, { title: 'IT Vendors', start: [crumb('vendor', item.key, item.label)], path: ['vendor', 'product', 'month', 'transaction'], rules: ['vendor', 'duplicate'],
+  // Vendor → its invoices and other documents → each document's GL accounts and lines (transaction report).
+  const select = item => open(ctx, { title: 'IT Vendors', start: [crumb('vendor', item.key, item.label)], path: ['vendor', 'transaction'], rules: ['vendor', 'duplicate'],
     formula: 'Σ CAD equivalent (ledger sign) of posted IT GL lines whose transaction header (or line) names the vendor.' });
+  const top = p.all.slice(0, 10).reduce((t, i) => t + i.cad, 0);
   return panel(ctx, {
-    id: 'vendors-' + mode, icon: 'list', title: mode === 'pareto' ? 'Top 10 IT Vendors (Pareto)' : 'Top 10 IT Vendors',
-    subtitle: `Share of vendor-attributed spend (${C(p.total)}). Journal lines without a vendor: ${C(p.unattributed)}.`,
+    id: 'vendors-' + mode, icon: 'list', title: mode === 'pareto' ? 'Top 10 IT Vendors (Pareto)' : 'All IT Vendors by Spend',
+    subtitle: `Vendor-attributed spend ${C(p.total)} · top 10 = ${p.total ? pct(top / p.total, 1) : '—'} · bars = vendor CAD, line = cumulative share, dashed = 80% · journals without a vendor (${C(p.unattributed)}) kept separate`,
     chart: (c, body) => (mode === 'pareto' ? paretoChart({ width: body.clientWidth, items: p.items, format: C, onSelect: select }) : hbarList({ items: p.all, format: C, onSelect: select })),
     table: () => ({
       headers: ['Rank', 'Vendor', 'CAD equivalent', 'Share', 'Cumulative', 'Lines'], numeric: [2, 3, 4, 5],
       rows: p.all.map((i, k) => Object.assign([k + 1, i.label, { text: cad(i.cad), value: i.cad }, pct(i.share, 1), pct(i.cumulative, 1), i.lines], { item: i })),
       onRow: cells => select(cells.item)
     }),
-    trend: (c, body) => multiples(c, body, items, r => vendorOf(r, c.state.vendors).name ?? '__none', select), map: NO_MAP,
-    footer: () => el('p', { class: 'caption', text: p.toEighty ? `${p.toEighty} of ${p.count} vendors account for 80% of vendor-attributed spend. Vendors come from transaction headers, never memo text.` : 'Vendors come from transaction headers, never memo text.' }),
+    trend: (c, body) => multiples(c, body, items, r => vendorOf(r, c.state.vendors).name ?? '__none', select),
+    footer: () => el('p', { class: 'caption', text: `${p.toEighty ? `Concentration: ${p.toEighty} of ${p.count} vendors make up 80% of vendor-attributed spend. ` : ''}Vendors come from verified transaction headers (or the line entity), never memo text. Unattributed journal lines: ${cad(p.unattributed)} (not a vendor).` }),
     details: c => detailsSpec(c, { title: 'Top IT Vendors', path: ['vendor', 'product', 'month', 'transaction'], formula: 'Vendor = entity on the transaction header (GET /api/v1/transactions), else on the line. Share = vendor CAD ÷ vendor-attributed CAD; cumulative share is the running total in rank order.', rules: ['vendor', 'vendorUnresolved', 'duplicate'] })
   });
 }
@@ -190,14 +169,14 @@ function vendorPanel(ctx, mode = 'pareto') {
 function cumulativePanel(ctx) {
   const v = ctx.view;
   return panel(ctx, {
-    id: 'burn', icon: 'trend', title: 'Cumulative Budget Burn vs. Planned', subtitle: 'Planned burn needs budget phasing (N/A); prior-year cumulative shown for context',
+    id: 'burn', icon: 'trend', title: 'Cumulative Budget Burn vs. Planned', subtitle: `${fyLabel(v.fy)} cumulative actual vs prior year (dashed) · planned burn needs approved monthly budgets (N/A, never phased by the dashboard)`,
     chart: (c, body) => lineChart({
       width: body.clientWidth, labels: v.series.map(p => monthShort(p.month)), format: C,
       series: [{ name: 'Actual cumulative', color: COLORS.CARMINE, values: v.series.map(p => p.cumulative) }, { name: 'Prior year cumulative', color: COLORS.CONTEXT, values: v.series.map(p => p.priorCumulative), dashed: true }],
       naSeries: ['Planned burn — N/A, data required'], onSelect: i => openMonth(c, v.series[i].month, 'Cumulative Burn')
     }),
-    table: () => ({ headers: ['Month', 'Actual cumulative', 'Prior-year cumulative', 'Planned'], numeric: [1, 2], rows: v.series.map(p => Object.assign([monthLong(p.month), p.cumulative === null ? 'N/A' : { text: cad(p.cumulative), value: p.cumulative }, p.priorCumulative === null ? 'N/A' : { text: cad(p.priorCumulative), value: p.priorCumulative }, NA_LABEL], { month: p.month })), onRow: cells => openMonth(ctx, cells.month, 'Cumulative Burn') }),
-    trend: ALREADY_TREND, map: NO_MAP,
+    table: () => ({ headers: ['Month', 'Actual cumulative', 'Prior-year cumulative', 'Planned (approved monthly budget)'], numeric: [1, 2], rows: v.series.map(p => Object.assign([monthLong(p.month), p.cumulative === null ? 'N/A' : { text: cad(p.cumulative), value: p.cumulative }, p.priorCumulative === null ? 'N/A' : { text: cad(p.priorCumulative), value: p.priorCumulative }, NA_LABEL], { month: p.month })), onRow: cells => openMonth(ctx, cells.month, 'Cumulative Burn') }),
+    trend: ALREADY_TREND,
     details: c => detailsSpec(c, { title: 'Cumulative Burn', supporting: v.fyActualRows, path: ['quarter', 'month', 'category', 'transaction'], compare: fyCompare(v), scope: fyScope(v), formula: 'Running total of monthly actuals across the fiscal year. Planned burn = budget phased by month (needs budget data).' })
   });
 }
@@ -206,18 +185,19 @@ function heatPanel(ctx, by = 'category') {
   const v = ctx.view;
   const source = by === 'account' ? v.heatAccount : v.heat;
   const months = source.months, max = source.max;
-  const rows = source.rows.map(r => ({ ...r, label: by === 'account' ? `${r.key} · ${v.mapping.accounts.find(a => a.number === r.key)?.category ?? ''}` : r.key }));
-  const select = (row, j) => open(ctx, { title: by === 'account' ? 'Utilization Heatmap (IT Account × Month)' : 'Budget Utilization Heatmap', supporting: v.fyActualRows, compare: fyCompare(v), scope: fyScope(v),
-    start: [by === 'account' ? crumb('account', accountKey(v, row.key)) : crumb('category', row.key), crumb('month', months[j])], path: ['month', 'product', 'vendor', 'transaction'],
-    formula: 'Σ CAD equivalent (ledger sign) of posted IT GL lines in the cell (row × month).' });
+  const rows = source.rows.map(r => ({ ...r, label: by === 'account' ? v.mapping.accounts.find(a => a.number === r.key)?.label ?? r.key : r.key }));
+  const title = by === 'account' ? 'Spending Intensity (Natural Account × Month)' : 'Spending Intensity Heatmap (Natural Account Group × Month)';
+  // A cell opens its natural accounts, then vendors and transactions.
+  const select = (row, j) => open(ctx, { title, supporting: v.fyActualRows, compare: fyCompare(v), scope: fyScope(v),
+    start: [by === 'account' ? crumb('account', accountKey(v, row.key)) : crumb('category', row.key), crumb('month', months[j])], path: by === 'account' ? ['month', 'vendor', 'product', 'transaction'] : ['month', 'account', 'vendor', 'transaction'],
+    formula: 'Σ CAD equivalent (ledger sign) of posted IT GL lines in the cell (row × fiscal month).' });
   return panel(ctx, {
-    id: 'heat-' + by, icon: 'table', title: by === 'account' ? 'Utilization Heatmap (IT Account × Month)' : 'Budget Utilization Heatmap',
-    subtitle: 'Utilization needs budgets and cost centres (N/A) · showing IT spend intensity (CAD) by ' + (by === 'account' ? 'account' : 'category') + ' × month · select a cell to drill down',
+    id: 'heat-' + by, icon: 'table', title,
+    subtitle: `Budget utilization needs approved monthly budgets (N/A), so shading shows spending intensity: posted CAD per ${by === 'account' ? 'natural account' : 'group'} and fiscal month · hatched = not loaded · select a cell`,
     chart: (c, body) => heatmapChart({ width: body.clientWidth, rows, columns: months.map(monthShort), max, format: C, rowLabel: r => r.label ?? r.key, onSelect: select }),
-    table: () => ({ headers: [by === 'account' ? 'IT account' : 'Category', ...months.map(monthLabel)], numeric: months.map((_, i) => i + 1), rows: rows.map(r => [r.label ?? r.key, ...r.values.map(x => (x === null ? 'Not loaded' : { text: cad(x), value: x }))]) }),
-    trend: (c, body) => multiples(c, body, rows.map(r => ({ key: r.key, label: r.label, cad: r.values.reduce((s, x) => s + (x ?? 0), 0), color: catColor(itAccount({ accountNumber: by === 'account' ? r.key : v.mapping.accounts.find(a => a.category === r.key)?.number }).slot) })), by === 'account' ? r => itAccount(r).number : r => itAccount(r).category),
-    map: NO_MAP,
-    details: c => detailsSpec(c, { title: 'Utilization Heatmap', supporting: v.fyActualRows, compare: fyCompare(v), scope: fyScope(v), path: [by, 'month', 'product', 'transaction'], formula: 'Utilization = posted actuals ÷ budget per cost centre and month: N/A (no budget access, cost centre not populated). The heatmap shows Σ CAD equivalent per cell; hatched cells are months not loaded.' })
+    table: () => ({ headers: [by === 'account' ? 'Natural account' : 'Natural account group', ...months.map(monthLabel)], numeric: months.map((_, i) => i + 1), rows: rows.map(r => [r.label ?? r.key, ...r.values.map(x => (x === null ? 'Not loaded' : { text: cad(x), value: x }))]) }),
+    trend: (c, body) => multiples(c, body, rows.map(r => ({ key: r.key, label: r.label, cad: r.values.reduce((s, x) => s + (x ?? 0), 0), color: catColor(by === 'account' ? (v.mapping.accounts.find(a => a.number === r.key)?.slot ?? 0) : (v.mapping.groups.find(g => g.key === r.key)?.slot ?? 0)) })), by === 'account' ? r => itAccount(r, v.mapping).number : r => itAccount(r, v.mapping).category),
+    details: c => detailsSpec(c, { title, supporting: v.fyActualRows, compare: fyCompare(v), scope: fyScope(v), path: [by, 'month', 'account', 'transaction'], formula: 'Budget utilization = posted actuals ÷ approved budget per natural account and month: N/A (no budget access). The heatmap shows Σ CAD equivalent per cell (spending intensity); hatched cells are months not loaded.' })
   });
 }
 
@@ -241,26 +221,6 @@ function summaryCard(ctx) {
     el('div', {}, el('h2', { class: 'card-title', text: 'Executive Summary' }), el('p', { class: 'summary-headline', text: s.headline }),
       el('ul', { class: 'bullets' }, ...s.points.map(text => el('li', { text }))),
       el('button', { type: 'button', class: 'link-btn', text: 'Break down IT spend →', onclick: () => open(ctx, { title: 'Actual Expenditure', formula: ctx.view.kpis.find(k => k.id === 'actual').formula }) })));
-}
-function attentionCard(ctx, limit = 6) {
-  const all = ctx.view.alerts.filter(a => a.rule !== 'overBudget' && a.rule !== 'costCentre');
-  const items = all.slice(0, limit);
-  // Every warning is a button: it opens the full financial evidence report for that warning.
-  return el('section', { class: 'card tinted attention' },
-    el('div', { class: 'summary-icon warn' }, icon('alert', 26)),
-    el('div', {}, el('h2', { class: 'card-title', text: 'Management Attention' }),
-      items.length ? el('ul', { class: 'attention-list' }, ...items.map(a => el('li', {},
-        el('button', { type: 'button', class: 'attention-item', 'data-rule': a.rule, title: 'Open the financial evidence for this warning', onclick: () => ctx.openReport(alertSpec(ctx, a)) },
-          chip(a.severity), el('span', { class: 'attention-text' }, el('strong', { text: a.title }), el('span', { class: 'muted', text: a.detail })), el('span', { class: 'attention-go', text: 'View evidence →' }))))) : el('p', { text: 'No exceptions in the current scope.' }),
-      el('button', { type: 'button', class: 'link-btn', text: all.length > limit ? `+${all.length - limit} more: all alerts and exceptions →` : 'All alerts and exceptions →', onclick: () => ctx.setTab('alerts') })));
-}
-function alertsCard(ctx, limit = 5) {
-  const items = ctx.view.alerts.slice(0, limit);
-  return el('section', { class: 'card panel' },
-    el('div', { class: 'panel-head' }, el('h3', { class: 'panel-title' }, icon('alert', 16), el('span', { text: `Alerts & Exceptions (Top ${limit})` })),
-      el('button', { type: 'button', class: 'link-btn', text: 'View all →', onclick: () => ctx.setTab('alerts') })),
-    el('ul', { class: 'alert-mini' }, ...items.map(a => el('li', {}, chip(a.severity), el('div', {}, el('strong', { text: a.title }), el('span', { text: a.detail }),
-      el('button', { type: 'button', class: 'link-btn', text: 'Analyse →', onclick: () => ctx.openReport(alertSpec(ctx, a)) }))))));
 }
 function forecastSpec(ctx, kpi = null) {
   const v = ctx.view, rr = runRateOf(v);
@@ -303,7 +263,7 @@ function budgetSpec(ctx, kpi, entriesOnly = false) {
   if (ctx.state.workbook && !entriesOnly) return { kind: 'planning', title: 'Planning reference (workbook)', rows: v.fyActualRows };
   return detailsSpec(ctx, { title: kpi?.label ?? 'Approved Budget', supporting: v.budgetEntries.list.flatMap(e => e.rows), path: ['transaction', 'account'], compare: null,
     measure: 'Budget entries in the transaction feed (not spend, not used)', amountLabel: 'Budget entries (CAD, as recorded)', formula: kpi?.formula ?? 'Σ approved IT budget for the fiscal year.',
-    kpi: entriesOnly ? null : kpi, explain: [`Approved budget: ${NA_LABEL}. ${BUDGET_NA.reason} ${BUDGET_NA.needs}`, budgetCheckText(v), 'The budget transactions below arrive with the transaction lines. None is used as the approved budget unless approved and confirmed by Finance.', 'Load the budget review workbook in Budget Monitoring to see the planning reference (session only, unverified).'],
+    kpi: entriesOnly ? null : kpi, explain: [`Approved budget: ${NA_LABEL}. ${BUDGET_NA.reason} ${BUDGET_NA.needs}`, budgetCheckText(v), 'The budget transactions below arrive with the transaction lines. None is used as the approved budget unless approved and confirmed by Finance.', 'Load the budget review workbook in Budget vs. Actual › Budget & Payments to see the planning reference (session only, unverified).'],
     empty: `No budget transactions on IT accounts in the loaded fiscal year. Approved budget: ${NA_LABEL}.` });
 }
 function utilizationCard(ctx) {
@@ -315,37 +275,9 @@ function utilizationCard(ctx) {
     el('p', { class: 'na-reason', text: BUDGET_NA.reason + ' ' + BUDGET_NA.needs }),
     el('button', { type: 'button', class: 'link-btn', text: 'View details →', onclick: () => open(ctx, { title: 'Budget Utilization', measure: 'Actual expenditure (utilization numerator)', formula: 'Posted actuals ÷ approved budget (committed utilization adds outstanding PO commitments to the numerator). The approved budget is N/A, so utilization is N/A; the actual component is analysed here.', explain: [`Approved budget: ${NA_LABEL}. ${BUDGET_NA.reason}`] }) }));
 }
-function healthCard(ctx) {
-  const h = ctx.view.health;
-  const status = !ctx.view.loadComplete ? ['warning', 'Partial'] : h.mapping.mismatched.length || h.reconciliation.difference ? ['critical', 'Needs attention'] : ['ok', 'Healthy'];
-  const row = (label, value) => el('li', {}, el('span', { class: 'check', text: '✓' }), el('span', { text: label }), el('strong', { text: value }));
-  return el('section', { class: 'card side-card' },
-    el('h3', { class: 'side-title' }, icon('health', 18), el('span', { text: 'Data Health (Mapping & Refresh)' })),
-    el('ul', { class: 'health-list' },
-      row('IT GL mapping verified', pct(h.mapping.coverage, 1)),
-      row('Budget mapping coverage', 'N/A'),
-      row('CAD-equivalent coverage', pct(h.cad.coverage, 1)),
-      row('Vendor resolution (bills)', pct(h.vendors.coverage, 1)),
-      row('Reconciliation delta (lines)', num(h.reconciliation.difference)),
-      row('Last refresh', dateTime(h.freshness.fetchedAt))),
-    el('div', { class: 'health-status' }, el('span', { text: 'Data status' }), chip(status[0], status[1])),
-    el('button', { type: 'button', class: 'link-btn', text: 'Open Data Health →', onclick: () => ctx.setTab('health') }));
-}
-
-function latestTransactions(ctx, limit = 8) {
-  const v = ctx.view;
-  const rows = queryLedger(v.actualRows, { sort: 'tranDate', dir: 'desc', pageSize: limit, vendors: ctx.state.vendors }).rows;
-  return panel(ctx, {
-    id: 'latest', icon: 'list', title: 'Latest Transactions — Full Ledger', subtitle: 'Most recent posted IT GL lines in scope · select a row for the full transaction', wide: true,
-    table: () => ledgerTable(ctx, rows),
-    trend: 'Open the Transaction Explorer for the full ledger.', map: NO_MAP,
-    footer: () => el('div', { class: 'panel-foot' }, el('button', { type: 'button', class: 'link-btn', text: 'Open Transaction Explorer →', onclick: () => ctx.setTab('transactions') })),
-    details: c => detailsSpec(c, { title: 'Latest Transactions', formula: 'Posted IT GL lines sorted by transaction date, newest first.', supporting: rows, path: ['transaction'] })
-  });
-}
 export function ledgerTable(ctx, rows) {
   return {
-    headers: ['Txn ID', 'Txn date', 'Posting period', 'Vendor', 'Description', 'IT category', 'GL', 'Cost centre', 'Project', 'Amount (base)', 'Amount (CAD)', 'Status'],
+    headers: ['Txn ID', 'Txn date', 'Posting period', 'Vendor', 'Description', 'Natural account group', 'GL', 'Cost centre', 'Project', 'Amount (base)', 'Amount (CAD)', 'Status'],
     numeric: [9, 10],
     rows: rows.map(r => Object.assign([r.tranId ?? '—', r.tranDate ?? '—', r.postingPeriod ?? '—', vendorName(ctx, r), { text: r.memo ?? '', cls: 'memo', title: r.memo ?? '' }, itAccount(r)?.category ?? '—', r.accountNumber ?? '—',
       { text: '—', title: COST_CENTRE_NA.reason }, r.project ?? '—', { text: money(r.amount, r.baseCurrency), value: r.amount, cls: r.amount < 0 ? 'negative' : '' },
@@ -354,34 +286,237 @@ export function ledgerTable(ctx, rows) {
   };
 }
 
-// ---------- 1. Executive Overview ----------
-function kpiSpec(ctx, k) {
+// ---------- 1. Executive Overview (Natural Account driven) ----------
+// Display state kept across re-renders (filters and data reloads redraw the page).
+const ui = { groupsExpanded: false, summary: { q: '', status: '', sort: 'actual', dir: 'desc' } };
+const PRIMARY = { budget: 'Approved IT Budget', actual: 'Actual IT Expenditure', remaining: 'Remaining Budget', utilization: 'Budget Utilization %' };
+/** The four primary KPIs, from the same calculations as Budget & Payments (never recomputed here). */
+function primaryKpis(ctx) {
   const v = ctx.view;
-  if (k.id === 'actual') return detailsSpec(ctx, { title: k.label, formula: k.formula, rules: ['yoy', 'large', 'cadSign', 'missingCad'], kpi: k, path: ['category', 'account', 'vendor', 'product', 'transaction'] });
-  if (k.id === 'commitments') return paymentSpec(ctx, 'commitments');
-  if (k.id === 'budget') return budgetSpec(ctx, k);
-  if (k.id === 'forecast') return forecastSpec(ctx, k);
-  return detailsSpec(ctx, { title: k.label, formula: k.formula, measure: 'Actual expenditure (the available component)', kpi: k, path: ['category', 'account', 'vendor', 'product', 'transaction'],
-    explain: [`${k.label}: ${NA_LABEL}. ${BUDGET_NA.reason} ${BUDGET_NA.needs}`, budgetCheckText(v), 'The approved budget is unavailable, so this measure cannot be calculated. Its actual-expenditure component is analysed below.'] });
+  const list = v.payments ? paymentKpis(v.payments) : v.kpis;
+  // Compact cards: the status line carries the data state; the note states the calculation.
+  const NOTE = { budget: 'Annual approved IT budget for the natural accounts in scope', remaining: 'Remaining = approved budget − actual', utilization: 'Utilization = actual ÷ approved budget × 100' };
+  return Object.keys(PRIMARY).map(id => { const k = list.find(x => x.id === id); return k ? { ...k, label: PRIMARY[id], note: NOTE[id] ?? k.note } : null; }).filter(Boolean);
+}
+const periodText = v => `${fyLabel(v.fy)} · ${v.range.label} · ${formatDate(v.range.from)} – ${formatDate(v.range.to)}`;
+/**
+ * Natural accounts and their groups in the current scope. Budget per natural account has no readable source (budget
+ * endpoint: HTTP 403), so budget, remaining, utilization and variance are N/A objects, never zero.
+ */
+function naturalGroups(v) {
+  const total = v.actual.cad ?? 0;
+  const f = v.filters ?? {};
+  const prior = v.prior.state === 'available' ? v.prior.summary : null;
+  const accounts = v.mapping.accounts.map(a => {
+    const found = v.actual.accounts.find(x => x.key === a.number);
+    const actual = found?.cad ?? 0;
+    return { ...a, key: a.label, group: a.category, actual, lines: found?.lines ?? 0, share: total ? actual / total : null };
+  });
+  return (v.mapping.groups ?? [])
+    .filter(g => (!f.category || g.key === f.category) && (!f.account || g.accounts.some(a => a.number === f.account)))
+    .map(g => {
+      const list = accounts.filter(a => a.category === g.key && (!f.account || a.number === f.account));
+      const actual = Math.round(list.reduce((t, a) => t + a.actual, 0) * 100) / 100;
+      const priorCad = prior ? (prior.categories.find(c => c.key === g.key)?.cad ?? 0) : null;
+      return { key: g.key, label: g.label, slot: g.slot, accounts: list, actual, lines: list.reduce((t, a) => t + a.lines, 0), share: total ? actual / total : null,
+        budget: BUDGET_NA, remaining: BUDGET_NA, utilization: BUDGET_NA, variance: BUDGET_NA, prior: priorCad, change: priorCad ? (actual - priorCad) / Math.abs(priorCad) : null };
+    })
+    .sort((a, b) => b.actual - a.actual || a.slot - b.slot);
+}
+const GROUP_PATH = ['category', 'account', 'vendor', 'product', 'transaction'];
+/** A group opens at its natural accounts; a group of one account opens directly at that account. */
+function openGroup(ctx, g, title = 'Budget vs Actual by Natural Account Group') {
+  const start = [crumb('category', g.key, g.label)];
+  if (g.accounts.length === 1) start.push(crumb('account', g.accounts[0].key, g.accounts[0].label));
+  open(ctx, { title, start, path: GROUP_PATH, formula: 'Σ CAD equivalent (ledger sign) of posted IT GL lines on the group’s natural accounts.', ...accountEvidence(ctx) });
+}
+/** Contributing natural accounts, shown in every KPI and group report (source, calculation, period, accounts). */
+function accountEvidence(ctx) {
+  const v = ctx.view;
+  const groups = naturalGroups(v);
+  const accounts = groups.flatMap(g => g.accounts);
+  const sum = accounts.reduce((t, a) => t + a.actual, 0);
+  return {
+    evidence: { kind: 'accounts', data: {
+      accounts, groups: groups.length, sum, total: v.actual.cad ?? 0, reconciled: Math.abs(sum - (v.actual.cad ?? 0)) < 0.005, period: periodText(v), budgetText: NA_LABEL,
+      scope: `${v.mapping.accounts.length} approved IT natural accounts (Finance-owned identifiers: account number and NetSuite internal id; ${v.mapping.status})`,
+      grouping: `NetSuite account hierarchy: the level directly below “${v.mapping.parent}”. The middleware has no Natural Account Group field, so no other grouping is applied.`
+    } },
+    sources: true
+  };
+}
+function primarySpec(ctx, k) {
+  const v = ctx.view;
+  const budgetSide = k.id !== 'actual';
+  return detailsSpec(ctx, {
+    title: k.label, formula: k.formula, kpi: k, path: GROUP_PATH, ...accountEvidence(ctx),
+    rules: budgetSide ? null : ['yoy', 'large', 'cadSign', 'missingCad'],
+    measure: budgetSide ? 'Actual expenditure (the available component)' : undefined,
+    explain: [
+      `Period: ${periodText(v)}. Source: posted NetSuite GL lines on the approved IT natural accounts (GET /api/v1/transactions/lines via the read-only dashboard server).`,
+      budgetSide ? `${k.label}: ${isNA(k.value) ? NA_LABEL + '. ' + BUDGET_NA.reason + ' ' + BUDGET_NA.needs : 'from an authorised budget source.'}` : 'Actual = Σ CAD equivalent (ledger sign: debit − credit) of posted, non-voided lines dated in the period. Purchase orders, pending documents and budget records are excluded.',
+      ...(budgetSide ? [budgetCheckText(v), 'Remaining Budget = Approved Budget − Actual. Budget Utilization % = Actual ÷ Approved Budget × 100. Neither is shown as zero when the budget is unavailable.'] : [])
+    ]
+  });
+}
+function groupBudgetPanel(ctx) {
+  const v = ctx.view;
+  const groups = naturalGroups(v);
+  const items = groups.map(g => ({ key: g.key, label: g.label, sub: `${g.accounts.length} natural account${g.accounts.length === 1 ? '' : 's'} · ${g.share === null ? '—' : pct(g.share, 1)} of actual`,
+    budget: g.budget, actual: g.actual, utilization: null, variance: null, share: g.share, period: periodText(v), g }));
+  const select = item => openGroup(ctx, item.g);
+  return panel(ctx, {
+    id: 'group-bva', icon: 'chart', title: 'Budget vs Actual by Natural Account Group',
+    subtitle: `${periodText(v)} · CAD equivalent · groups from the NetSuite account hierarchy, sorted by actual · select a group for its accounts, vendors and transactions`,
+    chart: (c, body) => groupedBars({ items, format: C, limit: 8, expanded: ui.groupsExpanded, onSelect: select,
+      onToggle: expanded => { ui.groupsExpanded = expanded; body.parentElement.redraw(); } }),
+    table: () => ({
+      headers: ['Natural account group', 'Natural accounts', 'Approved budget', 'Actual (CAD)', 'Remaining', 'Utilization', 'Variance', 'Share', 'Same period last year', 'Change'], numeric: [3, 7, 8, 9],
+      rows: groups.map(g => Object.assign([g.label, g.accounts.map(a => a.label).join('; '), NA_LABEL, { text: cad(g.actual), value: g.actual }, NA_LABEL, NA_LABEL, NA_LABEL, g.share === null ? '—' : pct(g.share, 1),
+        g.prior === null ? 'N/A' : { text: cad(g.prior), value: g.prior }, g.change === null ? '—' : signedPct(g.change)], { g })),
+      onRow: cells => openGroup(ctx, cells.g)
+    }),
+    trend: (c, body) => multiples(c, body, groups.map(g => ({ key: g.key, label: g.label, cad: g.actual, color: catColor(g.slot), g })), r => itAccount(r, v.mapping).category, item => openGroup(c, item.g)),
+    details: c => detailsSpec(c, { title: 'Budget vs Actual by Natural Account Group', path: GROUP_PATH, ...accountEvidence(c),
+      formula: 'Actual per group = Σ CAD equivalent (ledger sign) of posted IT GL lines on its natural accounts. Budget, remaining, utilization and variance per group need approved budgets by natural account (N/A).',
+      explain: [budgetCheckText(v), 'Groups are the NetSuite hierarchy level below the IT parent; vendor names are never used to classify IT spend.'] })
+  });
+}
+function monthlyTrendPanel(ctx) {
+  const v = ctx.view;
+  return panel(ctx, {
+    id: 'trend-bva', icon: 'trend', title: 'Monthly Budget vs Actual Trend',
+    subtitle: `${fyLabel(v.fy)} posted actual by fiscal month, prior year dashed · monthly budget needs approved phasing (N/A; the dashboard never spreads an annual budget)`,
+    chart: (c, body) => lineChart({ width: body.clientWidth, labels: v.series.map(p => monthShort(p.month)), format: C,
+      series: [{ name: `${fyLabel(v.fy)} actual`, color: COLORS.CARMINE, values: v.series.map(p => p.cad) }, { name: `${fyLabel(v.fy - 1)} actual`, color: COLORS.CONTEXT, values: v.series.map(p => p.prior), dashed: true }],
+      naSeries: ['Approved monthly budget — N/A, data required'], onSelect: i => openMonth(c, v.series[i].month, 'Monthly Budget vs Actual Trend') }),
+    table: () => ({
+      headers: ['Month', 'Approved budget', 'Actual (CAD)', 'Variance', 'Prior year (CAD)', 'Change', 'Coverage'], numeric: [2, 4],
+      rows: v.series.map(p => Object.assign([monthLong(p.month), NA_LABEL, p.cad === null ? 'N/A' : { text: cad(p.cad), value: p.cad }, NA_LABEL, p.prior === null ? 'N/A' : { text: cad(p.prior), value: p.prior },
+        p.cad !== null && p.prior ? signedPct((p.cad - p.prior) / Math.abs(p.prior)) : '—', p.future ? 'Future' : p.monthToDate ? 'Month to date' : p.partial ? 'Partial' : 'Complete'], { month: p.month })),
+      onRow: cells => openMonth(ctx, cells.month, 'Monthly Budget vs Actual Trend')
+    }),
+    trend: ALREADY_TREND,
+    details: c => detailsSpec(c, { title: 'Monthly Budget vs Actual Trend', supporting: v.fyActualRows, path: ['quarter', 'month', 'category', 'account', 'transaction'], compare: fyCompare(v), scope: fyScope(v), rules: ['anomaly', 'load', 'yoy'],
+      formula: 'Actual = Σ CAD equivalent of posted IT GL lines per fiscal month. Monthly budget needs approved monthly phasing from the budget source (N/A).', explain: FORECAST_ASSUMPTIONS.slice(2) })
+  });
+}
+/** Compact Management Attention and Data Health: each item opens its evidence report. */
+function attentionPanel(ctx) {
+  const v = ctx.view, h = v.health;
+  const alertOf = rule => v.alerts.find(a => a.rule === rule);
+  const items = [];
+  const add = (key, tone, title, detail, onOpen) => items.push({ key, tone, title, detail, onOpen });
+  const budgetKpi = primaryKpis(ctx).find(k => k.id === 'budget');
+  add('budget', 'warning', 'Approved budget unavailable', 'Budget endpoint answers HTTP 403 (read-only budget:read scope missing). Remaining, utilization and variance are N/A, not zero.', () => ctx.openReport(primarySpec(ctx, budgetKpi)));
+  add('overBudget', 'na', 'Over-budget accounts: not determinable', 'Needs approved budgets by natural account; no account is reported as over or under budget.', () => ctx.openReport(primarySpec(ctx, { ...budgetKpi, label: 'Over-budget natural accounts' })));
+  const unmapped = h.mapping.mismatched.length, idDiff = h.mapping.idMismatch.length;
+  if (unmapped || idDiff) {
+    add('mapping', 'critical', 'Natural account mapping needs review', `${unmapped ? `${num(unmapped)} line(s) on approved accounts outside the IT parent` : ''}${unmapped && idDiff ? ' · ' : ''}${idDiff ? `${idDiff} account(s) whose NetSuite internal id differs from the approved list` : ''}.`,
+      () => (alertOf('mapping') ? ctx.openReport(alertSpec(ctx, alertOf('mapping'))) : ctx.setTab('health')));
+  } else add('mapping', 'ok', 'Natural accounts verified', `${num(h.mapping.items.filter(a => a.named).length)} of ${num(h.mapping.items.length)} approved accounts seen; all under the NetSuite IT parent with matching ids.`, () => ctx.setTab('health'));
+  for (const rule of ['anomaly', 'yoy', 'duplicate', 'large']) {
+    const a = alertOf(rule);
+    if (a) add(rule, a.severity, a.title, a.detail, () => ctx.openReport(alertSpec(ctx, a)));
+  }
+  const missing = alertOf('missingCad');
+  add('missingCad', missing ? 'warning' : 'ok', missing ? missing.title : 'CAD equivalents complete', missing ? missing.detail : 'Every posted IT line in scope has a CAD equivalent.', () => (missing ? ctx.openReport(alertSpec(ctx, missing)) : ctx.setTab('health')));
+  const recon = h.reconciliation.difference !== 0 || !h.categories.reconciled;
+  add('load', !v.loadComplete ? 'warning' : recon ? 'critical' : 'ok',
+    !v.loadComplete ? 'Data still loading' : recon ? 'Reconciliation difference' : 'Loaded and reconciled',
+    !v.loadComplete ? `${h.completeness.loadedMonths} of ${h.completeness.months} fiscal-year months loaded; figures are partial.` : `Line counts match the middleware totals (${num(h.reconciliation.checkedChains)} month chains); natural account groups add back to posted actual${h.categories.reconciled ? '' : ' — CHECK'}.`,
+    () => (alertOf('load') ? ctx.openReport(alertSpec(ctx, alertOf('load'))) : ctx.setTab('health')));
+  const order = { critical: 0, warning: 1, info: 2, na: 3, ok: 4 };
+  items.sort((a, b) => order[a.tone] - order[b.tone]);
+  return el('section', { class: 'card panel attention' },
+    el('div', { class: 'panel-head' }, el('div', { class: 'panel-titles' }, el('h3', { class: 'panel-title' }, icon('alert', 16), el('span', { text: 'Management Attention & Data Health' })),
+      el('p', { class: 'panel-sub', text: `${periodText(v)} · select an item for its evidence` }))),
+    el('ul', { class: 'att-list' }, ...items.map(i => el('li', {}, el('button', { type: 'button', class: 'att-item', 'data-rule': i.key, title: 'Open the evidence for this item', onclick: i.onOpen },
+      chip(i.tone), el('span', {}, el('strong', { text: i.title }), el('span', { class: 'muted', text: i.detail })), el('span', { class: 'att-go', text: 'Details →' }))))),
+    el('div', { class: 'panel-foot' }, el('button', { type: 'button', class: 'link-btn', text: `All alerts and exceptions (${v.alerts.length}) →`, onclick: () => ctx.setTab('alerts') })));
+}
+/** Natural Account Category Summary: sortable, searchable, filterable and exportable. */
+function categorySummary(ctx) {
+  const v = ctx.view, st = ui.summary;
+  const groups = naturalGroups(v);
+  const statusOf = g => (isNA(g.budget) ? 'Budget N/A' : g.utilization >= 1 ? 'Over budget' : g.utilization >= 0.9 ? 'Near limit' : 'Within budget');
+  const COLS = [
+    { key: 'label', label: 'Group / category', get: g => g.label },
+    { key: 'accounts', label: 'Accounts', get: g => g.accounts.length, num: true },
+    { key: 'budget', label: 'Approved budget', get: g => (isNA(g.budget) ? null : g.budget), num: true },
+    { key: 'actual', label: 'Actual (CAD)', get: g => g.actual, num: true },
+    { key: 'remaining', label: 'Remaining', get: g => (isNA(g.remaining) ? null : g.remaining), num: true },
+    { key: 'utilization', label: 'Utilization %', get: g => (isNA(g.utilization) ? null : g.utilization), num: true },
+    { key: 'variance', label: 'Variance', get: g => (isNA(g.variance) ? null : g.variance), num: true },
+    { key: 'status', label: 'Status', get: statusOf }
+  ];
+  const body = el('div', { class: 'panel-body' });
+  const visible = () => {
+    const q = st.q.trim().toLowerCase();
+    const col = COLS.find(c => c.key === st.sort) ?? COLS[3];
+    return groups.filter(g => (!q || [g.label, ...g.accounts.map(a => a.label)].join(' ').toLowerCase().includes(q)) && (!st.status || statusOf(g) === st.status))
+      .sort((a, b) => {
+        const x = col.get(a), y = col.get(b);
+        if (x === null && y === null) return 0;
+        if (x === null) return 1;
+        if (y === null) return -1;
+        const d = typeof x === 'number' ? x - y : String(x).localeCompare(String(y));
+        return st.dir === 'asc' ? d : -d;
+      });
+  };
+  const csvRows = list => list.map(g => [g.label, g.accounts.length, NA_LABEL, Math.round(g.actual * 100) / 100, NA_LABEL, NA_LABEL, NA_LABEL, statusOf(g)]);
+  const draw = () => {
+    const list = visible();
+    const head = el('tr', {}, ...COLS.map(c => el('th', { scope: 'col', class: c.num ? 'num' : '', 'aria-sort': st.sort === c.key ? (st.dir === 'asc' ? 'ascending' : 'descending') : null },
+      el('button', { type: 'button', class: 'sort', 'data-dir': st.sort === c.key ? st.dir : null, text: c.label, onclick: () => { st.dir = st.sort === c.key && st.dir === 'desc' ? 'asc' : 'desc'; st.sort = c.key; draw(); } }))),
+      el('th', { scope: 'col', text: 'View details' }));
+    const rows = list.map(g => {
+      const tr = el('tr', { class: 'clickable', tabindex: 0 },
+        el('td', {}, el('strong', { text: g.label }), el('div', { class: 'muted', text: g.accounts.map(a => a.label).join(' · ') })),
+        el('td', { class: 'num', text: num(g.accounts.length) }),
+        el('td', { class: 'num', title: BUDGET_NA.reason, text: 'N/A' }),
+        el('td', { class: 'num' + (g.actual < 0 ? ' negative' : ''), text: cad(g.actual), title: g.share === null ? '' : `${pct(g.share, 1)} of posted IT actual` }),
+        el('td', { class: 'num', title: 'Approved budget − actual: needs the approved budget.', text: 'N/A' }),
+        el('td', { class: 'num', title: 'Actual ÷ approved budget: needs the approved budget.', text: 'N/A' }),
+        el('td', { class: 'num', title: 'Needs the approved budget.', text: 'N/A' }),
+        el('td', {}, chip(isNA(g.budget) ? 'na' : statusOf(g) === 'Over budget' ? 'critical' : statusOf(g) === 'Near limit' ? 'warning' : 'ok', statusOf(g))),
+        el('td', {}, el('button', { type: 'button', class: 'link-btn', text: 'View details', onclick: e => { e.stopPropagation(); openGroup(ctx, g, 'Natural Account Category Summary'); } })));
+      tr.addEventListener('click', () => openGroup(ctx, g, 'Natural Account Category Summary'));
+      tr.addEventListener('keydown', e => { if (e.key === 'Enter') openGroup(ctx, g, 'Natural Account Category Summary'); });
+      return tr;
+    });
+    const total = list.reduce((t, g) => t + g.actual, 0);
+    body.replaceChildren(list.length ? el('div', { class: 'table-scroll' }, el('table', {}, el('caption', { class: 'sr', text: 'Natural Account Category Summary' }), el('thead', {}, head), el('tbody', {}, ...rows),
+      el('tfoot', {}, el('tr', {}, el('th', { text: `Total (${list.length} of ${groups.length} groups)` }), el('th', { class: 'num', text: num(list.reduce((t, g) => t + g.accounts.length, 0)) }), el('th', { class: 'num', text: 'N/A' }),
+        el('th', { class: 'num', text: cad(total) }), el('th', { class: 'num', text: 'N/A' }), el('th', { class: 'num', text: 'N/A' }), el('th', { class: 'num', text: 'N/A' }), el('th', {}), el('th', {})))))
+      : el('p', { class: 'empty', text: 'No natural account group matches the search or status filter.' }));
+  };
+  const search = el('input', { type: 'search', class: 'input', placeholder: 'Search groups or accounts…', 'aria-label': 'Search natural account groups', value: st.q });
+  search.addEventListener('input', () => { st.q = search.value; draw(); });
+  const status = el('select', { class: 'input', 'aria-label': 'Filter by status' }, ...[['', 'All statuses'], ['Budget N/A', 'Budget N/A'], ['Over budget', 'Over budget'], ['Near limit', 'Near limit (90–99%)'], ['Within budget', 'Within budget']].map(([value, text]) => el('option', { value, text })));
+  status.value = st.status;
+  status.addEventListener('change', () => { st.status = status.value; draw(); });
+  draw();
+  return el('section', { class: 'card panel', id: 'panel-category-summary' },
+    el('div', { class: 'panel-head' },
+      el('div', { class: 'panel-titles' }, el('h3', { class: 'panel-title' }, icon('table', 16), el('span', { text: 'Natural Account Category Summary' })),
+        el('p', { class: 'panel-sub', text: `${periodText(v)} · responds to fiscal year, period, entity and currency filters · budget columns N/A until approved budgets by natural account are readable` })),
+      el('div', { class: 'panel-tools' },
+        el('button', { type: 'button', class: 'tool', title: 'Export this table as CSV', 'aria-label': 'Export Natural Account Category Summary as CSV', onclick: () => downloadCsv(`ni-mit-it-category-summary-${v.today}.csv`, COLS.map(c => c.label), csvRows(visible())) }, icon('download', 14)),
+        el('button', { type: 'button', class: 'tool details-btn', title: 'View details', onclick: () => ctx.openReport(detailsSpec(ctx, { title: 'Natural Account Category Summary', path: GROUP_PATH, ...accountEvidence(ctx),
+          formula: 'Per group: Actual = Σ CAD equivalent (ledger sign) of posted IT lines on its natural accounts; Remaining = Approved Budget − Actual; Utilization = Actual ÷ Approved Budget; Variance = Approved Budget − Actual. Budget-based columns are N/A while the budget source is unreadable.', explain: [budgetCheckText(v)] })) }, icon('info', 14), el('span', { text: 'Details' })))),
+    el('div', { class: 'sum-tools' }, search, status), body);
 }
 export function renderOverview(root, ctx) {
   const v = ctx.view;
   const sparkValues = v.series.filter(p => !p.future).map(p => p.cad);
-  const plan = planningTotal(ctx);
-  const cards = v.kpis.map(k => kpiCard(k.id === 'budget' && plan ? { ...k, secondary: { label: `Planning reference (workbook, unverified) ${plan.label}`, value: plan.value } } : k, {
-    spark: k.id === 'actual' ? sparkline(sparkValues) : null,
-    onDetails: () => ctx.openReport(kpiSpec(ctx, k))
-  }));
-  const side = el('aside', { class: 'ov-side' }, forecastCard(ctx), utilizationCard(ctx), healthCard(ctx));
-  root.replaceChildren(el('div', { class: 'ov-layout' },
-    el('div', { class: 'ov-main' },
-      el('div', { class: 'row two' }, summaryCard(ctx), attentionCard(ctx)),
-      el('div', { class: 'kpi-grid' }, ...cards),
-      el('div', { class: 'row three' }, budgetVsActualPanel(ctx), categoryPanel(ctx), vendorPanel(ctx)),
-      el('div', { class: 'row three' }, cumulativePanel(ctx), heatPanel(ctx), alertsCard(ctx)),
-      latestTransactions(ctx)),
-    side));
-  ctx.onLayout(() => drawSideCharts(ctx, side));
+  const cards = primaryKpis(ctx).map(k => kpiCard(k, { spark: k.id === 'actual' ? sparkline(sparkValues) : null, onDetails: () => ctx.openReport(primarySpec(ctx, k)) }));
+  root.replaceChildren(
+    el('div', { class: 'kpi-grid four' }, ...cards),
+    el('div', { class: 'row two-one stretch' }, groupBudgetPanel(ctx), attentionPanel(ctx)),
+    el('div', { class: 'row two stretch' }, monthlyTrendPanel(ctx), cumulativePanel(ctx)),
+    el('div', { class: 'row two stretch' }, heatPanel(ctx), vendorPanel(ctx, 'pareto')),
+    categorySummary(ctx));
 }
 
 // ---------- IT Budget & Payment Monitoring ----------
@@ -409,7 +544,7 @@ function paymentExplain(p, id) {
   const needsBudget = `Approved budget: ${NA_LABEL}. ${reason}`;
   const base = {
     budget: [needsBudget, 'This is a technical source-access limitation, not a zero budget. The dashboard does not expand its own access: the middleware owner would grant the read-only budget:read scope.',
-      'Budget transactions in the transaction feed are listed in Budget Monitoring but never used as the approved budget without Finance confirmation. A loaded planning workbook appears only as an unverified planning reference.'],
+      'Budget transactions in the transaction feed are listed in Budget vs. Actual › Budget & Payments but never used as the approved budget without Finance confirmation. A loaded planning workbook appears only as an unverified planning reference.'],
     actual: ['Posted actuals = paid vendor bills + unpaid vendor bills + vendor credits + journal entries + other posted documents. The reconciliation below shows the components adding back to the KPI.',
       'A cash payment is not expenditure: the expense posts when the bill or journal posts, and the payment only settles the payable. Payments are therefore never added to actuals.'],
     paid: ['“Paid In Full” is NetSuite’s own bill status. For bills still open, amount paid and amount unpaid come from the bill itself (read-only GET of the source document).', 'A partly paid bill’s IT share is allocated pro-rata, because NetSuite applies payments to whole bills, not to GL lines; such bills are labelled “Pro-rata”.'],
@@ -523,7 +658,7 @@ function paymentMonitoring(ctx) {
   return el('section', { class: 'pay-section stack', 'aria-labelledby': 'pay-title' }, head, cards, el('div', { class: 'row two' }, allocation, status), invoices);
 }
 
-// ---------- 2. Budget Monitoring ----------
+// ---------- 2. Budget vs. Actual › Budget & Payments ----------
 const ROLE_OPTIONS = [['', 'Ignore'], ...Object.entries(TEXT_ROLES), ...Object.entries(MEASURES).map(([k, label]) => ['m:' + k, label])];
 async function readWorkbookFile(ctx, file) {
   if (!/\.xlsx$/i.test(file.name)) throw new Error('Choose an Excel .xlsx file.');
@@ -637,25 +772,25 @@ export function renderBudget(root, ctx) {
     const planned = plan ? ref.lines.filter(l => l.account === a.number).reduce((s, l) => s + (l.values[plan.key] ?? 0), 0) : null;
     return { ...a, actual: found?.cad ?? 0, lines: found?.lines ?? 0, commit, commitHigh, commitOpen, commitUnresolved: cm.unresolved, cm, commitStatus, planned, prior: v.prior.state === 'available' ? (priorAcc.find(x => x.key === a.number)?.cad ?? 0) : null };
   });
-  const openAccount = a => open(ctx, { title: 'IT Budget Lines', start: [crumb('account', accountKey(v, a.number), `${a.number} · ${a.category}`)], path: ['account', 'product', 'vendor', 'transaction'],
+  const openAccount = a => open(ctx, { title: 'IT Budget Lines', start: [crumb('account', accountKey(v, a.number), a.label)], path: ['account', 'product', 'vendor', 'transaction'],
     formula: 'Per IT account: Actual = Σ posted CAD (ledger sign); Outstanding commitments = unbilled amount of approved, open IT POs on the account (bounded where a PO is mixed and partly billed); Remaining = Budget − Actual; Available = Remaining − Commitments (budget N/A).' });
   const banner = el('section', { class: 'card banner na-banner' }, icon('budget', 22),
     el('div', {}, el('strong', { text: `Budgets: ${NA_LABEL}` }),
       el('p', { text: (budget ? `Live check of ${budget.path}: ${budget.httpStatus ? 'HTTP ' + budget.httpStatus + ' — ' : ''}${budget.reason} ` : '') + BUDGET_NA.needs + ` The transaction feed carries ${v.budgetEntries.list.length} IT budget transaction${v.budgetEntries.list.length === 1 ? '' : 's'} (${v.budgetEntries.approved} approved), listed below but not used. Until an approved budget is available, budget, remaining budget, utilization and budget alerts stay N/A; actuals and commitments are live.` })));
   const lines = panel(ctx, {
-    id: 'budget-lines', icon: 'table', title: 'IT Budget Lines', subtitle: 'One line per mapped IT GL account · CAD equivalent · select an account to drill down',
+    id: 'budget-lines', icon: 'table', title: 'IT Budget Lines', subtitle: 'One line per approved IT natural account (named from NetSuite) · CAD equivalent · select an account to drill down',
     chart: (cx, body) => columnChart({ width: body.clientWidth, labels: accounts.map(a => a.number), format: C,
       series: [{ name: 'Actual', color: COLORS.CARMINE, values: accounts.map(a => a.actual) }, { name: 'Outstanding commitments (lower bound)', color: '#257de0', values: accounts.map(a => a.commit) }], naSeries: ['Budget — N/A'],
       onSelect: i => openAccount(accounts[i]) }),
     table: () => ({
-      headers: ['IT account', 'Category', 'Approved budget', ...(plan ? [`Planning ref. ${plan.label} (unverified)`] : []), 'Actual', 'Outstanding commitments', 'Remaining', 'Utilization', 'Same period last year', 'Change'], numeric: plan ? [3, 4, 5, 8, 9] : [3, 4, 7, 8],
-      rows: [...accounts.map(a => Object.assign([a.number, a.category, NA_LABEL, ...(plan ? [a.planned ? { text: cad(a.planned), value: a.planned } : '—'] : []), { text: cad(a.actual), value: a.actual }, commitCell(a.cm, a.commitStatus), NA_LABEL, NA_LABEL,
+      headers: ['Natural account', 'Group', 'Approved budget', ...(plan ? [`Planning ref. ${plan.label} (unverified)`] : []), 'Actual', 'Outstanding commitments', 'Remaining', 'Utilization', 'Same period last year', 'Change'], numeric: plan ? [3, 4, 5, 8, 9] : [3, 4, 7, 8],
+      rows: [...accounts.map(a => Object.assign([a.label, a.category, NA_LABEL, ...(plan ? [a.planned ? { text: cad(a.planned), value: a.planned } : '—'] : []), { text: cad(a.actual), value: a.actual }, commitCell(a.cm, a.commitStatus), NA_LABEL, NA_LABEL,
         a.prior === null ? 'N/A' : { text: cad(a.prior), value: a.prior }, a.prior ? signedPct((a.actual - a.prior) / Math.abs(a.prior)) : '—'], { a })),
       ['Total', '', NA_LABEL, ...(plan ? [{ text: cad(plan.value), value: plan.value, title: 'All workbook lines, including those without a GL account' }] : []), { text: cad(v.actual.cad), value: v.actual.cad }, pc ? commitCell(pc, v.payments.commitmentStatus) : NA_LABEL, NA_LABEL, NA_LABEL,
         v.prior.state === 'available' ? { text: cad(v.prior.summary.cad), value: v.prior.summary.cad } : 'N/A', signedPct(v.change)]],
       onRow: cells => (cells.a ? openAccount(cells.a) : open(ctx, { title: 'IT Budget Lines', formula: 'All mapped IT accounts.' }))
     }),
-    trend: (cx, body) => multiples(cx, body, accounts.map((a, i) => ({ key: a.number, label: `${a.number} · ${a.category}`, cad: a.actual, color: catColor(i), a })), r => itAccount(r).number, item => openAccount(item.a)),
+    trend: (cx, body) => multiples(cx, body, accounts.map((a, i) => ({ key: a.number, label: a.label, cad: a.actual, color: catColor(a.slot ?? i), a })), r => itAccount(r).number, item => openAccount(item.a)),
     map: NO_MAP,
     footer: plan ? () => el('p', { class: 'caption', text: `Planning reference column: workbook lines that name the GL account (${plan.label}); lines without a GL account appear only in the total. Unverified planning figures, not the approved budget.` }) : undefined,
     details: cx => detailsSpec(cx, { title: 'IT Budget Lines', formula: 'Per IT account: Actual = Σ posted CAD; Outstanding commitments = unbilled amount of approved, open IT POs on the account; Remaining = Budget − Actual; Available = Remaining − Commitments (budget N/A).' })
@@ -735,7 +870,7 @@ export function renderTransactions(root, ctx) {
   const unique = [...new Map(searched.map(r => [r.lineKey, r])).values()];
   const result = queryLedger(unique, { stage: ex.stage, sort: ex.sort, dir: ex.dir, page: ex.page, pageSize: ex.pageSize, vendors: ctx.state.vendors, lineKeys: ex.lineKeys });
   ex.page = result.page;
-  const cols = [['tranId', 'Txn ID'], ['tranDate', 'Txn date'], ['postingPeriod', 'Posting period'], ['vendor', 'Vendor'], [null, 'Description'], ['category', 'IT category'], ['account', 'GL'], [null, 'Cost centre'], ['project', 'Project'], ['subsidiary', 'Subsidiary'], ['amount', 'Amount (base)'], ['cad', 'Amount (CAD)'], ['stage', 'Status'], [null, 'Source']];
+  const cols = [['tranId', 'Txn ID'], ['tranDate', 'Txn date'], ['postingPeriod', 'Posting period'], ['vendor', 'Vendor'], [null, 'Description'], ['category', 'Natural account group'], ['account', 'GL'], [null, 'Cost centre'], ['project', 'Project'], ['subsidiary', 'Subsidiary'], ['amount', 'Amount (base)'], ['cad', 'Amount (CAD)'], ['stage', 'Status'], [null, 'Source']];
   const head = el('tr', {}, ...cols.map(([key, label], i) => {
     const th = el('th', { scope: 'col', class: i >= 10 && i <= 11 ? 'num' : '' });
     if (!key) { th.textContent = label; if (label === 'Cost centre') th.title = COST_CENTRE_NA.reason; return th; }
@@ -775,14 +910,41 @@ export function renderTransactions(root, ctx) {
       el('button', { type: 'button', class: 'btn ghost small', text: 'Next ›', disabled: result.page >= result.pages - 1, onclick: () => { ex.page += 1; ctx.rerender(); } }))));
 }
 
-// ---------- 4. Spending Analytics ----------
-export function renderAnalytics(root, ctx) {
-  const v = ctx.view, a = v.actual;
+// ---------- 4. Vendors ----------
+/** Vendor concentration facts. Vendors come from transaction headers; journals without a vendor stay separate. */
+function vendorSummaryCard(ctx) {
+  const v = ctx.view, p = v.pareto;
+  const nonVendor = v.actual.vendors.filter(x => !x.named);
+  const top = p.all[0];
+  const top10 = p.all.slice(0, 10).reduce((t, i) => t + i.cad, 0);
+  const openRows = (label, rows) => open(ctx, { title: label, supporting: rows, path: ['source', 'account', 'transaction'], formula: `${label}: posted IT lines whose transaction header names no vendor.` });
+  return el('section', { class: 'card panel' },
+    el('div', { class: 'panel-head' }, el('div', { class: 'panel-titles' }, el('h3', { class: 'panel-title' }, icon('list', 16), el('span', { text: 'Vendor Concentration Summary' })),
+      el('p', { class: 'panel-sub', text: periodText(v) }))),
+    el('dl', { class: 'facts' },
+      el('dt', { text: 'Vendor-attributed spend' }), el('dd', { class: 'strong', text: cad(p.total) }),
+      el('dt', { text: 'Vendors with posted IT spend' }), el('dd', { text: num(p.count) }),
+      el('dt', { text: 'Top 10 vendors' }), el('dd', { text: p.total ? `${cad(top10)} (${pct(top10 / p.total, 1)})` : '—' }),
+      el('dt', { text: 'Largest vendor' }), el('dd', { text: top ? `${top.label} · ${pct(top.share, 1)}` : '—' }),
+      el('dt', { text: 'Vendors making up 80%' }), el('dd', { text: p.toEighty ? `${p.toEighty} of ${p.count}` : '—' }),
+      ...nonVendor.flatMap(x => [el('dt', { text: x.label }), el('dd', {}, el('button', { type: 'button', class: 'link-btn inline', text: `${cad(x.cad)} · ${num(x.lines)} lines →`,
+        onclick: () => openRows(x.label, v.actualRows.filter(r => !vendorOf(r, ctx.state.vendors).name && (x.source === 'journal' ? /journalentry$/i.test(r.recordType ?? '') : !/journalentry$/i.test(r.recordType ?? '')))) }))])),
+    el('p', { class: 'caption', text: 'Shares are of vendor-attributed spend. Journal entries carry no vendor and are never assigned one; vendor names are never used to decide whether spend is IT.' }));
+}
+export function renderVendors(root, ctx) {
+  root.replaceChildren(
+    el('div', { class: 'row two-one' }, vendorPanel(ctx, 'pareto'), vendorSummaryCard(ctx)),
+    el('div', { class: 'row two' }, vendorPanel(ctx, 'top'), concentrationPanel(ctx)));
+}
+
+// ---------- 5. Spend Analysis ----------
+function concentrationPanel(ctx) {
+  const v = ctx.view;
   const priorVendors = v.prior.summary ? v.prior.summary.namedVendors : null;
   const priorTotal = priorVendors ? priorVendors.reduce((s, x) => s + x.cad, 0) : null;
   const top = v.pareto.all.slice(0, 8);
   const vendorSelect = item => open(ctx, { title: 'Vendor Concentration', start: [crumb('vendor', item.key, item.label)], path: ['vendor', 'product', 'month', 'transaction'], rules: ['vendor'], formula: 'Vendor share = vendor CAD ÷ vendor-attributed CAD.' });
-  const concentration = panel(ctx, {
+  return panel(ctx, {
     id: 'concentration', icon: 'chart', title: 'Vendor Concentration (Year over Year)', subtitle: 'Share of vendor-attributed spend: this period vs the same period last year',
     chart: (c, body) => (priorVendors ? columnChart({ width: body.clientWidth, labels: top.map(t => (t.label.length > 12 ? t.label.slice(0, 11) + '…' : t.label)), format: x => pct(x, 1), tickFormat: x => pct(x),
       series: [{ name: 'This period', color: COLORS.CARMINE, values: top.map(t => t.share) }, { name: 'Same period last year', color: COLORS.CONTEXT, values: top.map(t => { const p = priorVendors.find(x => x.key === t.key); return p && priorTotal ? p.cad / priorTotal : 0; }) }],
@@ -795,6 +957,9 @@ export function renderAnalytics(root, ctx) {
     trend: (c, body) => multiples(c, body, top, r => vendorOf(r, c.state.vendors).name ?? '__none', vendorSelect), map: NO_MAP,
     details: c => detailsSpec(c, { title: 'Vendor Concentration', path: ['vendor', 'product', 'month', 'transaction'], formula: 'Vendor share = vendor CAD ÷ vendor-attributed CAD, for this period and the same period last year.', rules: ['vendor'] })
   });
+}
+export function renderAnalytics(root, ctx) {
+  const v = ctx.view, a = v.actual;
   const regionPanel = breakdownPanel(ctx, {
     id: 'region', title: 'Spend by Region', subtitle: 'NetSuite region segment on each line · select a region to drill down', items: a.regions, keyFn: r => r.region ?? '(none)', dim: 'region',
     map: (c, body, select) => dotMap({ width: body.clientWidth, items: a.regions.map(r => ({ ...r, code: r.code })), format: C, onSelect: select })
@@ -808,13 +973,12 @@ export function renderAnalytics(root, ctx) {
     table: () => ({ headers: ['Product / service', 'CAD equivalent', 'Share', 'Lines', 'Transactions'], numeric: [1, 2, 3, 4], rows: productItems(ctx).map(i => Object.assign([i.label, { text: cad(i.cad), value: i.cad }, pct(i.share, 1), i.lines, i.transactions], { item: i })),
       onRow: cells => open(ctx, { title: 'Spend by Software / Service', start: [crumb('product', cells.item.key)], path: ['product', 'vendor', 'month', 'transaction'], formula: 'Σ CAD equivalent (ledger sign) by evidenced product or service.' }) }),
     trend: 'Use Details to break each product or service down by month.', map: NO_MAP,
-    footer: () => el('p', { class: 'caption', text: 'Journals (corrections, reclassifications, allocations) are never assigned to a product. Load the planning workbook in Budget Monitoring for suggested, unconfirmed links.' }),
+    footer: () => el('p', { class: 'caption', text: 'Journals (corrections, reclassifications, allocations) are never assigned to a product. Load the planning workbook in Budget vs. Actual › Budget & Payments for suggested, unconfirmed links.' }),
     details: c => detailsSpec(c, { title: 'Spend by Software / Service', path: ['product', 'vendor', 'month', 'transaction'], formula: 'Σ CAD equivalent (ledger sign) of posted IT GL lines grouped by evidenced product or service.' })
   });
   root.replaceChildren(
     el('div', { class: 'row two' }, categoryPanel(ctx, 'treemap'), productPanel),
-    el('div', { class: 'row two' }, vendorPanel(ctx, 'pareto'), concentration),
-    el('div', { class: 'row two' }, vendorPanel(ctx, 'top'), breakdownPanel(ctx, { id: 'project', title: 'Spend by Project', subtitle: 'Project segment · lines without a project grouped as “No project”', items: a.projects, keyFn: r => r.project ?? '(none)', dim: 'project' })),
+    el('div', { class: 'row two' }, breakdownPanel(ctx, { id: 'project', title: 'Spend by Project', subtitle: 'Project segment · lines without a project grouped as “No project”', items: a.projects, keyFn: r => r.project ?? '(none)', dim: 'project' }), heatPanel(ctx, 'account')),
     el('div', { class: 'row two' },
       breakdownPanel(ctx, { id: 'subsidiary', title: 'Spend by Subsidiary', subtitle: 'Cost-centre breakdown is N/A (not populated); subsidiary shown instead', items: a.subsidiaries, keyFn: r => r.subsidiary ?? 'Unassigned', dim: 'subsidiary' }),
       regionPanel),
@@ -886,7 +1050,10 @@ export function renderTrends(root, ctx) {
   const anomalyCard = el('section', { class: 'card panel' }, el('div', { class: 'panel-head' }, el('h3', { class: 'panel-title' }, icon('alert', 16), el('span', { text: 'Anomaly Markers' }))),
     v.anomalies.length ? dataTable({ headers: ['Month', 'Spend', 'Trailing 3-month average', 'Difference'], numeric: [1, 2, 3], rows: v.anomalies.map(a => Object.assign([monthLong(a.month), C(a.cad), C(a.average), signedPct(a.change)], { month: a.month })), onRow: cells => { const alert = v.alerts.find(x => x.rule === 'anomaly' && x.month === cells.month); if (alert) ctx.openReport(alertSpec(ctx, alert)); else openMonth(ctx, cells.month, 'Anomaly Markers'); } })
       : el('p', { class: 'empty', text: `No complete month deviates more than ±${THRESHOLDS.anomalyRatio * 100}% from its trailing 3-month average.` }));
-  root.replaceChildren(periodDrillPanel(ctx), el('div', { class: 'row two' }, monthly, forecast), el('div', { class: 'row three' }, cumulative, seasonality, anomalyCard));
+  // Executive summary, forecast status and utilization (moved here from the former overview).
+  const side = el('div', { class: 'row three' }, summaryCard(ctx), forecastCard(ctx), utilizationCard(ctx));
+  root.replaceChildren(side, periodDrillPanel(ctx), el('div', { class: 'row two' }, monthly, forecast), el('div', { class: 'row three' }, cumulative, seasonality, anomalyCard));
+  ctx.onLayout(() => drawSideCharts(ctx, side));
 }
 /** Year → quarter → month → category → transactions, across the prior and current fiscal years. */
 function periodDrillPanel(ctx) {
@@ -905,7 +1072,7 @@ function periodDrillPanel(ctx) {
     formula: 'Σ CAD equivalent (ledger sign) of posted IT GL lines by fiscal year, quarter and month.', explain: FORECAST_ASSUMPTIONS, runRate: runRateOf(v) });
   const select = i => { const q = quarters[i]; if (q.future) return; ctx.openReport(spec([crumb('year', String(q.fy)), crumb('quarter', q.key)])); };
   return panel(ctx, {
-    id: 'period-drill', icon: 'chart', title: 'Period Drill-Down: Year → Quarter → Month → Category → Transactions', wide: true,
+    id: 'period-drill', icon: 'chart', title: 'Period Drill-Down: Year → Quarter → Month → Natural Account Group → Transactions', wide: true,
     subtitle: 'Posted IT spend by fiscal quarter, prior and current fiscal year · select a quarter to explain its months, categories, reversals and transactions',
     chart: (c, body) => columnChart({ width: body.clientWidth, height: 220, labels: quarters.map(q => q.label), format: C, tickFormat: undefined,
       series: [{ name: 'Posted IT spend (CAD)', color: COLORS.CARMINE, values: quarters.map(q => q.value), partial: quarters.map(q => q.partial) }], dim: quarters.map(q => q.fy !== v.fy), onSelect: select }),
@@ -1077,6 +1244,18 @@ export function renderHealth(root, ctx) {
     ['Bill lines with an unresolved vendor', v.actualRows.filter(r => /^vendor(bill|credit)$/.test(r.recordType) && !vendorOf(r, ctx.state.vendors).name)],
     ['Lines on mapped accounts outside the IT parent', h.mapping.mismatched]
   ];
+  // Natural Account source: which fields the middleware provides, and each approved account as NetSuite names it.
+  const FIELD_TONE = { available: ['ok', 'Available'], derived: ['info', 'Derived'], unavailable: ['na', 'Unavailable'] };
+  const naturalSource = el('section', { class: 'card panel wide', id: 'panel-natural-accounts' },
+    el('div', { class: 'panel-head' }, el('div', { class: 'panel-titles' }, el('h3', { class: 'panel-title' }, icon('table', 16), el('span', { text: 'Natural Account Source (NetSuite → Middleware → Dashboard)' })),
+      el('p', { class: 'panel-sub', text: 'No Natural Account report or Group field is exposed by the middleware; account names and hierarchy are read from the GL account on each line. Unavailable fields are N/A, never zero.' }))),
+    el('div', { class: 'stack' },
+      dataTable({ headers: ['Natural account', 'Internal id (approved)', 'Id seen', 'Group', 'NetSuite parent', 'Status'],
+        rows: h.mapping.items.map(a => Object.assign([a.label, a.id ?? '—', a.seenIds.join(', ') || '—', a.category, a.parent ?? '—',
+          a.idMatches === false ? chipCell('critical', 'Id differs') : a.named ? chipCell('ok', 'Verified') : chipCell('na', 'Not seen on loaded lines')], { a })),
+        onRow: cells => cells.a.named && healthReport(`Natural account ${cells.a.label}`, { supporting: itRows.filter(r => r.accountNumber === cells.a.number), path: ['mapping', 'source', 'transaction'], formula: 'All loaded lines on this natural account (all stages).' }) }),
+      dataTable({ headers: ['Field', 'Status', 'Source', 'Note'], rows: h.mapping.fields.map(f => [f.field, chipCell(...FIELD_TONE[f.status]), { text: f.source, cls: 'muted' }, f.note]) })),
+    el('p', { class: 'caption', text: `Scope: ${v.mapping.basis} · version ${v.mapping.version} · ${v.mapping.status}. Groups = the NetSuite hierarchy level below “${v.mapping.parent}” (${h.mapping.groups.length} groups). Natural account groups add back to posted IT actual: ${h.categories.reconciled ? 'reconciled' : 'CHECK'} (Σ ${cad(h.categories.sum)} vs ${cad(h.categories.total)}).` }));
   root.replaceChildren(
     el('div', { class: 'kpi-grid five' },
       tile('IT transaction mapping', pct(h.mapping.coverage, 1), h.mapping.coverage, `${num(h.mapping.verified)} of ${num(h.mapping.lines)} lines verified under the IT parent account`, reports.mapping),
@@ -1100,7 +1279,8 @@ export function renderHealth(root, ctx) {
           el('dt', { text: 'Approximate age' }), el('dd', { text: h.freshness.ageHours === null ? '—' : `${Math.round(h.freshness.ageHours)} hours` })),
         dataTable({ headers: ['Needs attention', 'Lines', ''], numeric: [1], rows: attention.map(([label, rows]) => [label, rows.length, { node: rows.length ? el('span', { class: 'row-actions' },
           el('button', { type: 'button', class: 'link-btn', text: 'Analyse', onclick: () => healthReport(label, { supporting: rows, path: ['account', 'treatment', 'transaction'], formula: label + '.' }) }),
-          el('button', { type: 'button', class: 'link-btn', text: 'View records', onclick: () => ctx.goExplorer(rows.map(r => r.lineKey), label) })) : el('span', { class: 'muted', text: 'None' }), text: '' }]) }))));
+          el('button', { type: 'button', class: 'link-btn', text: 'View records', onclick: () => ctx.goExplorer(rows.map(r => r.lineKey), label) })) : el('span', { class: 'muted', text: 'None' }), text: '' }]) }))),
+    naturalSource);
 }
 
-export const RENDERERS = { overview: renderOverview, budget: renderBudget, transactions: renderTransactions, analytics: renderAnalytics, trends: renderTrends, alerts: renderAlerts, health: renderHealth };
+export const RENDERERS = { overview: renderOverview, budget: renderBudget, transactions: renderTransactions, vendors: renderVendors, analytics: renderAnalytics, trends: renderTrends, alerts: renderAlerts, health: renderHealth };

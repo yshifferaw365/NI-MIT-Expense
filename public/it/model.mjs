@@ -6,6 +6,7 @@
 // - Anything that needs data the middleware does not provide is returned as na(reason), never as zero.
 import { formatCad } from '../executive.mjs';
 import { DATA_START, FISCAL, IT_MAPPING } from './mapping.mjs';
+import { categoriesOf, describeAccount, naturalAccountFields, resolveMapping } from './accounts.mjs';
 
 export { formatCad };
 
@@ -184,12 +185,51 @@ function accountIndex(mapping) {
   return index;
 }
 export const itAccountNumbers = (mapping = IT_MAPPING) => mapping.accounts.map(a => a.number);
-export function itAccount(row, mapping = IT_MAPPING) {
-  return accountIndex(mapping).get(String(row?.accountNumber ?? '')) ?? null;
+// The approved list holds identifiers only; names and categories come from NetSuite. Once lines are loaded,
+// resolveItMapping names every account from them, and itAccount(row) then answers from that resolution even when
+// called with the identifier-only list, so every view, report and export groups the same way.
+const resolutions = new WeakMap();
+const resolvedFrom = new WeakMap();
+/** lists: arrays of loaded lines (current, prior, PO). Re-resolved only when a list changes. */
+export function resolveItMapping(base = IT_MAPPING, ...lists) {
+  const sig = lists.map(l => l.length);
+  const last = resolvedFrom.get(base);
+  if (last && last.lists.length === lists.length && last.lists.every((l, i) => l === lists[i] && last.sig[i] === sig[i])) return last.resolved;
+  const resolved = resolveMapping(base, lists.flat());
+  resolutions.set(base, resolved);
+  resolvedFrom.set(base, { lists, sig, resolved });
+  return resolved;
 }
+export const currentMapping = (base = IT_MAPPING) => resolutions.get(base) ?? base;
+const rowNamed = new WeakMap();
+/** An identifier-only account named from one line's own NetSuite path (before any resolution). */
+function nameFromRow(entry, row, mapping) {
+  let cache = rowNamed.get(mapping);
+  if (!cache) { cache = new Map(); rowNamed.set(mapping, cache); }
+  const key = entry.number + '|' + (row?.accountName ?? '');
+  let named = cache.get(key);
+  if (!named) {
+    const d = describeAccount({ ...row, accountNumber: entry.number }, mapping);
+    const category = d.underRoot ? d.category : d.leaf ?? `GL ${entry.number} (name not loaded)`;
+    named = Object.freeze({ ...entry, named: Boolean(d.leaf), name: d.name, leaf: d.leaf, parent: d.parent, category, label: d.leaf ? `${entry.number} · ${d.leaf}` : category });
+    cache.set(key, named);
+  }
+  return named;
+}
+export function itAccount(row, mapping = IT_MAPPING) {
+  const active = mapping.resolved ? mapping : resolutions.get(mapping) ?? mapping;
+  const entry = accountIndex(active).get(String(row?.accountNumber ?? '')) ?? null;
+  if (!entry || entry.category) return entry;
+  return nameFromRow(entry, row, active);
+}
+/** The approved accounts as named and grouped from NetSuite (identifier-only placeholders until lines load). */
+export const itAccounts = (mapping = IT_MAPPING) => {
+  const active = mapping.resolved ? mapping : resolutions.get(mapping) ?? resolveMapping(mapping, []);
+  return active.accounts;
+};
 /** The account still sits under the IT parent in the chart of accounts (runtime check of the mapping). */
 export function underItParent(row, mapping = IT_MAPPING) {
-  return String(row?.accountName ?? '').startsWith(mapping.parent + ' :');
+  return describeAccount(row, mapping).underRoot;
 }
 const EXPENSE_TYPE = /^(expense|other expense)$/i;
 
@@ -241,11 +281,12 @@ const vendorKey = v => v.name ?? (v.source === 'journal' ? NO_VENDOR.journal : N
 export const regionCode = region => (/^[A-Z]{3}\b/.test(region ?? '') ? region.slice(0, 3) : null);
 
 // ---------- filters ----------
-export const FILTER_KEYS = ['subsidiary', 'category', 'account', 'project', 'region', 'source', 'search'];
+export const FILTER_KEYS = ['subsidiary', 'currency', 'category', 'account', 'project', 'region', 'source', 'search'];
 export function applyFilters(rows, filters = {}, vendors, mapping = IT_MAPPING) {
   const q = String(filters.search ?? '').trim().toLowerCase();
   return rows.filter(row => {
     if (filters.subsidiary && row.subsidiary !== filters.subsidiary) return false;
+    if (filters.currency && row.baseCurrency !== filters.currency) return false;
     if (filters.account && String(row.accountNumber) !== filters.account) return false;
     if (filters.category && itAccount(row, mapping)?.category !== filters.category) return false;
     if (filters.project && (row.project ?? '(none)') !== filters.project) return false;
@@ -266,6 +307,7 @@ export const inRange = (row, range) => Boolean(row.tranDate) && row.tranDate >= 
 function add(map, key, seed, cad) {
   let entry = map.get(key);
   if (!entry) { entry = { ...seed, cad: 0, lines: 0 }; map.set(key, entry); }
+  else if (seed.slot !== undefined && seed.slot < entry.slot) entry.slot = seed.slot;
   entry.lines += 1;
   if (cad !== null) entry.cad += cad;
   return entry;
@@ -294,8 +336,8 @@ export function summarize(rows, vendors, mapping = IT_MAPPING) {
     if (cad >= THRESHOLDS.largeCad) s.large.push(row);
     const vendor = vendorOf(row, vendors);
     add(s.byMonth, monthOf(row.tranDate), { key: monthOf(row.tranDate), label: monthOf(row.tranDate) }, cad);
-    add(s.byCategory, account.category, { key: account.category, label: account.category, slot: account.slot }, cad);
-    add(s.byAccount, account.number, { key: account.number, label: row.accountName ? `${account.number} · ${row.accountName.split(' : ').at(-1)}` : account.number, slot: account.slot }, cad);
+    add(s.byCategory, account.category, { key: account.category, label: account.category, slot: account.slot, accounts: new Set() }, cad).accounts.add(account.number);
+    add(s.byAccount, account.number, { key: account.number, label: account.label ?? account.number, category: account.category, slot: account.slot }, cad);
     add(s.byVendor, vendorKey(vendor), { key: vendorKey(vendor), label: vendorKey(vendor), named: Boolean(vendor.name), source: vendor.source }, cad);
     add(s.bySubsidiary, row.subsidiary ?? 'Unassigned', { key: row.subsidiary ?? 'Unassigned', label: row.subsidiary ?? 'Unassigned', baseCurrency: row.baseCurrency }, cad);
     add(s.byProject, row.project ?? '(none)', { key: row.project ?? '(none)', label: row.project ?? 'No project' }, cad);
@@ -305,8 +347,9 @@ export function summarize(rows, vendors, mapping = IT_MAPPING) {
   s.large.sort((a, b) => itCad(b) - itCad(a));
   const total = s.withCad ? s.cad : 0;
   s.cad = s.withCad ? s.cad : null;
-  s.categories = [...mapping.accounts.map(a => a.category)].map(c => s.byCategory.get(c) ?? null).filter(Boolean)
-    .map(c => ({ ...c, share: total ? c.cad / total : null }));
+  // Category order follows the approved account order, so colours follow the category, never its rank.
+  s.categories = [...s.byCategory.values()].sort((a, b) => a.slot - b.slot)
+    .map(c => ({ ...c, accounts: [...c.accounts], share: total ? c.cad / total : null }));
   s.accounts = ranked(s.byAccount, total);
   s.vendors = ranked(s.byVendor, total);
   s.namedVendors = s.vendors.filter(v => v.named);
@@ -420,8 +463,10 @@ export function heatmap(rows, months, rowKey, loadedMonths, order = null) {
 export function buildItView(input) {
   const {
     rows = [], priorRows = [], poRows = [], vendors = new Map(), filters = {}, fy, period = 'ytd', today,
-    startMonth = FISCAL.startMonth, mapping = IT_MAPPING, load = {}, sources = {}
+    startMonth = FISCAL.startMonth, load = {}, sources = {}
   } = input;
+  // Natural accounts named and grouped from NetSuite (the loaded lines), never from text typed in the dashboard.
+  const mapping = input.mapping?.resolved ? input.mapping : resolveItMapping(input.mapping ?? IT_MAPPING, rows, priorRows, poRows);
   const range = periodRange(fy, period, today, startMonth);
   const prior = priorRange(range);
   const fyMonths = fiscalMonths(fy, startMonth);
@@ -477,7 +522,7 @@ export function buildItView(input) {
   const pendingRows = notPosted.filter(r => stageOf(r) === 'pending');
   const loadComplete = currentChunks.length > 0 && currentChunks.every(c => c.done);
   const heatMonths = fyMonths.filter(m => m + '-01' <= today);
-  const heat = heatmap(fyActualRows, heatMonths, r => itAccount(r, mapping).category, doneMonths, mapping.accounts.map(a => a.category));
+  const heat = heatmap(fyActualRows, heatMonths, r => itAccount(r, mapping).category, doneMonths, categoriesOf(mapping));
   const heatAccount = heatmap(fyActualRows, heatMonths, r => itAccount(r, mapping).number, doneMonths, mapping.accounts.map(a => a.number));
 
   const view = {
@@ -552,7 +597,7 @@ function kpis(view) {
     // Replaced by the purchase-order commitment model once settlement documents are applied (payments.mjs).
     { id: 'commitments', label: 'Outstanding PO Commitments', icon: 'commit', value: loadingValue('Open purchase-order balances are loading.'), status: dataStatus('loading', 'Loading open purchase orders…'),
       formula: 'Σ unbilled amount of approved, open IT purchase orders (IT share, CAD).' },
-    { id: 'remaining', label: 'Remaining Budget', icon: 'remaining', value: BUDGET_NA, status: needsBudget, formula: 'Approved budget − posted actuals. Outstanding commitments are deducted separately, in Available Budget (Budget Monitoring).' },
+    { id: 'remaining', label: 'Remaining Budget', icon: 'remaining', value: BUDGET_NA, status: needsBudget, formula: 'Approved budget − posted actuals. Outstanding commitments are deducted separately, in Available Budget (Budget & Payments).' },
     { id: 'utilization', label: 'Budget Utilization', icon: 'gauge', value: BUDGET_NA, status: needsBudget, formula: 'Posted actuals ÷ approved budget.' },
     {
       id: 'forecast', label: 'Approved Forecast (Year-End)', icon: 'forecast', value: FORECAST_NA, status: dataStatus('unavailable', 'No approved forecast source.'),
@@ -594,6 +639,8 @@ function alerts(view) {
   const keys = rows => rows.map(r => r.lineKey);
   const push = (rule, severity, title, detail, lineKeys = [], extra = {}) => out.push({ rule, severity, title, detail, lineKeys, ...extra });
   if (!view.loadComplete) push('load', 'critical', 'Figures are partial', `${health.completeness.loadedMonths} of ${health.completeness.months} months loaded for the fiscal year. Use “Load more” to complete them.`);
+  if (health.mapping.idMismatch.length) push('mapping', 'critical', `${health.mapping.idMismatch.length} natural account(s) with a different NetSuite internal id`, `${health.mapping.idMismatch.map(a => `${a.number}: approved ${a.id}, seen ${a.seenIds.join('/')}`).join('; ')}. Confirm the approved IT account list with Finance.`);
+  if (!health.categories.reconciled) push('load', 'critical', 'Natural account groups do not add back to posted actual', `Σ groups ${formatCad(health.categories.sum)} vs actual ${formatCad(health.categories.total)}.`);
   if (health.mapping.mismatched.length) push('mapping', 'critical', `${health.mapping.mismatched.length} line(s) on mapped accounts outside the IT parent`, 'The chart of accounts may have changed. Review the IT mapping.', keys(health.mapping.mismatched));
   if (view.duplicates.length) push('duplicate', 'warning', `${view.duplicates.length} possible duplicate bill group${view.duplicates.length === 1 ? '' : 's'}`, 'Same vendor, date, currency and amount on different bills.', view.duplicates.flatMap(g => keys(g.rows)));
   if (view.change !== null && Math.abs(view.change) >= THRESHOLDS.yoyChange) push('yoy', 'warning', `IT spend ${view.change > 0 ? 'up' : 'down'} ${Math.round(Math.abs(view.change) * 100)}% on last year`, `${formatCad(view.prior.summary.cad, { compact: true })} → ${formatCad(actual.cad, { compact: true })} for the same period.`);
@@ -638,8 +685,18 @@ function dataHealth(view, { rows, actualRows, poRows, vendors, mapping }) {
     mapping: {
       accounts: mapping.accounts.length, basis: mapping.basis, status: mapping.status, version: mapping.version,
       lines: itRows.length, verified: itRows.length - mismatched.length, mismatched,
-      coverage: itRows.length ? (itRows.length - mismatched.length) / itRows.length : null
+      coverage: itRows.length ? (itRows.length - mismatched.length) / itRows.length : null,
+      // Natural accounts as NetSuite names them; approved ids checked against the ids on the lines.
+      items: mapping.accounts, groups: mapping.groups ?? [],
+      unseen: mapping.accounts.filter(a => a.named === false), idMismatch: mapping.accounts.filter(a => a.idMatches === false),
+      fields: naturalAccountFields(mapping)
     },
+    // Category totals must add back to posted IT expenditure (every actual line has exactly one category).
+    categories: (() => {
+      const sum = view.actual.categories.reduce((t, c) => t + c.cad, 0);
+      const total = view.actual.cad ?? 0;
+      return { sum, total, difference: sum - total, reconciled: Math.abs(sum - total) < 0.005, count: view.actual.categories.length };
+    })(),
     fields: {
       costCentre: populated('costCentre'), expenseCategory: populated('expenseCategory'), project: populated('project'),
       region: populated('region'), location: populated('location')

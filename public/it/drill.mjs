@@ -11,6 +11,8 @@ import {
   monthLabel, monthOf, stageOf, underItParent, vendorOf
 } from './model.mjs';
 import { suggestLine } from './workbook.mjs';
+import { decodeEntities } from './accounts.mjs';
+export { decodeEntities };
 
 export const UNIDENTIFIED = 'Unidentified product/service — supporting evidence required';
 export const NO_PLANNING_LINK = 'No planning-line link';
@@ -129,8 +131,9 @@ export function purposeOf(row, headers) {
   return header ? 'No stated purpose (header memo empty)' : 'Purpose not loaded (header pending)';
 }
 export const DIMENSIONS = Object.freeze({
-  category: { label: 'IT category', key: (r, c) => itAccount(r, c.mapping)?.category ?? 'Not an IT account' },
-  account: { label: 'GL account', key: r => (r.accountName ? `${r.accountNumber} · ${r.accountName.split(' : ').at(-1)}` : String(r.accountNumber ?? '—')) },
+  // Natural account group and natural account, as NetSuite names them (see accounts.mjs); offset accounts keep their own name.
+  category: { label: 'Natural account group', key: (r, c) => itAccount(r, c.mapping)?.category ?? 'Not an IT account' },
+  account: { label: 'Natural account', key: (r, c) => itAccount(r, c?.mapping)?.label ?? (r.accountName ? `${r.accountNumber} · ${r.accountName.split(' : ').at(-1)}` : String(r.accountNumber ?? '—')) },
   product: { label: 'Product / service', key: (r, c) => productOf(r, c).label },
   planningGroup: { label: 'Planning group (workbook)', key: (r, c) => { const p = productOf(r, c); return p.status === 'suggested' ? p.group : NO_PLANNING_LINK; } },
   vendor: { label: 'Vendor', key: (r, c) => vendorLabel(vendorOf(r, c.headers)) },
@@ -172,11 +175,6 @@ export function priorKey(dim, key) {
 export const dimensionKey = (dim, row, context) => DIMENSIONS[dim].key(row, context);
 
 /** Line totals: ledger-signed CAD, debits, credits, transactions, lines without CAD. */
-/** NetSuite sends some names HTML-escaped (for example "&lt; $5k"); decode the standard entities for display. Text only, never markup. */
-const ENTITIES = { amp: '&', lt: '<', gt: '>', quot: '"', apos: "'", nbsp: ' ' };
-export const decodeEntities = text => (typeof text === 'string' && text.includes('&')
-  ? text.replace(/&(#x[0-9a-f]+|#\d+|[a-z]+);/gi, (m, e) => e[0] === '#' ? String.fromCodePoint(parseInt(e.slice(1 + (e[1] === 'x' || e[1] === 'X')), e[1] === 'x' || e[1] === 'X' ? 16 : 10) || 32) : ENTITIES[e.toLowerCase()] ?? m)
-  : text);
 /** Lines with readable account names (decoded once, when a page arrives). */
 export const readableLines = rows => rows.map(r => (typeof r?.accountName === 'string' && r.accountName.includes('&') ? { ...r, accountName: decodeEntities(r.accountName) } : r));
 

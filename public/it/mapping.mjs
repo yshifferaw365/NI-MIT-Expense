@@ -1,22 +1,23 @@
-// IT classification for the NI-MIT IT Budget & Transaction Dashboard.
+// IT scope of the NI-MIT IT Budget & Transaction Dashboard: which NetSuite natural accounts (GL accounts) are IT.
 //
-// IT spend is identified by GL account only, never by vendor name or memo text.
-// Source: the chart of accounts as reported by the middleware. Every sub-account under the parent
-// "Expense : Information Technology" is mapped below. The dashboard checks at runtime that each
-// loaded line's account still sits under that parent, and reports any mismatch in Data Health.
-// Finance owns this list: confirm it, then add, remove or re-categorise accounts here.
+// IT spend is identified by natural account only, never by vendor name or memo text. This list holds stable
+// identifiers only (account number and NetSuite internal id): names, parents and categories are read from NetSuite
+// at run time (see accounts.mjs), so nothing here restates the chart of accounts. Every sub-account under the parent
+// "Expense : Information Technology" is listed; the dashboard checks at run time that each loaded line's account
+// still sits under that parent and that its internal id matches, and reports any mismatch in Data Health.
+// Finance owns this list: confirm it, then add or remove accounts here.
 export const IT_MAPPING = Object.freeze({
-  version: '2026-12-22',
-  basis: 'GL account (chart of accounts)',
+  version: '2026-12-23',
+  basis: 'Natural account (NetSuite GL account), named from NetSuite',
   parent: 'Expense : Information Technology',
-  status: 'Derived from the chart-of-accounts IT parent; pending Finance sign-off',
+  status: 'Derived from the NetSuite IT parent account; pending Finance sign-off',
   accounts: Object.freeze([
-    Object.freeze({ number: '5151', category: 'Telecom & internet' }),
-    Object.freeze({ number: '5152', category: 'Mobile & cellular' }),
-    Object.freeze({ number: '5153', category: 'IT hardware & software < $5k' }),
-    Object.freeze({ number: '5154', category: 'Software licensing' }),
-    Object.freeze({ number: '5155', category: 'IT consumables' }),
-    Object.freeze({ number: '5156', category: 'Outsourced IT services' })
+    Object.freeze({ number: '5151', id: '1455' }),
+    Object.freeze({ number: '5152', id: '1456' }),
+    Object.freeze({ number: '5153', id: '1457' }),
+    Object.freeze({ number: '5154', id: '1458' }),
+    Object.freeze({ number: '5155', id: '1459' }),
+    Object.freeze({ number: '5156', id: '1460' })
   ]),
   // Optional, for later: project or cost-centre rules once Finance verifies them. Empty means unused.
   projects: Object.freeze([]),

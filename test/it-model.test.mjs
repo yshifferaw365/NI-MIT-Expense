@@ -8,6 +8,9 @@ import {
 // Synthetic fixtures only. Account numbers follow the IT mapping; every other value is invented for tests.
 const TODAY = '2026-12-22';
 let n = 0;
+// Synthetic account names per number: categories now come from the NetSuite name on the line, not from the number.
+const NAMES = { '5151': 'Telephone', '5152': 'Mobile', '5153': 'Hardware', '5154': 'Software Licensing', '5155': 'Consumables', '5156': 'Outsourced Services' };
+const named = o => ('accountName' in o || !NAMES[o.accountNumber] ? {} : { accountName: 'Expense : Information Technology : ' + NAMES[o.accountNumber] });
 const line = (o = {}) => ({
   lineKey: 'K' + (++n), transactionId: 'T' + n, tranId: 'DOC-' + n, tranDate: '2026-11-10', postingPeriod: 'Nov 2026',
   recordType: 'journalentry', status: 'Journal : Approved for Posting', subsidiary: 'Subsidiary A',
@@ -15,7 +18,7 @@ const line = (o = {}) => ({
   costCentre: null, expenseCategory: null, project: 'P1 - Synthetic', region: 'KEN - Kenya', location: null, entity: null,
   memo: 'synthetic', currency: 'CAD', foreignAmount: 1000, baseCurrency: 'CAD', amount: 1000, cadAmount: 1000,
   isMainline: true, isTaxLine: false, isSummaryLine: false, voided: false, glPosting: true, lastModifiedDate: '2026-12-21 10:00:00', ledgerCheck: true,
-  ...o
+  ...o, ...named(o)
 });
 
 const rows = [
@@ -156,7 +159,7 @@ test('KPI data states separate loading, partial, zero, complete and calculation 
 });
 
 test('filters scope every figure, including commitments', () => {
-  const v = view({ filters: { category: 'Software licensing' } });
+  const v = view({ filters: { category: 'Software Licensing' } });
   assert.equal(v.actual.cad, 1000);
   assert.equal(v.commitments.pendingReceipt.lines, 0);
   assert.equal(v.commitments.partial.lines, 1);
