@@ -1,35 +1,57 @@
 // Approved budget per natural account, from the read-only middleware budget lines (/api/budget on this server,
-// which reads GET /api/v1/budget/lines with scope budget:read). Lines are matched to the scope by natural account
-// internal id (or number when the line carries no id), and to the reporting period, entity, ledger currency and budget
-// version by the lines' own fields. Nothing is guessed: a budget that cannot be matched exactly is N/A with the reason,
-// an annual budget is never phased, and no exchange rate is applied. This file holds no account or amount.
-import { loadingValue, na } from './model.mjs';
+// which reads GET /api/v1/budget and /api/v1/budget/lines with scope budget:read). Lines are matched to the scope by
+// natural account internal id (or number when the line carries no id), and to the reporting period, entity, ledger
+// currency and budget version by the lines' own fields. Nothing is guessed: a budget that cannot be matched exactly is
+// N/A with the reason, an annual budget is never phased, and no exchange rate is applied. Each line counts once (by
+// its line id), for exactly one natural account; the scope total is checked against the lines it is made of. This
+// file holds no account or amount.
+import { accountPath } from './accounts.mjs';
+import { formatDate, loadingValue, na } from './model.mjs';
 
 export const BUDGET_CONFIGURATION = 'Configuration needed (middleware owner): add the read-only budget:read scope to the dashboard’s existing middleware API key, or issue a read-only key with transaction:read and budget:read and store it as the private MIDDLEWARE_API_KEY secret. No write scope is needed. Then confirm the budget-line fields (natural account internal id, period dates or month, subsidiary, currency or CAD amount, budget version) and press Refresh.';
 
 const round2 = x => Math.round(x * 100) / 100;
+const count = n => Number(n ?? 0).toLocaleString('en-CA');
+const within = (path, root) => root.length > 0 && path.length >= root.length && root.every((s, i) => path[i] === s);
+
+/** How far the budget read has got (from /api/budget/progress), as text: lines read of the lines the records state. */
+export function budgetProgressText(source) {
+  const p = source?.progress;
+  if (!p || p.state !== 'reading') return null;
+  if (p.phase !== 'lines') return 'reading the budget records';
+  const of = p.expected ? ` of ${count(p.expected)}` : '';
+  return `${count(p.received)}${of} budget lines read (${count(p.pages)} page${p.pages === 1 ? '' : 's'}${p.budgets ? `, ${p.budgets} budget${p.budgets === 1 ? '' : 's'}` : ''})`;
+}
 const monthEndOf = month => { const [y, m] = month.split('-').map(Number); return `${month}-${String(new Date(Date.UTC(y, m, 0)).getUTCDate()).padStart(2, '0')}`; };
 
 /** Why the budget is not available from the source state (loading, refused, failed or incomplete). Null when readable. */
 export function budgetSourceProblem(source) {
-  if (!source || source.state === 'idle' || source.state === 'loading') return loadingValue('Approved budget lines are loading.');
+  if (!source || source.state === 'idle' || source.state === 'loading') {
+    const progress = budgetProgressText(source);
+    return loadingValue(progress ? `Approved budget lines are loading: ${progress}.` : 'Approved budget lines are loading.');
+  }
   if (source.state === 'error') {
     if (source.httpStatus === 403 || source.httpStatus === 401) {
       return na(`Source-access limitation: GET ${source.path ?? '/api/v1/budget/lines'} answers HTTP ${source.httpStatus} for the dashboard key (missing scope ${source.missingScope ?? source.requiredScope ?? 'budget:read'}). This is not a zero budget.`, BUDGET_CONFIGURATION);
     }
     return na(`The budget lines could not be read: ${source.error ?? 'request failed'}. This is not a zero budget.`, 'Retry with Refresh; if it persists, the middleware owner checks /api/v1/budget/lines.');
   }
-  if (!source.complete) return na(`The budget lines were read incompletely (${source.received ?? 0} of ${source.total ?? 'an unknown number of'} lines). A partial budget is not shown.`, 'Retry with Refresh.');
+  if (!source.complete) {
+    const why = source.problems?.length ? ` ${source.problems[0]}` : '';
+    return na(`The budget lines were read incompletely (${count(source.received)} of ${source.total === null || source.total === undefined ? 'an unknown number of' : count(source.total)} lines).${why} A partial budget is not shown.`, 'Retry with Refresh; the incomplete read was not kept.');
+  }
   return null;
 }
 
 /**
  * The approved budget of the period for the scope's natural accounts.
- * source: { state, rows, complete, fromDate, toDate, ... } from /api/budget.
- * Returns { state, total, byAccount: Map(accountId → number | N/A), noLine: Set(accountId), versions, matched, notes }.
+ * source: { state, rows, complete, fromDate, toDate, budgets, excludedAccounts, ... } from /api/budget.
+ * root: the scope parent's NetSuite path, so budget lines of accounts under it but outside the scope are noticed.
+ * Returns { state, total, byAccount: Map(accountId → number | N/A), noLine: Set(accountId), versions, matched, notes,
+ * reconciliation: { lines, lineTotal, accountTotal, ok }, outside: [accounts under the root not in the scope] }.
  * state: loading | unavailable | needs-version | partial | ok. total is a number only when every account matched exactly.
  */
-export function budgetFor(source, { accounts = [], range, filters = {}, version = null } = {}) {
+export function budgetFor(source, { accounts = [], range, filters = {}, version = null, root = null } = {}) {
   const empty = (state, value, extra = {}) => ({ state, total: value, byAccount: new Map(accounts.map(a => [a.id, value])), noLine: new Set(), versions: [], matched: [], notes: [], ...extra });
   const problem = budgetSourceProblem(source);
   if (problem) return empty(problem.loading ? 'loading' : 'unavailable', problem);
@@ -42,42 +64,93 @@ export function budgetFor(source, { accounts = [], range, filters = {}, version 
   const byId = new Map(accounts.map(a => [String(a.id), a]));
   const byNumber = new Map(accounts.filter(a => a.number).map(a => [String(a.number), a]));
   const accountOf = r => (r.accountId ? byId.get(r.accountId) : byNumber.get(String(r.accountNumber))) ?? null;
-  let rows = source.rows.filter(r => accountOf(r) && r.to >= from && r.from <= to);
+  const rootPath = accountPath(root ?? '');
   const notes = [];
 
-  // Entity and ledger currency: matched on the lines' own fields; a line without the field cannot be matched.
+  // Each budget line once, by its line id (the server already reads each line once; this keeps the guarantee here).
+  const seen = new Set();
+  const unique = source.rows.filter(r => !r.lineId || (!seen.has(r.lineId) && seen.add(r.lineId)));
+  let lines = unique.filter(r => r.to >= from && r.from <= to);
+  // No approved budget line of any account covers the period: there is no budget to compare with, not a zero budget.
+  if (!lines.length) {
+    const held = [...new Set((source.available ?? source.budgets ?? []).filter(b => b.from && b.to).map(b => `${formatDate(b.from)} – ${formatDate(b.to)}`))];
+    return empty('unavailable', na(`No approved budget is recorded in NetSuite for ${formatDate(from)} – ${formatDate(to)}${held.length ? ` (budgets are held for ${held.join(', ')})` : ''}. This is not a zero budget.`, 'Choose a year that has an approved budget, or Finance records one in NetSuite.'));
+  }
+
+  // Entity and ledger currency: matched on the lines' own fields; a line without the field cannot be matched, and a
+  // budget held for another entity or currency is not allocated to the one filtered.
   for (const [key, field, label] of [['subsidiary', 'subsidiary', 'entity'], ['currency', 'currency', 'currency']]) {
     if (!filters[key]) continue;
-    if (rows.some(r => !r[field])) return empty('unavailable', na(`Budget lines carry no ${label}, so a budget for the ${label} “${filters[key]}” cannot be matched.`, `Clear the ${label} filter, or the budget source provides the ${label} on each line.`));
-    rows = rows.filter(r => r[field] === filters[key]);
+    const scoped = lines.filter(accountOf);
+    if (scoped.some(r => !r[field])) return empty('unavailable', na(`Budget lines carry no ${label}, so a budget for the ${label} “${filters[key]}” cannot be matched.`, `Clear the ${label} filter, or the budget source provides the ${label} on each line.`));
+    const held = [...new Set(scoped.map(r => r[field]))].sort();
+    lines = lines.filter(r => r[field] === filters[key]);
+    if (held.length && !lines.some(accountOf)) {
+      return empty('unavailable', na(`The approved budget lines of this period are held for the ${label} ${held.slice(0, 3).map(h => `“${h}”`).join(', ')}${held.length > 3 ? ` and ${held.length - 3} more` : ''}, not for “${filters[key]}”. The dashboard does not allocate a budget to another ${label}; this is not a zero budget.`, `Clear the ${label} filter to compare with the approved budget.`));
+    }
   }
   // Budget version: one, or the one chosen. Several versions are never added together or picked automatically.
-  const versions = [...new Set(rows.map(r => r.version).filter(Boolean))].sort();
+  const versions = [...new Set(lines.filter(accountOf).map(r => r.version).filter(Boolean))].sort();
   if (versions.length > 1 && !versions.includes(version)) {
     return empty('needs-version', na(`The budget source holds ${versions.length} budget versions for this period (${versions.join(', ')}). Choose the approved version; versions are never combined or picked automatically.`), { versions });
   }
-  if (versions.length > 1) rows = rows.filter(r => r.version === version);
+  if (versions.length > 1) lines = lines.filter(r => r.version === version);
+  const rows = lines.filter(accountOf);
 
-  // Period: monthly lines inside the period count; a line spanning beyond the period (e.g. an annual budget against
-  // a quarter) is not phased, so that account's budget is N/A for the period.
+  // Completeness of the scope: budget lines on accounts under the scope parent that are not in the scope (no GL line
+  // read for them yet), and lines of scope accounts the source could not read exactly. Either would understate the
+  // budget, so the figure is N/A with the accounts named, never a silent partial total.
+  const outside = new Map();
+  for (const r of lines) {
+    if (accountOf(r) || !r.accountName || !within(accountPath(r.accountName), rootPath)) continue;
+    outside.set(r.accountId ?? r.accountNumber, r.accountNumber ? `${r.accountNumber} · ${accountPath(r.accountName).at(-1)}` : accountPath(r.accountName).at(-1));
+  }
+  const excludedHere = (source.excludedAccounts ?? []).filter(e => (e.accountId ? byId.has(e.accountId) : e.accountNumber ? byNumber.has(String(e.accountNumber)) : true)
+    || (e.accountName && within(accountPath(e.accountName), rootPath)));
+
+  // Period: lines inside the period count; a line spanning beyond the period (e.g. an annual budget against a
+  // quarter or the year to date) is not phased, so that account's budget is N/A for the period.
   const byAccount = new Map(accounts.map(a => [a.id, 0]));
   const noLine = new Set(accounts.map(a => a.id));
+  let lineTotal = 0, counted = 0;
+  const beyond = new Map(); // account → the span of its line that runs beyond the period
   for (const r of rows) {
     const a = accountOf(r);
     noLine.delete(a.id);
     if (r.from < from || r.to > to) {
-      byAccount.set(a.id, na(`An approved budget line for ${a.label ?? a.number} spans ${r.from} – ${r.to}, beyond the period; the dashboard never phases a budget.`, 'Choose a period that contains the whole budget line (e.g. the full year), or the budget source provides monthly lines.'));
+      beyond.set(a.id, { from: r.from, to: r.to });
+      byAccount.set(a.id, na(`The approved budget of ${a.label ?? a.number} is held as one line for ${formatDate(r.from)} – ${formatDate(r.to)}, beyond the period; the dashboard never phases a budget.`, 'Choose a period that contains the whole budget line (the full fiscal year for an annual budget), or the budget source provides monthly lines.'));
       continue;
     }
     const cur = byAccount.get(a.id);
-    if (typeof cur === 'number') byAccount.set(a.id, round2(cur + r.cad));
+    if (typeof cur === 'number') { byAccount.set(a.id, round2(cur + r.cad)); lineTotal += r.cad; counted += 1; }
+  }
+  for (const e of excludedHere) {
+    const a = e.accountId ? byId.get(e.accountId) : byNumber.get(String(e.accountNumber));
+    if (a) byAccount.set(a.id, na(`${e.count} approved budget line(s) of ${a.label ?? a.number} could not be read exactly (${e.reason}); a partial budget is not shown.`, 'The middleware owner checks those budget lines.'));
   }
   const unmatched = [...byAccount].filter(([, v]) => typeof v !== 'number');
-  if (unmatched.length) notes.push(`${unmatched.length} natural account(s) have a budget line beyond the period (not phased).`);
+  if (unmatched.length) notes.push(`${unmatched.length} natural account(s) have a budget that cannot be stated for this period.`);
   if (noLine.size) notes.push(`${noLine.size} natural account(s) in scope have no approved budget line for the period (budget 0).`);
-  const total = unmatched.length ? na(`The budget of ${unmatched.length} natural account(s) cannot be stated for this period: ${unmatched[0][1].reason}`, unmatched[0][1].needs)
-    : round2([...byAccount.values()].reduce((t, v) => t + v, 0));
-  return { state: unmatched.length ? 'partial' : 'ok', total, byAccount, noLine, versions, version: versions.length > 1 ? version : versions[0] ?? null, matched: rows, notes };
+  const accountTotal = round2([...byAccount.values()].filter(v => typeof v === 'number').reduce((t, v) => t + v, 0));
+  // Each line was added to exactly one account: the accounts' sum is the sum of the distinct lines counted.
+  const reconciliation = { matched: rows.length, lines: counted, lineTotal: round2(lineTotal), accountTotal, ok: Math.abs(accountTotal - round2(lineTotal)) < 0.005 };
+  // The spans the budget is held for when it runs beyond the period (e.g. one annual line), so the page can offer the
+  // period that contains them.
+  const spans = [...new Set([...beyond.values()].map(x => x.from + '|' + x.to))].map(k => { const [f, t] = k.split('|'); return { from: f, to: t }; });
+  const extra = { versions, version: versions.length > 1 ? version : versions[0] ?? null, matched: rows, notes, reconciliation, outside: [...outside.values()], beyond: beyond.size, spans };
+  const otherExcluded = excludedHere.filter(e => !(e.accountId ? byId.get(e.accountId) : byNumber.get(String(e.accountNumber))));
+  let total;
+  if (outside.size) {
+    total = na(`${outside.size} natural account(s) under “${root}” hold approved budget lines for this period but are not in the scope, because no general-ledger line was read for them (${[...outside.values()].slice(0, 4).join(', ')}${outside.size > 4 ? ', …' : ''}). The scope budget would be understated, so it is not shown.`, 'Refresh the natural-account discovery; if these accounts have no postings, Finance confirms whether their budget belongs to this report.');
+  } else if (otherExcluded.length) {
+    total = na(`${otherExcluded.reduce((t, e) => t + e.count, 0)} approved budget line(s) could not be read exactly and may belong to the scope (${otherExcluded[0].reason}); a partial budget is not shown.`, 'The middleware owner checks those budget lines.');
+  } else if (!reconciliation.ok) {
+    total = na('The natural-account budgets do not add up to the budget lines they were made from; the figure is withheld.', 'Report this to the dashboard maintainers.');
+  } else if (unmatched.length) {
+    total = na(`The budget of ${unmatched.length} natural account(s) cannot be stated for this period: ${unmatched[0][1].reason}`, unmatched[0][1].needs);
+  } else total = accountTotal;
+  return { state: typeof total === 'number' ? 'ok' : unmatched.length && !outside.size && !otherExcluded.length ? 'partial' : 'unavailable', total, byAccount, noLine, ...extra };
 }
 
 /** Sum of the budgets of some accounts: a number only when each is a number. */

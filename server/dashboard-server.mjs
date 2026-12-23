@@ -11,7 +11,7 @@ import { gzip as gzipCb, gunzipSync } from 'node:zlib';
 import { CACHE_TTL_MS, CHAIN_GRACE_MS, chainKey, createResponseCache, linesTtl, pageKey } from './response-cache.mjs';
 import { LINES_PATH, MiddlewareError, middlewareGet, readMiddlewareConfig } from '../lib/middleware-client.mjs';
 import { MONTH_PATTERN, createDiscovery, isoToday } from './account-discovery.mjs';
-import { BUDGET_LINES_PATH, BUDGET_SCOPE, normalizeBudgetLines } from '../lib/budget-source.mjs';
+import { BUDGET_HEADERS_PATH, BUDGET_LINES_PATH, BUDGET_SCOPE, budgetLineSpan, normalizeBudgetHeader, normalizeBudgetLines, readBudgetPages, reconcileBudgetTotal } from '../lib/budget-source.mjs';
 
 // Per middleware request; the browser pages with `cursor`. 1000 is the middleware's own maximum (larger values are capped
 // to it), so a closed month is read in half the requests of 500-line pages.
@@ -265,42 +265,118 @@ export function toTransactionHeader(header) {
   };
 }
 
-const BUDGET_PAGE = 100, BUDGET_MAX_PAGES = 50;
-/**
- * Reads every budget line of a span, page by page. The date filter is sent as fromDate/toDate; if the endpoint rejects
- * it (HTTP 400) the lines are read without it. Either way each line is kept or dropped by its own period dates (client).
- */
-async function readBudgetLines(config, { fromDate, toDate }, fetchFn) {
-  const fetchedAt = new Date().toISOString();
-  let requests = 0, filtersApplied = true, cursor = null, complete = true, total = null;
-  const raw = [];
-  for (let page = 0; ; page += 1) {
-    if (page >= BUDGET_MAX_PAGES) { complete = false; break; }
-    const params = { limit: BUDGET_PAGE, ...(filtersApplied ? { fromDate, toDate } : {}), ...(cursor ? { cursor } : {}) };
-    let payload;
+// Budget lines per request: the line route serves larger pages, but 1,000 lines (about 0.8 MB) stay well inside the
+// client's 4 MiB response bound. The page bound per budget is sized from the budget's own line count (plus two pages
+// of headroom) and never exceeds 200 pages (200,000 lines); reaching it makes the read incomplete, never silently short.
+const BUDGET_PAGE_SIZE = 1000;
+const BUDGET_MAX_PAGES = 200;
+const BUDGET_TTL_MS = 10 * 60 * 1000;
+
+/** One middleware GET with the transient-failure retries (HTTP 502/503/504, timeouts); counts requests and retries. */
+async function getWithRetry(config, path, params, fetchFn, stats, delays) {
+  for (let attempt = 0; ; attempt += 1) {
     try {
-      requests += 1;
-      ({ payload } = await middlewareGet(config, BUDGET_LINES_PATH, params, fetchFn));
+      stats.requests += 1;
+      return await middlewareGet(config, path, params, fetchFn);
     } catch (error) {
-      if (error?.httpStatus === 400 && filtersApplied && page === 0) { filtersApplied = false; page = -1; continue; }
-      throw error;
+      const transient = error instanceof MiddlewareError && TRANSIENT_CODES.has(error.code);
+      if (!transient || attempt >= delays.length) { if (error && typeof error === 'object') { error.attempts = attempt + 1; error.path ??= path; } throw error; }
+      stats.retries += 1;
+      await sleep(delays[attempt]);
     }
-    if (!Array.isArray(payload?.data)) {
-      // Field names only (never values), so the response contract can be confirmed.
-      throw new MiddlewareError('UNEXPECTED_SHAPE', `Unexpected budget response shape (top-level fields: ${Object.keys(payload ?? {}).slice(0, 12).join(', ') || 'none'}).`);
-    }
-    raw.push(...payload.data);
-    if (total === null && Number.isFinite(payload.meta?.total)) total = payload.meta.total;
-    const next = typeof payload.meta?.nextCursor === 'string' && CURSOR_PATTERN.test(payload.meta.nextCursor) ? payload.meta.nextCursor : null;
-    if (payload.meta?.hasMore !== true || !next) { if (payload.meta?.hasMore === true) complete = false; break; }
-    cursor = next;
   }
-  const { rows, excluded, fieldsUsed } = normalizeBudgetLines(raw);
-  if (total !== null && raw.length !== total) complete = false;
+}
+
+/**
+ * The budget records and each one's period span (from one line of it: the records carry a fiscal-year number, whose
+ * dates are not assumed). Null when the source has no budget-record route (HTTP 404).
+ */
+async function readBudgetIndex(config, fetchFn, stats, delays) {
+  let payload;
+  try {
+    ({ payload } = await getWithRetry(config, BUDGET_HEADERS_PATH, {}, fetchFn, stats, delays));
+  } catch (error) {
+    if (error?.httpStatus === 404) return null;
+    throw error;
+  }
+  const list = Array.isArray(payload?.data) ? payload.data : Array.isArray(payload) ? payload : null;
+  if (!list) return null;
+  const headers = [];
+  let unreadable = 0;
+  for (const raw of list) {
+    const r = normalizeBudgetHeader(raw);
+    if (r.ok) headers.push(r.header); else unreadable += 1;
+  }
+  for (const h of headers) {
+    if (h.lineCount === 0) { h.from = null; h.to = null; h.span = 'empty'; continue; }
+    const { payload: one } = await getWithRetry(config, BUDGET_LINES_PATH, { budgetId: h.budgetId, limit: 1, page: 1 }, fetchFn, stats, delays);
+    const line = Array.isArray(one?.data) ? one.data[0] : null;
+    const span = line ? budgetLineSpan(line) : null;
+    if (span) { h.from = span.from; h.to = span.to; h.span = 'dated'; } else { h.from = null; h.to = null; h.span = line ? 'unknown' : 'empty'; }
+  }
+  return { headers, unreadable, at: Date.now() };
+}
+
+/**
+ * Every approved budget line of a span. With the budget records (GET /api/v1/budget) only the budgets whose period
+ * overlaps the span are read, each filtered at the source by ?budgetId= and paged by number; each is checked against
+ * its record's lineCount and totalAmount. Without them every line is read and checked against meta.total. A budget
+ * whose period cannot be dated from its lines is read too (each line is then kept by its own dates in the browser).
+ * progress is updated as pages arrive (pages, lines read, expected lines). Never cached here: see the route.
+ */
+async function readBudget(config, { fromDate, toDate, index = null }, fetchFn, { progress = {}, delays = DOCUMENT_RETRY_DELAYS_MS } = {}) {
+  const started = Date.now(), fetchedAt = new Date().toISOString();
+  const stats = { requests: 0, retries: 0 };
+  progress.phase = 'budgets';
+  const idx = index ?? await readBudgetIndex(config, fetchFn, stats, delays);
+  const raw = [], budgets = [], problems = [];
+  let pages = 0, received = 0, expected = 0, duplicates = 0;
+  const readOne = async (budget, filter) => {
+    const pageBound = budget?.lineCount != null ? Math.min(BUDGET_MAX_PAGES, Math.ceil(budget.lineCount / BUDGET_PAGE_SIZE) + 2) : BUDGET_MAX_PAGES;
+    const before = { pages, received };
+    const r = await readBudgetPages(({ page, cursor }) => getWithRetry(config, BUDGET_LINES_PATH, { ...filter, limit: BUDGET_PAGE_SIZE, ...(cursor ? { cursor } : { page }) }, fetchFn, stats, delays).then(x => x.payload), {
+      expected: budget?.lineCount ?? null, budgetId: budget?.budgetId ?? null, maxPages: pageBound,
+      onProgress: p => { progress.pages = before.pages + p.pages; progress.received = before.received + p.unique; progress.pageTotal = p.totalPages; }
+    });
+    pages += r.pages; received += r.unique; duplicates += r.duplicates;
+    raw.push(...r.lines);
+    return r;
+  };
+  if (idx) {
+    const selected = idx.headers.filter(h => h.span === 'unknown' || (h.span === 'dated' && h.from <= toDate && h.to >= fromDate));
+    expected = selected.reduce((t, h) => t + (h.lineCount ?? 0), 0);
+    progress.phase = 'lines'; progress.budgets = selected.length; progress.expected = expected; progress.pages = 0; progress.received = 0;
+    if (idx.unreadable) problems.push(`${idx.unreadable} budget record(s) could not be read (no budget id).`);
+    for (const [i, h] of selected.entries()) {
+      progress.budget = i + 1;
+      const r = await readOne(h, { budgetId: h.budgetId });
+      const rec = reconcileBudgetTotal(r.lines, h.totalAmount);
+      const own = [...r.problems];
+      if (rec.reconciled === false) own.push(`The lines read sum to ${rec.lineTotal ?? 'an unreadable amount'}; the budget record states ${rec.headerTotal}.`);
+      if (h.lineCount === null) own.push('The budget record states no line count.');
+      budgets.push({ ...h, read: r.unique, pages: r.pages, duplicates: r.duplicates, reconciled: rec.reconciled, lineTotal: rec.lineTotal, headerTotal: rec.headerTotal, complete: !own.length, problems: own });
+      problems.push(...own.map(p => `Budget ${h.budgetId}: ${p}`));
+    }
+  } else {
+    progress.phase = 'lines'; progress.budgets = null; progress.pages = 0; progress.received = 0;
+    const r = await readOne(null, {});
+    expected = r.total ?? 0;
+    problems.push(...r.problems);
+  }
+  const { rows, excluded, excludedAccounts, fieldsUsed } = normalizeBudgetLines(raw);
+  const skipped = idx ? idx.headers.length - budgets.length : null;
   return {
-    fromDate, toDate, rows, excluded, excludedCount: excluded.reduce((n, e) => n + e.count, 0), fieldsUsed, received: raw.length, total, complete,
-    filtersApplied, requests, fetchedAt,
-    source: { method: 'GET', path: BUDGET_LINES_PATH, scope: BUDGET_SCOPE, basis: filtersApplied ? 'Budget lines for the span (fromDate/toDate), normalized by field name' : 'All budget lines (the endpoint rejected a date filter), kept by their own period dates' }
+    fromDate, toDate, rows, excluded, excludedAccounts, excludedCount: excluded.reduce((n, e) => n + e.count, 0), fieldsUsed,
+    received, total: idx ? expected : (expected || null), duplicates, complete: !problems.length, problems,
+    budgets: idx ? budgets : null, budgetsOutsideSpan: skipped, filtersApplied: idx ? 'budgetId' : false,
+    // Every budget the source holds, with its period (no amounts): lets the page say which years have a budget.
+    available: idx ? idx.headers.map(h => ({ budgetId: h.budgetId, financialYear: h.financialYear, version: h.version, isCurrent: h.isCurrent, from: h.from, to: h.to })) : null,
+    requests: stats.requests, retries: stats.retries, pages, ms: Date.now() - started, fetchedAt, index: idx,
+    source: {
+      method: 'GET', path: BUDGET_LINES_PATH, records: idx ? BUDGET_HEADERS_PATH : null, scope: BUDGET_SCOPE, pageSize: BUDGET_PAGE_SIZE,
+      basis: idx ? 'The budgets whose period overlaps the span, each read by ?budgetId= page by page and checked against its record’s line count and total amount'
+        : 'Every budget line (the source lists no budget records), read page by page and checked against meta.total; lines are kept by their own period dates'
+    }
   };
 }
 
@@ -361,7 +437,7 @@ function sendPacked(res, packed, headers = {}) {
   res.end(gz ? packed : gunzipSync(packed));
 }
 
-export function createDashboardHandler(env, { fetchFn = fetch, readStatic = file => readFile(file) } = {}) {
+export function createDashboardHandler(env, { fetchFn = fetch, readStatic = file => readFile(file), retryDelaysMs = DOCUMENT_RETRY_DELAYS_MS } = {}) {
   const config = readMiddlewareConfig(env); // fail fast on missing/unsafe middleware settings
   const token = env.DASHBOARD_ACCESS_TOKEN?.trim();
   if (!token || token.length < 32) {
@@ -375,7 +451,9 @@ export function createDashboardHandler(env, { fetchFn = fetch, readStatic = file
   const packedFor = async body => gzip(Buffer.from(JSON.stringify(body)), { level: 5 });
   // Static files: revalidated by ETag (no financial data), compressed once per content version.
   const staticPacked = new Map();
-  const budgetCache = new Map(); // from|to → { at, result }: budget lines (normalized), 10 minutes; failures are not kept
+  const budgetCache = new Map(); // from|to → { at, result }: complete budget reads only (normalized), 10 minutes
+  const budgetInflight = new Map(); // from|to → { promise, progress, started }: the read in progress, shared
+  let budgetIndex = null; // { at, headers }: the budget records and their period spans, 10 minutes
   let sourcesCache = null; const SOURCES_TTL_MS = 10 * 60 * 1000; // availability statuses only
 
   return async function handle(req, res) {
@@ -395,7 +473,7 @@ export function createDashboardHandler(env, { fetchFn = fetch, readStatic = file
       return res.end(packed.body);
     }
 
-    if (!['/api/lines', '/api/transactions', '/api/documents', '/api/sources', '/api/meta', '/api/accounts', '/api/periods', '/api/periods/count', '/api/budget'].includes(url.pathname)) return send(res, 404, { error: 'Not found.' });
+    if (!['/api/lines', '/api/transactions', '/api/documents', '/api/sources', '/api/meta', '/api/accounts', '/api/periods', '/api/periods/count', '/api/budget', '/api/budget/progress'].includes(url.pathname)) return send(res, 404, { error: 'Not found.' });
     if (!isAuthorized(req, expectedTokenDigest)) {
       return send(res, 401, { error: 'Unauthorized.' }, { 'WWW-Authenticate': 'Bearer' });
     }
@@ -461,26 +539,48 @@ export function createDashboardHandler(env, { fetchFn = fetch, readStatic = file
         return send(res, error?.code === 'INPUT' ? 400 : error?.code === 'NETWORK_TIMEOUT' ? 504 : 502, { error: message, code: error instanceof MiddlewareError ? error.code : 'UNEXPECTED' });
       }
     }
-    // Approved budget lines for a date span (read-only GET /api/v1/budget/lines, scope budget:read). Lines are
-    // normalized strictly (lib/budget-source.mjs); without the scope the 403 is passed on with the missing scope's name.
-    if (url.pathname === '/api/budget') {
+    // Approved budget lines for a date span (read-only GET /api/v1/budget and /api/v1/budget/lines, scope
+    // budget:read), normalized strictly (lib/budget-source.mjs). Only a complete, reconciled read is kept for ten
+    // minutes; an incomplete one is returned (so the browser can say why) but never cached. Without the scope the 403
+    // is passed on with the missing scope's name. Concurrent requests for one span share one read.
+    if (url.pathname === '/api/budget' || url.pathname === '/api/budget/progress') {
       const fromDate = url.searchParams.get('fromDate') ?? '', toDate = url.searchParams.get('toDate') ?? '';
       if (!isCalendarDate(fromDate) || !isCalendarDate(toDate) || fromDate > toDate) return send(res, 400, { error: 'fromDate and toDate must be dates (YYYY-MM-DD), fromDate first.' });
       const key = fromDate + '|' + toDate;
       const hit = budgetCache.get(key);
-      if (url.searchParams.get('refresh') !== '1' && hit && Date.now() - hit.at < 10 * 60 * 1000) return send(res, 200, { ...hit.result, cached: true });
+      const fresh = hit && Date.now() - hit.at < BUDGET_TTL_MS;
+      const running = budgetInflight.get(key);
+      if (url.pathname === '/api/budget/progress') {
+        // Counts only: budgets, pages and lines read so far against the lines the budget records state.
+        if (running) return send(res, 200, { state: 'reading', ...running.progress, elapsedMs: Date.now() - running.started });
+        return send(res, 200, { state: fresh ? 'done' : 'idle' });
+      }
+      if (!refresh && fresh) return send(res, 200, { ...hit.result, cached: true });
       try {
-        const result = await readBudgetLines(config, { fromDate, toDate }, fetchFn);
-        budgetCache.set(key, { at: Date.now(), result });
-        console.log(`GET ${BUDGET_LINES_PATH} -> ${result.requests} requests, ${result.rows.length} budget lines read, ${result.excludedCount} excluded${result.complete ? '' : ' (incomplete)'}`);
-        return send(res, 200, { ...result, cached: false });
+        let job = running;
+        if (!job) {
+          const progress = {};
+          const index = !refresh && budgetIndex && Date.now() - budgetIndex.at < BUDGET_TTL_MS ? budgetIndex : null;
+          job = { progress, started: Date.now(), promise: null };
+          job.promise = readBudget(config, { fromDate, toDate, index }, fetchFn, { progress, delays: retryDelaysMs })
+            .finally(() => budgetInflight.delete(key));
+          budgetInflight.set(key, job);
+        }
+        const result = await job.promise;
+        // The records are reused for ten minutes only after a complete read; an incomplete one reads them again next time.
+        budgetIndex = result.complete && result.index && !result.index.unreadable ? result.index : null;
+        if (result.complete) budgetCache.set(key, { at: Date.now(), result: { ...result, index: undefined } });
+        else budgetCache.delete(key);
+        console.log(`GET ${BUDGET_LINES_PATH} -> ${result.requests} requests (${result.retries} retried), ${result.pages} pages, ${result.received} of ${result.total ?? '?'} budget lines, ${result.excludedCount} excluded${result.complete ? ', complete' : ', INCOMPLETE (not cached)'}`);
+        return send(res, 200, { ...result, index: undefined, cached: false });
       } catch (error) {
         const code = error instanceof MiddlewareError ? error.code : 'UNEXPECTED';
-        console.error(`GET ${BUDGET_LINES_PATH} -> ${code}`);
+        const path = typeof error?.path === 'string' ? error.path : BUDGET_LINES_PATH;
+        console.error(`GET ${path} -> ${code}`);
         const status = error?.httpStatus === 403 || error?.httpStatus === 401 ? 403 : code === 'NETWORK_TIMEOUT' ? 504 : 502;
         return send(res, status, {
-          error: status === 403 ? `The middleware refuses the dashboard key for ${BUDGET_LINES_PATH} (HTTP ${error.httpStatus}${error.missingScope ? `, missing scope ${error.missingScope}` : ''}).` : (error instanceof MiddlewareError ? error.message : 'Middleware request failed.'),
-          code, httpStatus: error?.httpStatus ?? null, missingScope: error?.missingScope ?? null, requiredScope: BUDGET_SCOPE, path: BUDGET_LINES_PATH
+          error: status === 403 ? `The middleware refuses the dashboard key for ${path} (HTTP ${error.httpStatus}${error.missingScope ? `, missing scope ${error.missingScope}` : ''}).` : (error instanceof MiddlewareError ? error.message : 'Middleware request failed.'),
+          code, httpStatus: error?.httpStatus ?? null, missingScope: error?.missingScope ?? null, requiredScope: BUDGET_SCOPE, path, attempts: error?.attempts ?? null
         });
       }
     }
