@@ -446,8 +446,17 @@ function primaryKpis(ctx) {
     if (id === 'budget' && isNA(out.value) && !out.value.loading) {
       const other = otherEntityBudgetForView(ctx);
       if (other) {
-        out.secondary = { label: 'Other-entity annual budget (' + other.holder + ', reference only)', value: other.amount };
-        out.note = 'The budget is held under ' + other.holder + ', not allocated to ' + other.selectedEntity + '. Budget Available for this entity remains N/A.';
+        // The source budget is verified, but it is NOT a subsidiary budget. Make the
+        // HQ-held annual amount readable without changing the entity-filtered financial model.
+        Object.assign(out, {
+          value: other.amount,
+          label: 'Budget (HQ-held)',
+          basis: { tag: 'Full-year HQ budget', text: other.holder + ' · reference, not an allocation to ' + other.selectedEntity },
+          note: 'NetSuite records the approved IT budget under ' + other.holder + '. The dashboard cannot confirm a separate ' + other.selectedEntity + ' allocation. Budget Available for ' + other.selectedEntity + ' stays N/A.',
+          status: { state: 'complete', tone: 'info', label: 'HQ source', text: 'Approved annual budget fully read and reconciled at ' + other.holder + '. Reference only: not a verified ' + other.selectedEntity + ' allocation.' },
+          formula: 'HQ budget reference = sum of the verified NetSuite annual budget lines on the selected IT Natural Accounts, held by ' + other.holder + '. This is not ' + other.selectedEntity + '’s allocated budget and must not be used to calculate its available balance.',
+          reference: true
+        });
       }
     }
     return out;
@@ -943,7 +952,10 @@ export function annualReferencePanel(ctx) {
 export function renderOverview(root, ctx) {
   const v = ctx.view;
   const sparkValues = v.series.filter(p => !p.future).map(p => p.cad);
-  const cards = primaryKpis(ctx).map(k => kpiCard(k, { spark: k.id === 'actual' ? sparkline(sparkValues) : null, onDetails: () => ctx.openReport(primarySpec(ctx, k)) }));
+  const cards = primaryKpis(ctx).map(k => kpiCard(k, { spark: k.id === 'actual' ? sparkline(sparkValues) : null,
+    // A centrally held reference must open its own NetSuite source, not a filtered
+    // NI Canada budget drill-down that has no approved local budget lines.
+    onDetails: () => k.reference ? ctx.showBudgetHoldingEntity() : ctx.openReport(primarySpec(ctx, k)) }));
   const recon = forecastReconciliation(v);
   root.replaceChildren(
     el('div', { class: 'kpi-grid six' }, ...cards),
