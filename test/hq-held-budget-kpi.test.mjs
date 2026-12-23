@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { hqHeldBudgetKpi, otherEntityBudgetReference, budgetFor } from '../public/it/budget.mjs';
+import { hqHeldBudgetKpi, budgetReportCardKpi, otherEntityBudgetReference, budgetFor } from '../public/it/budget.mjs';
 
 const months = Array.from({ length: 12 }, (_, i) => {
   const m = i < 9 ? i + 4 : i - 8, y = i < 9 ? 2026 : 2027;
@@ -52,4 +52,27 @@ test('no HQ reference displayed if source is incomplete or already belongs to lo
 
 test('reference never gives a local budget when scoped by unsupported project filter', () => {
   assert.equal(otherEntityBudgetReference(budget, { ...params, filters: { subsidiary: 'NI Canada', project: 'Technology' } }), null);
+});
+
+test('Budget Report card uses the reconciled HQ amount as an explicitly non-allocated reference', () => {
+  const local = budgetFor(budget, params);
+  const card = budgetReportCardKpi({ id: 'budget', value: local.total }, otherEntityBudgetReference(budget, params));
+  assert.equal(card.value, 2500);
+  assert.equal(card.label, 'Budget (HQ-held)');
+  assert.match(card.basis.text, /reference, not an allocation to NI Canada/);
+  assert.equal(card.reference, true);
+  assert.notEqual(typeof local.total, 'number', 'subsidiary availability and allocation cannot be inferred');
+});
+
+test('Budget Report does not replace complete local budgets or loading values with a HQ reference', () => {
+  const ref = otherEntityBudgetReference(budget, params);
+  const local = { id: 'budget', value: 90 };
+  const loading = { id: 'budget', value: { na: true, loading: true, reason: 'Reading lines' } };
+  assert.equal(budgetReportCardKpi(local, ref), local);
+  assert.equal(budgetReportCardKpi(loading, ref), loading);
+});
+
+test('Budget Report does not replace N/A when no verified central budget exists', () => {
+  const missing = { id: 'budget', value: { na: true, reason: 'Missing budget' } };
+  assert.equal(budgetReportCardKpi(missing, null), missing);
 });
