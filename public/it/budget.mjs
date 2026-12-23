@@ -157,6 +157,33 @@ export function budgetFor(source, { accounts = [], range, filters = {}, version 
   return { state: typeof total === 'number' ? 'ok' : unmatched.length && !outside.size && !otherExcluded.length ? 'partial' : 'unavailable', total, byAccount, noLine, ...extra };
 }
 
+/**
+ * Display-only reference to an approved budget held by one other NetSuite entity.
+ * Never treat this as the selected entity's allocated budget or derive availability from it.
+ * All amounts are sourced from fully reconciled, full-year budget lines via budgetFor().
+ */
+export function otherEntityBudgetReference(source, { accounts = [], range, filters = {}, version = null, root = null } = {}) {
+  if (!filters.subsidiary || !range || ['project', 'region', 'source', 'search'].some(k => filters[k])) return null;
+  const selected = budgetFor(source, { accounts, range, filters, version, root });
+  if (typeof selected.total === 'number') return null; // Local budget exists; show it normally.
+  const central = budgetFor(source, { accounts, range, filters: { ...filters, subsidiary: '', currency: '' }, version, root });
+  if (typeof central.total !== 'number') return null; // Incomplete, ambiguous or unverified source.
+  const shown = accounts.filter(a => (!filters.category || a.category === filters.category) && (!filters.account || a.number === filters.account));
+  if (!shown.length) return null;
+  const amount = budgetOfAccounts(central, shown.map(a => a.id));
+  if (typeof amount !== 'number') return null;
+  const ids = new Set(shown.map(a => String(a.id)));
+  const numbers = new Set(shown.filter(a => a.number).map(a => String(a.number)));
+  const rows = central.matched.filter(r => r.accountId ? ids.has(String(r.accountId)) : numbers.has(String(r.accountNumber)));
+  if (!rows.length || rows.some(r => !r.subsidiary)) return null;
+  const holders = [...new Set(rows.map(r => r.subsidiary))];
+  if (holders.length !== 1 || holders[0] === filters.subsidiary) return null;
+  return {
+    holder: holders[0], selectedEntity: filters.subsidiary, amount, lineCount: rows.length,
+    version: central.version ?? null
+  };
+}
+
 /** Sum of the budgets of some accounts: a number only when each is a number. */
 export function budgetOfAccounts(result, ids) {
   let total = 0;
