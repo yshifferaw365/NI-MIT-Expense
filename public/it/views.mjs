@@ -14,7 +14,7 @@ import {
 } from './charts.mjs';
 import { anomalyEvidence, diagnoseMissingCad, duplicateEvidence, missingCadCause, missingCadEvidence, pendingEvidence } from './evidence.mjs';
 import { PAYMENT_STATUS, SCHEDULED_NA, budgetPosition, commitmentDisplay, commitmentStatus, paymentKpis, poCommitments } from './payments.mjs';
-import { BUDGET_CONFIGURATION, SEGMENT_LABELS, budgetOfAccounts, budgetProgressText, budgetReport, otherEntityBudgetReference, hqHeldBudgetKpi } from './budget.mjs';
+import { BUDGET_CONFIGURATION, SEGMENT_LABELS, budgetOfAccounts, budgetProgressText, budgetReport, otherEntityBudgetReference, hqHeldBudgetKpi, budgetReportCardKpi } from './budget.mjs';
 import { cad, chip, dataTable, dateTime, downloadCsv, el, icon, kpiCard, meter, money, naBlock, num, panel, pct, signedPct } from './ui.mjs';
 
 const C = v => cad(v, true);
@@ -1379,7 +1379,10 @@ export function renderBudgetReport(root, ctx) {
     check('Budget Available = Budget − Total Forecast', typeof t.available === 'number' && typeof t.totalForecast === 'number' && typeof t.budget === 'number' ? Math.abs(t.budget - t.totalForecast - t.available) < 0.005 : null)
   ];
   const failed = checkChips.some(c => c.classList.contains('critical'));
-  const reportState = failed ? 'error' : fs.state;
+  const hqReference = otherEntityBudgetForView(ctx);
+  // A complete HQ budget source is available, but the selected subsidiary's allocation
+  // is not established: Partial is more informative than saying all budget data is unavailable.
+  const reportState = failed ? 'error' : hqReference && fs.state === 'unavailable' ? 'partial' : fs.state;
   const entities = [...new Set(t.budgetLines.map(r => r.subsidiary).filter(Boolean))];
   const currencies = [...new Set(t.budgetLines.map(r => r.currency).filter(Boolean))];
   const versions = a.result?.versions ?? [];
@@ -1423,7 +1426,7 @@ export function renderBudgetReport(root, ctx) {
       stateChip(reportState, reportState === 'error' ? 'does not reconcile' : ''),
       toggleDetails),
     el('p', { class: 'caption br-head-summary',
-      text: `${reportState === 'complete' ? 'Every figure is read completely.' : fs.text} · ${passedChecks} of ${checkChips.length} reconciliation checks passed. Expand for source, period, version and detailed checks.` }),
+      text: `${hqReference ? `The full-year IT budget at ${hqReference.holder} is verified. The selected entity ${hqReference.selectedEntity} has no separately identified approved allocation; its Budget Available remains N/A.` : reportState === 'complete' ? 'Every figure is read completely.' : fs.text} · ${passedChecks} of ${checkChips.length} reconciliation checks passed. Expand for source, period, version and detailed checks.` }),
     reportDetails);
   // ---- the six report measures (annual basis), each opening its source
   const annualVcard = { ...v, budgetBasis: 'annual' };
@@ -1431,9 +1434,18 @@ export function renderBudgetReport(root, ctx) {
   const actualsReport = (start = [], title = 'Actuals (fiscal year to date)') => detailsSpec(ctx, { title, start, supporting: a.view.actualRows, compare: null, path: GROUP_PATH, scope: `${fyLabel(v.fy)} · ${actualsSpan} (fiscal year to date)`,
     formula: 'Σ CAD equivalent (ledger sign) of posted GL lines on the natural accounts, dated in the fiscal year to date.' });
   const cards = Object.keys(LABEL).map(id => {
-    const k = kp[id];
-    const basis = id === 'actual' || id === 'totalForecast' ? { tag: 'Fiscal year to date', text: id === 'actual' ? actualsSpan : 'actuals + open POs' } : cardBasis(annualVcard, id);
-    return kpiCard({ ...k, id: 'br-' + id, label: LABEL[id], icon: KPI_ICONS[id], basis, note: null }, { onDetails: () => ctx.openReport(id === 'actual' ? actualsReport() : id === 'commitments' ? paymentSpec(ctx, 'commitments') : budgetDrillSpec(ctx, { title: LABEL[id] })) });
+    // The Budget Report previously skipped the HQ-reference fallback used by the Overview.
+    // Show a separately labelled source value, never a fictitious NI Canada budget allocation.
+    const k = id === 'budget' ? budgetReportCardKpi(kp[id], hqReference) : kp[id];
+    const isHqReference = Boolean(k.reference);
+    const basis = isHqReference ? k.basis : id === 'actual' || id === 'totalForecast'
+      ? { tag: 'Fiscal year to date', text: id === 'actual' ? actualsSpan : 'actuals + open POs' }
+      : cardBasis(annualVcard, id);
+    return kpiCard({
+      ...k, id: 'br-' + id, label: isHqReference ? k.label : LABEL[id],
+      icon: KPI_ICONS[id], basis, note: isHqReference ? k.note : null
+    }, { onDetails: () => isHqReference ? ctx.showBudgetHoldingEntity() :
+      ctx.openReport(id === 'actual' ? actualsReport() : id === 'commitments' ? paymentSpec(ctx, 'commitments') : budgetDrillSpec(ctx, { title: LABEL[id] })) });
   });
   // ---- the report table: groups → natural accounts → budget lines. Amounts are CAD (stated in the headers), so the
   // cells carry the number alone and the ten columns fit beside the sidebar.
