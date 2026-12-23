@@ -47,6 +47,17 @@ function shell() {
   return R.node;
 }
 export const isReportOpen = () => Boolean(R.node && !R.node.hidden);
+/** Reads the prior fiscal year on request (the dashboard's bounded loader); the open report follows its state. */
+const loadPriorButton = () => el('button', { type: 'button', class: 'btn small load-prior', 'data-action': 'load-prior', onclick: () => R.ctx.loadPrior() },
+  icon('download', 14), el('span', { text: 'Load prior-year comparison' }));
+/** Redraws an open report against the live view, at the same level, when its comparison was requested or has loaded. */
+export function refreshReport() {
+  if (!isReportOpen() || !R.spec?.compare || R.crumbs.at(-1)?.type === 'transaction') return;
+  if (typeof R.spec.refresh === 'function') Object.assign(R.spec, R.spec.refresh());
+  const top = R.parts.body.scrollTop;
+  draw();
+  R.parts.body.scrollTop = top;
+}
 export function closeReport() {
   if (!isReportOpen()) return;
   if (document.fullscreenElement === R.node) document.exitFullscreen().catch(() => {});
@@ -160,11 +171,18 @@ function applyCrumbs(rows, crumbs, map = IDENTITY) {
   }
   return out;
 }
+/**
+ * The comparison at the current drill level. A spec's compare may be a function of the live view, so a prior year
+ * loaded while the report is open is used at once. A period whose earlier months are not read (not loaded, loading
+ * or before the data start) has no comparison: never a zero and never a percentage change.
+ */
 function compareAtLevel() {
-  const cmp = R.spec.compare;
+  const cmp = typeof R.spec.compare === 'function' ? R.spec.compare(R.ctx.view) : R.spec.compare;
   if (!cmp) return { rows: null, reason: null };
-  if (!cmp.rows) return { rows: null, reason: cmp.reason ?? 'No comparison is available for this scope.' };
+  if (!cmp.rows) return { rows: null, reason: cmp.reason ?? 'No comparison is available for this scope.', loadPrior: cmp.loadPrior, pending: cmp.pending };
   if (cmp.shiftOnly && !R.crumbs.some(c => DIMENSIONS[c.dim]?.time)) return { rows: null, reason: 'Select a year, quarter or month to compare it with the same period one year earlier.' };
+  const missing = cmp.missingFor?.(R.crumbs);
+  if (missing) return { rows: null, reason: missing.reason, loadPrior: missing.loadPrior, pending: missing.pending };
   const rows = applyCrumbs(cmp.rows, R.crumbs, priorKey);
   if (rows === null) return { rows: null, reason: 'No like-for-like prior-period comparison exists at this level.' };
   return { rows, label: cmp.label ?? 'Same period last year' };
@@ -253,7 +271,9 @@ function comparisonTable(t, cmp) {
   const fyTag = String((v.fy + 1) % 100).padStart(2, '0');
   const rows = [
     [R.spec.measure ?? 'Actual (posted GL)', amountCell(t.cad), 'Live middleware lines, ledger sign, CAD equivalent'],
-    cmp.rows ? [cmp.label, amountCell(totals(cmp.rows).cad), 'Live middleware, aligned period one year earlier'] : [R.spec.compare ? 'Prior-period comparison' : 'Prior period', 'N/A', cmp.reason ?? 'Not applicable to this measure'],
+    cmp.rows ? [cmp.label, amountCell(totals(cmp.rows).cad), 'Live middleware, aligned period one year earlier']
+      : [R.spec.compare ? 'Prior-period comparison' : 'Prior period', cmp.loadPrior ? 'Comparison not loaded' : cmp.pending ? 'Loading…' : 'N/A',
+        cmp.loadPrior ? { node: el('span', { class: 'compare-reason' }, el('span', { text: cmp.reason + ' ' }), loadPriorButton()), text: cmp.reason } : cmp.reason ?? 'Not applicable to this measure'],
     budgetRow(v),
     ['Planning reference (workbook, unverified)', plan.text ?? 'N/A', plan.na ?? `${plural(plan.lines, 'planning line')}; dated planning reference, not the approved budget. FY${fyTag} = ${fyLabel(v.fy)}.`],
     ['Approved forecast', NA_LABEL, FORECAST_NA.reason],
@@ -618,7 +638,8 @@ function drawLines(body) {
       [spec.amountLabel ?? 'Net amount (CAD, ledger sign)', fmt(t.cad), t.cad === null ? NA_LABEL : null],
       ['Debits', fmt(t.debit)], ['Credits', fmt(t.credit), null, t.credit < 0 ? 'negative' : ''],
       ['GL lines', num(t.lines)], ['Transactions', num(t.transactions)], ['Without CAD equivalent', num(t.missingCad)],
-      cmp.rows ? [cmp.label, fmt(priorTotal), priorTotal ? signedPct(((t.cad ?? 0) - priorTotal) / Math.abs(priorTotal)) : 'No prior spend'] : null
+      cmp.rows ? [cmp.label, fmt(priorTotal), priorTotal ? signedPct(((t.cad ?? 0) - priorTotal) / Math.abs(priorTotal)) : 'No prior spend']
+        : cmp.loadPrior || cmp.pending ? ['Prior-year comparison', cmp.loadPrior ? 'Not loaded' : 'Loading…', cmp.loadPrior ? 'Comparison not loaded (read on request)' : 'Read after the selected year'] : null
     ]),
     headlineBlock(t));
   if (spec.evidence && atRoot()) body.append(...evidenceSections(spec.evidence));

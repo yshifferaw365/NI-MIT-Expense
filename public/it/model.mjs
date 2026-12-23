@@ -477,7 +477,8 @@ export function heatmap(rows, months, rowKey, loadedMonths, order = null) {
 // ---------- the dashboard view ----------
 /**
  * input: { rows, priorRows, poRows, vendors: Map, filters, fy, period, today, startMonth, mapping,
- *          load: { current: chunks[], prior: chunks[], po: {done,total,loaded}, vendors: {requested,resolved,done},
+ *          load: { current: chunks[], prior: chunks[], priorRequested?: boolean (default true), po: {done,total,loaded},
+ *                  vendors: {requested,resolved,done},
  *                  requests, retries, failures, firstFetchedAt, lastFetchedAt }, sources: { budget } }
  */
 export function buildItView(input) {
@@ -504,12 +505,20 @@ export function buildItView(input) {
   const actual = summarize(actualRows, vendors, mapping);
   const fyActualRows = scoped.filter(r => isItActual(r, mapping));
 
-  // Prior-year comparison: unavailable before the data start, pending until those months are loaded.
+  // Prior-year comparison: unavailable before the data start; read only when the user asks for it (not loaded until
+  // then, never a zero); loading until every month of the same period last year is in. Months already read this
+  // session (for example as the selected year earlier) make it available without a request.
+  const priorRequested = load.priorRequested !== false;
   const priorScoped = applyFilters(priorRows, filters, vendors, mapping).filter(r => isItActual(r, mapping));
   const priorLoaded = prior.months.every(m => priorDone.has(m));
   let priorState = 'available';
   if (!prior.available) priorState = 'unavailable';
-  else if (!priorLoaded) priorState = 'loading';
+  else if (!priorLoaded) priorState = priorRequested ? 'loading' : 'notLoaded';
+  // The whole prior fiscal year (for fiscal-year comparisons, seasonality and the on-demand control).
+  const priorFyMonths = [...new Set(priorChunks.map(c => c.month))];
+  const priorFyDone = priorFyMonths.filter(m => priorDone.has(m)).length;
+  const priorFy = { fy: fy - 1, months: priorFyMonths.length, loaded: priorFyDone, requested: priorRequested,
+    state: !priorFyMonths.length ? 'unavailable' : priorFyDone === priorFyMonths.length ? 'available' : priorRequested ? 'loading' : 'notLoaded' };
   const priorSummary = priorState === 'available' ? summarize(priorScoped.filter(r => inRange(r, prior)), vendors, mapping) : null;
   const change = priorSummary && typeof actual.cad === 'number' && priorSummary.cad ? (actual.cad - priorSummary.cad) / Math.abs(priorSummary.cad) : null;
 
@@ -531,10 +540,13 @@ export function buildItView(input) {
       inPeriod: range.months.includes(month)
     };
   });
-  let running = 0, priorRunning = 0;
+  // A prior-year running total stops at the first month not read (not loaded, or before the data start): a sum that
+  // skipped a month would read as a complete cumulative figure.
+  let running = 0, priorRunning = 0, priorGap = false;
   for (const p of series) {
     p.cumulative = p.cad === null ? null : (running += p.cad);
-    p.priorCumulative = p.prior === null ? null : (priorRunning += p.prior);
+    if (p.prior === null) priorGap = true;
+    p.priorCumulative = priorGap ? null : (priorRunning += p.prior);
   }
   const fyActual = series.every(p => p.future || p.cad !== null) ? series.reduce((s, p) => s + (p.cad ?? 0), 0) : null;
   const projection = range.period === 'ytd' || range.period === 'full' ? runRate(fyActual, fy, today, startMonth) : null;
@@ -548,7 +560,7 @@ export function buildItView(input) {
   const heatAccount = heatmap(fyActualRows, heatMonths, r => itAccount(r, mapping).number, doneMonths, mapping.accounts.map(a => a.number));
 
   const view = {
-    range, prior: { ...prior, state: priorState, summary: priorSummary }, fy, today, filters, mapping,
+    range, prior: { ...prior, state: priorState, summary: priorSummary }, priorFy, fy, today, filters, mapping,
     inPeriod, actualRows, actual, change, series, projection, fyActual,
     // Row sets behind the figures, for drill-down reports.
     scopedRows: scoped, fyActualRows, priorFyActualRows: priorScoped,
@@ -598,7 +610,8 @@ export function budgetEntries(rows, mapping = IT_MAPPING) {
 function kpis(view) {
   const { actual, change, projection, prior, range } = view;
   const priorLabel = prior.state === 'available' ? `vs same period last year (${formatCad(prior.summary.cad, { compact: true })})`
-    : prior.state === 'loading' ? 'Prior-year comparison loading…' : 'Prior year: N/A before data start';
+    : prior.state === 'loading' ? 'Prior-year comparison loading…' : prior.state === 'notLoaded' ? 'Prior-year comparison not loaded'
+      : 'Prior year: N/A before data start';
   const budget = budgetStatus(view.sources);
   const needsBudget = dataStatus('unavailable', 'Needs the approved budget (budget source: HTTP 403).');
   const ledger = ledgerStatus(view);
@@ -743,7 +756,7 @@ function dataHealth(view, { rows, actualRows, poRows, vendors, mapping }) {
     },
     completeness: {
       months: cur.length, loadedMonths: cur.filter(c => c.done).length,
-      priorMonths: pri.length, priorLoaded: pri.filter(c => c.done).length,
+      priorMonths: pri.length, priorLoaded: pri.filter(c => c.done).length, priorRequested: view.priorFy?.requested ?? true,
       po: view.load.po ?? null
     },
     freshness: { fetchedAt, firstFetchedAt: view.load.firstFetchedAt ?? null, newestModified: newest || null, ageHours },
@@ -759,7 +772,7 @@ function executiveSummary(view) {
   const points = [];
   const priorText = prior.state === 'available'
     ? `, ${change === null ? 'with no spend' : `${change >= 0 ? 'up' : 'down'} ${Math.round(Math.abs(change) * 100)}%`} on the same period last year (${formatCad(prior.summary.cad, { compact: true })})`
-    : '';
+    : prior.state === 'notLoaded' ? ' (prior-year comparison not loaded)' : '';
   const headline = `IT spend is ${formatCad(actual.cad, { compact: true })} for ${fyLabel(fy)} ${range.label.toLowerCase()}${priorText}.`;
   points.push('Approved budget, remaining budget, utilization and variance are N/A — Data Required: the budget endpoint answers HTTP 403 for the dashboard key (budget:read). This is a source-access limitation, not a zero budget.');
   const topCategory = [...actual.categories].sort((a, b) => b.cad - a.cad)[0];

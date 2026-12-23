@@ -3,10 +3,11 @@
 // table row and exception opens a drill-down report (report.mjs) that traces it to its source GL lines.
 import {
   BUDGET_NA, COST_CENTRE_NA, FORECAST_NA, NA_LABEL, RULES, STAGES, STATES, STATE_LEGEND, THRESHOLDS, budgetLoadState, budgetSourceState, itCad, fyLabel, isItActual, isNA, na,
-  itAccount, monthLabel, monthLong, monthShort, monthEnd, monthOf, daysBetween, fiscalRange, queryLedger, stageOf, vendorOf, formatDate
+  itAccount, monthLabel, monthLong, monthShort, monthEnd, monthOf, daysBetween, fiscalRange, queryLedger, stageOf, vendorOf, formatDate,
+  addMonths, fiscalMonths
 } from './model.mjs';
-import { CATEGORY_COLORS, FISCAL, IT_MAPPING } from './mapping.mjs';
-import { DIMENSIONS, RECOMMENDATIONS, exceptionImpact, fiscalQuarterOf, quarterMonths, recordLabel, totals } from './drill.mjs';
+import { CATEGORY_COLORS, DATA_START, FISCAL, IT_MAPPING } from './mapping.mjs';
+import { DIMENSIONS, RECOMMENDATIONS, exceptionImpact, fiscalQuarterOf, priorKey, quarterMonths, recordLabel, totals } from './drill.mjs';
 import { budgetReference, detectColumns, MEASURES, TEXT_ROLES, measureLabel, readXlsx } from './workbook.mjs';
 import {
   COLORS, allocationBar, columnChart, donut, dotMap, gauge, groupedBars, hbarList, heatmapChart, lineChart, paretoChart, smallMultiples, sparkline, treemap
@@ -26,7 +27,7 @@ const PERIOD_PATH = ['year', 'quarter', 'month', 'category', 'transaction'];
 const FORECAST_ASSUMPTIONS = [
   `Approved forecast: ${NA_LABEL}. ${FORECAST_NA.reason}`,
   'Run-rate projection = fiscal-year actual ÷ days elapsed × days in the fiscal year. It assumes spend continues at the year-to-date daily average; it ignores seasonality, renewals, timing of invoices and one-off items, and it is not an approved forecast.',
-  'Prior-year comparisons use the same months one year earlier. Months before the middleware data start, or not yet loaded, are N/A (not zero).'
+  'Prior-year comparisons use the same months one year earlier. The prior fiscal year is read only on request (Load prior-year comparison); until then it shows “Comparison not loaded”. Months before the middleware data start are N/A. Neither is ever shown as zero.'
 ];
 
 // ---------- shared helpers ----------
@@ -63,29 +64,103 @@ const stateCell = (state, note = '') => { const node = stateChip(state, note); r
 let searchTimer = null;
 
 // ---------- drill-down report specs ----------
-const loadedMonths = v => new Set([...(v.load.current ?? []), ...(v.load.prior ?? [])].filter(c => c.done).map(c => c.month));
-/** The same period last year, aligned to the selected period; N/A (with reason) where it is not available. */
-function priorCompare(v) {
-  if (v.priorActualRows) return { rows: v.priorActualRows, label: 'Same period last year', monthLoaded: m => loadedMonths(v).has(m) };
-  return { rows: null, reason: v.prior.state === 'loading' ? 'Prior-year data is still loading.' : `${NA_LABEL}: the same period last year starts before the middleware data start.` };
+/** Months whose every chain (one per natural account) is read, across the selected and prior fiscal years. */
+function loadedMonths(v) {
+  const by = new Map();
+  for (const c of [...(v.load.current ?? []), ...(v.load.prior ?? [])]) by.set(c.month, (by.get(c.month) ?? true) && Boolean(c.done));
+  return new Set([...by].filter(([, done]) => done).map(([m]) => m));
 }
-/** For fiscal-year rows: compare a selected month, quarter or year with the same period one year earlier. */
-const fyCompare = (v, rows = v.priorFyActualRows) => ({ rows, label: 'Same period one year earlier', shiftOnly: true, monthLoaded: m => loadedMonths(v).has(m) });
+const PRIOR_NOT_LOADED = 'Comparison not loaded. The prior fiscal year is read only on request so the selected year loads first; select “Load prior-year comparison”.';
+const PRIOR_LOADING = 'Prior-year comparison is loading.';
+const PRIOR_BEFORE_START = `${NA_LABEL}: the same period last year starts before the middleware data start.`;
+/** Why a prior-year figure is missing: not loaded (on request), loading, or before the data start. Never zero. */
+const priorReason = (state, beforeStart = PRIOR_BEFORE_START) => (state === 'notLoaded' ? PRIOR_NOT_LOADED : state === 'loading' ? PRIOR_LOADING : beforeStart);
+/** The same period last year, aligned to the selected period; N/A (with reason) where it is not available. */
+export function priorCompare(v) {
+  if (v.priorActualRows) return { rows: v.priorActualRows, label: 'Same period last year' };
+  return { rows: null, reason: priorReason(v.prior.state), loadPrior: v.prior.state === 'notLoaded', pending: v.prior.state === 'loading' };
+}
+/** The calendar months of a time drill key (fiscal year, fiscal quarter or month). */
+function periodMonths(dim, key) {
+  if (dim === 'month') return [key];
+  if (dim === 'quarter') return quarterMonths(Number(key.slice(0, 4)), Number(key.slice(6)));
+  if (dim === 'year') return fiscalMonths(Number(key));
+  return null;
+}
+/**
+ * For fiscal-year rows: compare a selected month, quarter or year with the same period one year earlier.
+ * The earlier period counts only once all its months are read: a month before the data start is N/A, a month of the
+ * prior fiscal year not yet requested is “Comparison not loaded”. Neither shows as zero or as a percentage change.
+ */
+export function fyCompare(v, rows = v.priorFyActualRows) {
+  return {
+    rows, label: 'Same period one year earlier', shiftOnly: true,
+    missingFor(crumbs) {
+      const sets = crumbs.filter(c => DIMENSIONS[c.dim]?.time).map(c => periodMonths(c.dim, priorKey(c.dim, c.key))).filter(Boolean);
+      if (!sets.length) return null;
+      const months = sets.reduce((a, b) => (b.length < a.length ? b : a)).filter(m => m + '-01' <= v.today);
+      if (months.some(m => m + '-01' < DATA_START)) return { reason: `${NA_LABEL}: the same period one year earlier starts before the middleware data start.` };
+      const loaded = loadedMonths(v);
+      if (months.every(m => loaded.has(m))) return null;
+      const state = v.priorFy?.requested === false ? 'notLoaded' : 'loading';
+      return { reason: priorReason(state), loadPrior: state === 'notLoaded', pending: state === 'loading' };
+    }
+  };
+}
+/** A prior-year amount as a table cell: the figure, or Not loaded / Loading… / N/A with the reason (never zero). */
+function priorCell(amount, state, beforeStart) {
+  if (typeof amount === 'number') return { text: cad(amount), value: amount };
+  return { text: state === 'notLoaded' ? 'Not loaded' : state === 'loading' ? 'Loading…' : 'N/A', value: null, title: priorReason(state, beforeStart) };
+}
+/** Change against a prior-year amount: a percentage only when the prior figure is read and non-zero. */
+const priorChange = (current, prior, state) => (typeof prior !== 'number' ? (state === 'notLoaded' ? 'Not loaded' : state === 'loading' ? 'Loading…' : 'N/A')
+  : prior && typeof current === 'number' ? signedPct((current - prior) / Math.abs(prior)) : '—');
+/** The prior-year state of one month of the fiscal-year series (the same month one year earlier). */
+const seriesPriorState = (v, month) => (addMonths(month, -12) + '-01' < DATA_START ? 'unavailable' : v.priorFy?.requested === false ? 'notLoaded' : 'loading');
+/** Chart legend suffix while the prior year is not loaded or loading. */
+const priorSeriesName = (v, name) => name + (v.priorFy?.state === 'notLoaded' ? ' — comparison not loaded' : v.priorFy?.state === 'loading' ? ' — loading' : '');
+/** The on-demand control: reads the prior fiscal year (bounded, after the selected year's figures). */
+export const loadPriorButton = ctx => el('button', { type: 'button', class: 'btn small load-prior', 'data-action': 'load-prior',
+  onclick: e => { e.stopPropagation(); ctx.loadPrior(); } }, icon('download', 14), el('span', { text: 'Load prior-year comparison' }));
+/** A panel body for a missing prior-year comparison: not loaded (with the control), loading, or N/A with the reason. */
+function priorNa(ctx, state, beforeStart) {
+  if (state !== 'notLoaded') return naBlock({ reason: priorReason(state, beforeStart) });
+  return el('div', { class: 'na prior-na', title: PRIOR_NOT_LOADED },
+    el('span', { class: 'na-label', text: 'Comparison not loaded' }), el('span', { class: 'na-reason', text: PRIOR_NOT_LOADED }), loadPriorButton(ctx));
+}
+/**
+ * Prior-year comparison status and control (Trends & Forecast, Overview): what is read, what is not, and a button that
+ * reads the prior fiscal year on request. Never a zero: until it is read, every comparison says “Comparison not loaded”.
+ */
+function priorControl(ctx, { compact = false } = {}) {
+  const v = ctx.view, p = v.priorFy;
+  if (!p) return null;
+  const label = fyLabel(p.fy);
+  const months = `${p.loaded} of ${p.months} month${p.months === 1 ? '' : 's'}`;
+  const [badge, text] = p.state === 'available' ? [stateChip('complete'), `${label} comparison loaded (${months}).`]
+    : p.state === 'loading' ? [stateChip('loading', months), `Loading the ${label} comparison after the ${fyLabel(v.fy)} figures.`]
+      : p.state === 'unavailable' ? [stateChip('unavailable'), `${label} comparison: ${NA_LABEL}. It is before the middleware data start.`]
+        : [chip('na', 'Not loaded'), compact ? `${label} comparison not loaded: ${fyLabel(v.fy)} figures load first.`
+          : `Comparison not loaded. ${label} transactions are read only on request, so ${fyLabel(v.fy)} Actuals, Hard Commitments and Total Forecast load first. Until then prior-year figures and changes show “Not loaded”, never zero.`];
+  return el('div', { class: 'prior-control' + (compact ? ' compact' : ''), id: compact ? 'prior-control-overview' : 'prior-control', 'data-state': p.state, role: 'status' },
+    el('span', { class: 'prior-control-title', text: 'Prior-year comparison' }), badge, el('span', { class: 'prior-control-text', text }),
+    p.state === 'notLoaded' ? loadPriorButton(ctx) : null);
+}
 const fyScope = v => `${fyLabel(v.fy)} · ${FISCAL.noun} to date · ${formatDate(fiscalRange(v.fy).from)} – ${formatDate(v.today)}`;
 const runRateOf = v => (v.projection && !v.projection.complete ? { value: v.projection.projection, note: `Arithmetic: ${C(v.fyActual)} ÷ ${v.projection.elapsedDays} days × ${v.projection.totalDays} days. Not an approved forecast.` } : null);
 const crumb = (dim, key, label) => ({ dim, key, label: label ?? (DIMENSIONS[dim].display ? DIMENSIONS[dim].display(key, []) : key) });
 const accountKey = (v, number) => { const sample = [...v.fyActualRows, ...v.actualRows].find(r => String(r.accountNumber) === String(number)); return sample ? DIMENSIONS.account.key(sample) : String(number); };
 
 /** Report spec for a panel or KPI. Defaults to posted IT actuals in the selected period, compared with last year. */
-export function detailsSpec(ctx, { title, formula, supporting, rules = null, availability = [], path = ACTUAL_PATH, compare, context, start, explain, measure, inclusion, scope, runRate, amountLabel, empty, recommendation, impact, headline, evidence, kpi, sources }) {
+export function detailsSpec(ctx, { title, formula, supporting, rules = null, availability = [], path = ACTUAL_PATH, compare, context, start, explain, measure, inclusion, scope, runRate, amountLabel, empty, recommendation, impact, headline, evidence, kpi, sources, refresh }) {
   const v = ctx.view;
   const rows = supporting ?? v.actualRows;
   const isActual = rows === v.actualRows;
   return {
-    title, formula, rows, rules, notes: availability, path, start, explain, inclusion, scope, runRate, amountLabel, empty, recommendation, impact, headline, evidence, kpi, sources,
+    title, formula, rows, rules, notes: availability, path, start, explain, inclusion, scope, runRate, amountLabel, empty, recommendation, impact, headline, evidence, kpi, sources, refresh,
     measure: measure ?? (isActual ? 'Actual expenditure (posted GL)' : undefined),
     context: context ?? (isActual ? v.inPeriod : undefined),
-    compare: compare === undefined ? (isActual ? priorCompare(v) : undefined) : compare
+    compare: compare === undefined ? (isActual ? priorCompare : undefined) : compare
   };
 }
 const open = (ctx, opts) => ctx.openReport(detailsSpec(ctx, opts));
@@ -93,7 +168,7 @@ const open = (ctx, opts) => ctx.openReport(detailsSpec(ctx, opts));
 function openMonth(ctx, month, title = 'Monthly IT spend') {
   const v = ctx.view;
   if (month + '-01' > v.today) return openFutureMonth(ctx, month);
-  open(ctx, { title, supporting: v.fyActualRows, start: [crumb('month', month)], path: ['month', 'category', 'product', 'vendor', 'transaction'], compare: fyCompare(v), scope: fyScope(v), explain: FORECAST_ASSUMPTIONS.slice(2),
+  open(ctx, { title, supporting: v.fyActualRows, start: [crumb('month', month)], path: ['month', 'category', 'product', 'vendor', 'transaction'], compare: fyCompare, scope: fyScope(v), explain: FORECAST_ASSUMPTIONS.slice(2),
     formula: 'Σ CAD equivalent (ledger sign) of posted IT GL lines dated in the month.' });
 }
 function openFutureMonth(ctx, month) {
@@ -138,7 +213,7 @@ function categoryPanel(ctx, kind = 'donut') {
         const p = priorCats.find(x => x.key === i.key);
         const prior = v.prior.state === 'available' ? (p?.cad ?? 0) : null;
         return Object.assign([i.label, i.account, { text: cad(i.cad), value: i.cad }, v.actual.cad ? pct(i.cad / v.actual.cad, 1) : '—', i.lines,
-          prior === null ? 'N/A' : { text: cad(prior), value: prior }, prior ? signedPct((i.cad - prior) / Math.abs(prior)) : '—'], { item: i });
+          priorCell(prior, v.prior.state), priorChange(i.cad, prior, v.prior.state)], { item: i });
       }),
       onRow: cells => select(cells.item)
     }),
@@ -176,12 +251,12 @@ function cumulativePanel(ctx) {
     id: 'burn', icon: 'trend', title: 'Cumulative Budget Burn vs. Planned', subtitle: `${fyLabel(v.fy)} cumulative actual vs prior year (dashed) · planned burn needs approved monthly budgets (N/A, never phased by the dashboard)`,
     chart: (c, body) => lineChart({
       width: body.clientWidth, labels: v.series.map(p => monthShort(p.month)), format: C,
-      series: [{ name: 'Actual cumulative', color: COLORS.CARMINE, values: v.series.map(p => p.cumulative) }, { name: 'Prior year cumulative', color: COLORS.CONTEXT, values: v.series.map(p => p.priorCumulative), dashed: true }],
+      series: [{ name: 'Actual cumulative', color: COLORS.CARMINE, values: v.series.map(p => p.cumulative) }, { name: priorSeriesName(v, 'Prior year cumulative'), color: COLORS.CONTEXT, values: v.series.map(p => p.priorCumulative), dashed: true }],
       naSeries: ['Planned burn — N/A, data required'], onSelect: i => openMonth(c, v.series[i].month, 'Cumulative Burn')
     }),
-    table: () => ({ headers: ['Month', 'Actual cumulative', 'Prior-year cumulative', 'Planned (approved monthly budget)'], numeric: [1, 2], rows: v.series.map(p => Object.assign([monthLong(p.month), p.cumulative === null ? 'N/A' : { text: cad(p.cumulative), value: p.cumulative }, p.priorCumulative === null ? 'N/A' : { text: cad(p.priorCumulative), value: p.priorCumulative }, NA_LABEL], { month: p.month })), onRow: cells => openMonth(ctx, cells.month, 'Cumulative Burn') }),
+    table: () => ({ headers: ['Month', 'Actual cumulative', 'Prior-year cumulative', 'Planned (approved monthly budget)'], numeric: [1, 2], rows: v.series.map(p => Object.assign([monthLong(p.month), p.cumulative === null ? 'N/A' : { text: cad(p.cumulative), value: p.cumulative }, priorCell(p.priorCumulative, seriesPriorState(v, p.month), 'N/A: the prior-year running total needs every earlier month, and some are before the middleware data start.'), NA_LABEL], { month: p.month })), onRow: cells => openMonth(ctx, cells.month, 'Cumulative Burn') }),
     trend: ALREADY_TREND,
-    details: c => detailsSpec(c, { title: 'Cumulative Burn', supporting: v.fyActualRows, path: ['quarter', 'month', 'category', 'transaction'], compare: fyCompare(v), scope: fyScope(v), formula: 'Running total of monthly actuals across the fiscal year. Planned burn = budget phased by month (needs budget data).' })
+    details: c => detailsSpec(c, { title: 'Cumulative Burn', supporting: v.fyActualRows, path: ['quarter', 'month', 'category', 'transaction'], compare: fyCompare, scope: fyScope(v), formula: 'Running total of monthly actuals across the fiscal year. Planned burn = budget phased by month (needs budget data).' })
   });
 }
 
@@ -192,7 +267,7 @@ function heatPanel(ctx, by = 'category') {
   const rows = source.rows.map(r => ({ ...r, label: by === 'account' ? v.mapping.accounts.find(a => a.number === r.key)?.label ?? r.key : r.key }));
   const title = by === 'account' ? 'Spending Intensity (Natural Account × Month)' : 'Spending Intensity Heatmap (Natural Account Group × Month)';
   // A cell opens its natural accounts, then vendors and transactions.
-  const select = (row, j) => open(ctx, { title, supporting: v.fyActualRows, compare: fyCompare(v), scope: fyScope(v),
+  const select = (row, j) => open(ctx, { title, supporting: v.fyActualRows, compare: fyCompare, scope: fyScope(v),
     start: [by === 'account' ? crumb('account', accountKey(v, row.key)) : crumb('category', row.key), crumb('month', months[j])], path: by === 'account' ? ['month', 'vendor', 'product', 'transaction'] : ['month', 'account', 'vendor', 'transaction'],
     formula: 'Σ CAD equivalent (ledger sign) of posted IT GL lines in the cell (row × fiscal month).' });
   return panel(ctx, {
@@ -201,7 +276,7 @@ function heatPanel(ctx, by = 'category') {
     chart: (c, body) => heatmapChart({ width: body.clientWidth, rows, columns: months.map(monthShort), max, format: C, rowLabel: r => r.label ?? r.key, onSelect: select }),
     table: () => ({ headers: [by === 'account' ? 'Natural account' : 'Natural account group', ...months.map(monthLabel)], numeric: months.map((_, i) => i + 1), rows: rows.map(r => [r.label ?? r.key, ...r.values.map(x => (x === null ? 'Not loaded' : { text: cad(x), value: x }))]) }),
     trend: (c, body) => multiples(c, body, rows.map(r => ({ key: r.key, label: r.label, cad: r.values.reduce((s, x) => s + (x ?? 0), 0), color: catColor(by === 'account' ? (v.mapping.accounts.find(a => a.number === r.key)?.slot ?? 0) : (v.mapping.groups.find(g => g.key === r.key)?.slot ?? 0)) })), by === 'account' ? r => itAccount(r, v.mapping).number : r => itAccount(r, v.mapping).category),
-    details: c => detailsSpec(c, { title, supporting: v.fyActualRows, compare: fyCompare(v), scope: fyScope(v), path: [by, 'month', 'account', 'transaction'], formula: 'Spending intensity, not budget utilization: Σ CAD equivalent (ledger sign) of posted IT GL lines per cell. The six colour bands (green lower → red higher) are the sextiles of the cells shown, so they follow the data, never fixed amounts. Budget utilization would need approved monthly budgets per natural account. Hatched cells are months not loaded.' })
+    details: c => detailsSpec(c, { title, supporting: v.fyActualRows, compare: fyCompare, scope: fyScope(v), path: [by, 'month', 'account', 'transaction'], formula: 'Spending intensity, not budget utilization: Σ CAD equivalent (ledger sign) of posted IT GL lines per cell. The six colour bands (green lower → red higher) are the sextiles of the cells shown, so they follow the data, never fixed amounts. Budget utilization would need approved monthly budgets per natural account. Hatched cells are months not loaded.' })
   });
 }
 
@@ -228,7 +303,7 @@ function summaryCard(ctx) {
 }
 function forecastSpec(ctx, kpi = null) {
   const v = ctx.view, rr = runRateOf(v);
-  return detailsSpec(ctx, { title: kpi?.label ?? 'Approved Forecast (Year-End)', supporting: v.fyActualRows, path: ['quarter', 'month', 'category', 'transaction'], compare: fyCompare(v), scope: fyScope(v), runRate: rr, kpi,
+  return detailsSpec(ctx, { title: kpi?.label ?? 'Approved Forecast (Year-End)', supporting: v.fyActualRows, path: ['quarter', 'month', 'category', 'transaction'], compare: fyCompare, scope: fyScope(v), runRate: rr, kpi,
     headline: { label: 'Approved forecast (year-end)', value: NA_LABEL, detail: rr ? `Run-rate projection, shown separately (arithmetic, not a forecast): ${cad(rr.value)}` : 'Run-rate projection: N/A for this period.', tone: 'na', state: 'Data required', stateText: FORECAST_NA.reason },
     measure: 'Fiscal-year actual (basis of the run-rate)', formula: 'Approved year-end forecast: N/A (no approved forecast source). Run-rate projection, reported separately = fiscal-year actual ÷ days elapsed × days in the fiscal year.', explain: FORECAST_ASSUMPTIONS });
 }
@@ -424,7 +499,7 @@ function groupBudgetPanel(ctx) {
         const forecast = g.forecast === null ? (cm.status.state === 'loading' ? 'Loading…' : NA_LABEL)
           : { text: g.forecastLow !== null && g.forecastLow !== g.forecast ? `${cad(g.forecastLow)} – ${cad(g.forecast)}` : cad(g.forecast), value: g.forecast };
         return Object.assign([g.label, g.accounts.map(a => a.label).join('; '), measure(g.budget), { text: cad(g.actual), value: g.actual }, { text: cm.text, value: cm.value, title: cm.status.text }, forecast,
-          measure(g.available), measure(g.availablePct, x => pct(x, 1)), measure(g.remaining), measure(g.utilization, x => pct(x, 1)), g.share === null ? '—' : pct(g.share, 1), g.prior === null ? 'N/A' : { text: cad(g.prior), value: g.prior }, g.change === null ? '—' : signedPct(g.change)], { g });
+          measure(g.available), measure(g.availablePct, x => pct(x, 1)), measure(g.remaining), measure(g.utilization, x => pct(x, 1)), g.share === null ? '—' : pct(g.share, 1), priorCell(g.prior, v.prior.state), g.prior === null ? priorChange(null, null, v.prior.state) : g.change === null ? '—' : signedPct(g.change)], { g });
       }),
       onRow: cells => openGroup(ctx, cells.g)
     }),
@@ -440,16 +515,16 @@ function monthlyTrendPanel(ctx) {
     id: 'trend-bva', icon: 'trend', title: 'Monthly Budget vs Actual Trend',
     subtitle: `${fyLabel(v.fy)} posted actual by fiscal month, prior year dashed · monthly budget needs approved phasing (N/A; the dashboard never spreads an annual budget)`,
     chart: (c, body) => lineChart({ width: body.clientWidth, labels: v.series.map(p => monthShort(p.month)), format: C,
-      series: [{ name: `${fyLabel(v.fy)} actual`, color: COLORS.CARMINE, values: v.series.map(p => p.cad) }, { name: `${fyLabel(v.fy - 1)} actual`, color: COLORS.CONTEXT, values: v.series.map(p => p.prior), dashed: true }],
+      series: [{ name: `${fyLabel(v.fy)} actual`, color: COLORS.CARMINE, values: v.series.map(p => p.cad) }, { name: priorSeriesName(v, `${fyLabel(v.fy - 1)} actual`), color: COLORS.CONTEXT, values: v.series.map(p => p.prior), dashed: true }],
       naSeries: ['Approved monthly budget — N/A, data required'], onSelect: i => openMonth(c, v.series[i].month, 'Monthly Budget vs Actual Trend') }),
     table: () => ({
       headers: ['Month', 'Approved budget', 'Actual (CAD)', 'Variance', 'Prior year (CAD)', 'Change', 'Coverage'], numeric: [2, 4],
-      rows: v.series.map(p => Object.assign([monthLong(p.month), NA_LABEL, p.cad === null ? 'N/A' : { text: cad(p.cad), value: p.cad }, NA_LABEL, p.prior === null ? 'N/A' : { text: cad(p.prior), value: p.prior },
-        p.cad !== null && p.prior ? signedPct((p.cad - p.prior) / Math.abs(p.prior)) : '—', p.future ? 'Future' : p.monthToDate ? 'Month to date' : p.partial ? 'Partial' : 'Complete'], { month: p.month })),
+      rows: v.series.map(p => Object.assign([monthLong(p.month), NA_LABEL, p.cad === null ? 'N/A' : { text: cad(p.cad), value: p.cad }, NA_LABEL, priorCell(p.prior, seriesPriorState(v, p.month)),
+        p.prior === null ? priorChange(null, null, seriesPriorState(v, p.month)) : p.cad !== null && p.prior ? signedPct((p.cad - p.prior) / Math.abs(p.prior)) : '—', p.future ? 'Future' : p.monthToDate ? 'Month to date' : p.partial ? 'Partial' : 'Complete'], { month: p.month })),
       onRow: cells => openMonth(ctx, cells.month, 'Monthly Budget vs Actual Trend')
     }),
     trend: ALREADY_TREND,
-    details: c => detailsSpec(c, { title: 'Monthly Budget vs Actual Trend', supporting: v.fyActualRows, path: ['quarter', 'month', 'category', 'account', 'transaction'], compare: fyCompare(v), scope: fyScope(v), rules: ['anomaly', 'load', 'yoy'],
+    details: c => detailsSpec(c, { title: 'Monthly Budget vs Actual Trend', supporting: v.fyActualRows, path: ['quarter', 'month', 'category', 'account', 'transaction'], compare: fyCompare, scope: fyScope(v), rules: ['anomaly', 'load', 'yoy'],
       formula: 'Actual = Σ CAD equivalent of posted IT GL lines per fiscal month. Monthly budget needs approved monthly phasing from the budget source (N/A).', explain: FORECAST_ASSUMPTIONS.slice(2) })
   });
 }
@@ -668,6 +743,7 @@ export function renderOverview(root, ctx) {
   const recon = forecastReconciliation(v);
   root.replaceChildren(
     el('div', { class: 'kpi-grid six' }, ...cards),
+    v.priorFy?.state === 'notLoaded' || v.priorFy?.state === 'loading' ? priorControl(ctx, { compact: true }) : null,
     recon ? el('p', { class: 'caption forecast-recon', id: 'forecast-recon' }, stateChip(recon.state, recon.agrees ? 'reconciled' : recon.state === 'error' ? 'does not reconcile' : ''), el('span', { text: ' ' + recon.text })) : null,
     el('div', { class: 'row two-one stretch' }, groupBudgetPanel(ctx), attentionPanel(ctx)),
     el('div', { class: 'row two stretch' }, monthlyTrendPanel(ctx), cumulativePanel(ctx)),
@@ -947,9 +1023,9 @@ export function renderBudget(root, ctx) {
     table: () => ({
       headers: ['Natural account', 'Group', 'Approved budget', ...(plan ? [`Planning ref. ${plan.label} (unverified)`] : []), 'Actual', 'Outstanding commitments', 'Remaining', 'Utilization', 'Same period last year', 'Change'], numeric: plan ? [3, 4, 5, 8, 9] : [3, 4, 7, 8],
       rows: [...accounts.map(a => Object.assign([a.label, a.category, measure(a.position.budget), ...(plan ? [a.planned ? { text: cad(a.planned), value: a.planned } : '—'] : []), { text: cad(a.actual), value: a.actual }, commitCell(a.cm, a.commitStatus), measure(a.position.remaining), measure(a.position.utilization, x => pct(x, 1)),
-        a.prior === null ? 'N/A' : { text: cad(a.prior), value: a.prior }, a.prior ? signedPct((a.actual - a.prior) / Math.abs(a.prior)) : '—'], { a })),
+        priorCell(a.prior, v.prior.state), a.prior === null ? priorChange(null, null, v.prior.state) : a.prior ? signedPct((a.actual - a.prior) / Math.abs(a.prior)) : '—'], { a })),
       ['Total', '', measure(pos?.budget ?? BUDGET_NA), ...(plan ? [{ text: cad(plan.value), value: plan.value, title: 'All workbook lines, including those without a GL account' }] : []), { text: cad(v.actual.cad), value: v.actual.cad }, pc ? commitCell(pc, v.payments.commitmentStatus) : NA_LABEL, measure(pos?.remaining ?? BUDGET_NA), measure(pos?.utilization ?? BUDGET_NA, x => pct(x, 1)),
-        v.prior.state === 'available' ? { text: cad(v.prior.summary.cad), value: v.prior.summary.cad } : 'N/A', signedPct(v.change)]],
+        priorCell(v.prior.state === 'available' ? v.prior.summary.cad : null, v.prior.state), v.prior.state === 'available' ? signedPct(v.change) : priorChange(null, null, v.prior.state)]],
       onRow: cells => (cells.a ? openAccount(cells.a) : open(ctx, { title: 'IT Budget Lines', formula: 'All natural accounts in scope.' }))
     }),
     trend: (cx, body) => multiples(cx, body, accounts.map((a, i) => ({ key: a.number, label: a.label, cad: a.actual, color: catColor(a.slot ?? i), a })), r => itAccount(r).number, item => openAccount(item.a)),
@@ -1112,10 +1188,11 @@ function concentrationPanel(ctx) {
     chart: (c, body) => (priorVendors ? columnChart({ width: body.clientWidth, labels: top.map(t => (t.label.length > 12 ? t.label.slice(0, 11) + '…' : t.label)), format: x => pct(x, 1), tickFormat: x => pct(x),
       series: [{ name: 'This period', color: COLORS.CARMINE, values: top.map(t => t.share) }, { name: 'Same period last year', color: COLORS.CONTEXT, values: top.map(t => { const p = priorVendors.find(x => x.key === t.key); return p && priorTotal ? p.cad / priorTotal : 0; }) }],
       onSelect: i => vendorSelect(top[i]) })
-      : naBlock({ reason: v.prior.state === 'loading' ? 'Prior-year data is still loading.' : 'The same period last year is before the middleware data start.' })),
+      : priorNa(c, v.prior.state, 'The same period last year is before the middleware data start.')),
     table: () => ({ headers: ['Vendor', 'This period (CAD)', 'Share', 'Last year (CAD)', 'Share last year', 'Change in share'], numeric: [1, 2, 3, 4, 5],
       rows: v.pareto.all.map(t => { const p = priorVendors?.find(x => x.key === t.key); const ps = p && priorTotal ? p.cad / priorTotal : priorVendors ? 0 : null;
-        return Object.assign([t.label, { text: cad(t.cad), value: t.cad }, pct(t.share, 1), priorVendors ? { text: cad(p?.cad ?? 0), value: p?.cad ?? 0 } : 'N/A', ps === null ? 'N/A' : pct(ps, 1), ps === null ? 'N/A' : `${((t.share - ps) * 100).toFixed(1)} pts`], { item: t }); }),
+        const missing = priorChange(null, null, v.prior.state);
+        return Object.assign([t.label, { text: cad(t.cad), value: t.cad }, pct(t.share, 1), priorVendors ? { text: cad(p?.cad ?? 0), value: p?.cad ?? 0 } : priorCell(null, v.prior.state), ps === null ? missing : pct(ps, 1), ps === null ? missing : `${((t.share - ps) * 100).toFixed(1)} pts`], { item: t }); }),
       onRow: cells => vendorSelect(cells.item) }),
     trend: (c, body) => multiples(c, body, top, r => vendorOf(r, c.state.vendors).name ?? '__none', vendorSelect), map: NO_MAP,
     details: c => detailsSpec(c, { title: 'Vendor Concentration', path: ['vendor', 'product', 'month', 'transaction'], formula: 'Vendor share = vendor CAD ÷ vendor-attributed CAD, for this period and the same period last year.', rules: ['vendor'] })
@@ -1176,16 +1253,19 @@ export function renderTrends(root, ctx) {
   const anomalyMonths = new Set(v.anomalies.map(a => a.month));
   const perMonth = v.series.map(p => (p.future && proj && !proj.complete ? proj.perDay * (daysBetween(p.month + '-01', monthEnd(p.month)) + 1) : null));
   const priorFullYear = v.series.every(p => p.prior !== null) ? v.series.reduce((s, p) => s + p.prior, 0) : null;
+  // Seasonality needs the whole prior fiscal year: not loaded / loading until it is read; N/A if part is before the data start.
+  const seasonState = v.priorFy?.state === 'available' ? 'unavailable' : v.priorFy?.state ?? 'unavailable';
+  const seasonMissing = priorChange(null, null, seasonState);
   const monthly = panel(ctx, {
     id: 'trend-monthly', icon: 'chart', title: 'Monthly IT Spend vs. Prior Year', subtitle: '▲ marks a month more than ±50% from its trailing 3-month average · select a month to explain it',
     chart: (c, body) => columnChart({ width: body.clientWidth, labels, format: C, marks: v.series.map(p => anomalyMonths.has(p.month)),
-      series: [{ name: `${fyLabel(v.fy)} actual`, color: COLORS.CARMINE, values: v.series.map(p => p.cad), partial: v.series.map(p => p.partial) }, { name: `${fyLabel(v.fy - 1)} actual`, color: COLORS.CONTEXT, values: v.series.map(p => p.prior) }],
+      series: [{ name: `${fyLabel(v.fy)} actual`, color: COLORS.CARMINE, values: v.series.map(p => p.cad), partial: v.series.map(p => p.partial) }, { name: priorSeriesName(v, `${fyLabel(v.fy - 1)} actual`), color: COLORS.CONTEXT, values: v.series.map(p => p.prior) }],
       onSelect: i => openMonth(c, v.series[i].month, 'Monthly IT Spend') }),
     table: () => ({ headers: ['Month', 'This year (CAD)', 'Prior year (CAD)', 'Change', 'Anomaly'], numeric: [1, 2, 3],
-      rows: v.series.map(p => Object.assign([monthLong(p.month), p.cad === null ? 'N/A' : { text: cad(p.cad), value: p.cad }, p.prior === null ? 'N/A' : { text: cad(p.prior), value: p.prior }, p.cad !== null && p.prior ? signedPct((p.cad - p.prior) / Math.abs(p.prior)) : '—', anomalyMonths.has(p.month) ? 'Yes' : ''], { month: p.month })),
+      rows: v.series.map(p => Object.assign([monthLong(p.month), p.cad === null ? 'N/A' : { text: cad(p.cad), value: p.cad }, priorCell(p.prior, seriesPriorState(v, p.month)), p.prior === null ? priorChange(null, null, seriesPriorState(v, p.month)) : p.cad !== null && p.prior ? signedPct((p.cad - p.prior) / Math.abs(p.prior)) : '—', anomalyMonths.has(p.month) ? 'Yes' : ''], { month: p.month })),
       onRow: cells => openMonth(ctx, cells.month, 'Monthly IT Spend') }),
     trend: ALREADY_TREND, map: NO_MAP,
-    details: c => detailsSpec(c, { title: 'Monthly IT Spend', supporting: v.fyActualRows, path: ['quarter', 'month', 'category', 'transaction'], compare: fyCompare(v), scope: fyScope(v), explain: FORECAST_ASSUMPTIONS.slice(2), formula: 'Σ CAD equivalent of posted IT GL lines per month; prior year uses the same months of the previous fiscal year.', rules: ['anomaly', 'yoy'] })
+    details: c => detailsSpec(c, { title: 'Monthly IT Spend', supporting: v.fyActualRows, path: ['quarter', 'month', 'category', 'transaction'], compare: fyCompare, scope: fyScope(v), explain: FORECAST_ASSUMPTIONS.slice(2), formula: 'Σ CAD equivalent of posted IT GL lines per month; prior year uses the same months of the previous fiscal year.', rules: ['anomaly', 'yoy'] })
   });
   const forecast = panel(ctx, {
     id: 'trend-forecast', icon: 'forecast', title: 'Forecast vs. Actual (Run-Rate Projection)', subtitle: 'Approved forecast N/A · dashed = arithmetic run-rate for remaining months · select a month for its basis',
@@ -1205,17 +1285,17 @@ export function renderTrends(root, ctx) {
     chart: (c, body) => (priorFullYear ? lineChart({ width: body.clientWidth, labels, format: x => pct(x, 1), tickFormat: x => pct(x), series: [
       { name: `${fyLabel(v.fy - 1)} profile`, color: COLORS.CONTEXT, values: v.series.map(p => p.prior / priorFullYear), dashed: true },
       { name: `${fyLabel(v.fy)} months`, color: COLORS.CARMINE, values: v.series.map(p => (p.cad === null ? null : p.cad / priorFullYear)) }], onSelect: i => openMonth(c, v.series[i].month, 'Seasonality Analysis') })
-      : naBlock({ reason: v.prior.state === 'loading' ? 'Prior-year data is still loading.' : 'A complete prior fiscal year is needed; it is not fully available in the middleware.' })),
-    table: () => ({ headers: ['Month', 'Prior-year share', 'This-year share (of prior full year)'], numeric: [1, 2], rows: v.series.map(p => [monthLong(p.month), priorFullYear ? pct(p.prior / priorFullYear, 1) : 'N/A', priorFullYear && p.cad !== null ? pct(p.cad / priorFullYear, 1) : 'N/A']) }),
+      : priorNa(c, seasonState, 'A complete prior fiscal year is needed; it is not fully available in the middleware.')),
+    table: () => ({ headers: ['Month', 'Prior-year share', 'This-year share (of prior full year)'], numeric: [1, 2], rows: v.series.map(p => [monthLong(p.month), priorFullYear ? pct(p.prior / priorFullYear, 1) : seasonMissing, priorFullYear && p.cad !== null ? pct(p.cad / priorFullYear, 1) : seasonMissing]) }),
     trend: ALREADY_TREND, map: NO_MAP,
-    details: c => detailsSpec(c, { title: 'Seasonality', supporting: v.fyActualRows, path: ['quarter', 'month', 'category', 'transaction'], compare: fyCompare(v), scope: fyScope(v), formula: 'Month share = month CAD ÷ prior fiscal year full-year CAD (same denominator for both years, so level and pattern are comparable).' })
+    details: c => detailsSpec(c, { title: 'Seasonality', supporting: v.fyActualRows, path: ['quarter', 'month', 'category', 'transaction'], compare: fyCompare, scope: fyScope(v), formula: 'Month share = month CAD ÷ prior fiscal year full-year CAD (same denominator for both years, so level and pattern are comparable).' })
   });
   const anomalyCard = el('section', { class: 'card panel' }, el('div', { class: 'panel-head' }, el('h3', { class: 'panel-title' }, icon('alert', 16), el('span', { text: 'Anomaly Markers' }))),
     v.anomalies.length ? dataTable({ headers: ['Month', 'Spend', 'Trailing 3-month average', 'Difference'], numeric: [1, 2, 3], rows: v.anomalies.map(a => Object.assign([monthLong(a.month), C(a.cad), C(a.average), signedPct(a.change)], { month: a.month })), onRow: cells => { const alert = v.alerts.find(x => x.rule === 'anomaly' && x.month === cells.month); if (alert) ctx.openReport(alertSpec(ctx, alert)); else openMonth(ctx, cells.month, 'Anomaly Markers'); } })
       : el('p', { class: 'empty', text: `No complete month deviates more than ±${THRESHOLDS.anomalyRatio * 100}% from its trailing 3-month average.` }));
   // Executive summary, forecast status and utilization (moved here from the former overview).
   const side = el('div', { class: 'row three' }, summaryCard(ctx), forecastCard(ctx), utilizationCard(ctx));
-  root.replaceChildren(side, periodDrillPanel(ctx), el('div', { class: 'row two' }, monthly, forecast), el('div', { class: 'row three' }, cumulative, seasonality, anomalyCard));
+  root.replaceChildren(priorControl(ctx), side, periodDrillPanel(ctx), el('div', { class: 'row two' }, monthly, forecast), el('div', { class: 'row three' }, cumulative, seasonality, anomalyCard));
   ctx.onLayout(() => drawSideCharts(ctx, side));
 }
 /** Year → quarter → month → category → transactions, across the prior and current fiscal years. */
@@ -1229,19 +1309,26 @@ function periodDrillPanel(ctx) {
     const loaded = started.length > 0 && started.every(m => done.has(m));
     const key = `${fy}-Q${q}`;
     const value = loaded ? rows.filter(r => fiscalQuarterOf(r.tranDate).key === key).reduce((s, r) => s + (itCad(r) ?? 0), 0) : null;
-    return { fy, q, key, label: `${fyLabel(fy).replace('FY ', 'FY')} Q${q}`, months, value, partial: loaded && (started.length < 3 || months.includes(monthOf(v.today))), future: !started.length };
+    // A prior-year quarter not read: “Not loaded” until requested, “Loading…” once requested, N/A before the data start.
+    const missing = value !== null || !started.length ? null : started.some(m => m + '-01' < DATA_START) ? 'N/A'
+      : fy === v.fy - 1 && v.priorFy?.requested === false ? 'Not loaded' : fy === v.fy - 1 && v.priorFy?.state === 'loading' ? 'Loading…' : 'N/A (not loaded)';
+    return { fy, q, key, label: `${fyLabel(fy).replace('FY ', 'FY')} Q${q}`, months, value, missing, partial: loaded && (started.length < 3 || months.includes(monthOf(v.today))), future: !started.length };
   }));
-  const spec = start => detailsSpec(ctx, { title: 'Period Drill-Down', supporting: rows, path: PERIOD_PATH, start, compare: fyCompare(v, rows), scope: `${fyLabel(v.fy - 1)} and ${fyLabel(v.fy)} to date`,
+  const liveRows = view => [...view.priorFyActualRows, ...view.fyActualRows];
+  const spec = start => detailsSpec(ctx, { title: 'Period Drill-Down', supporting: rows, path: PERIOD_PATH, start, compare: view => fyCompare(view, liveRows(view)),
+    refresh: () => ({ rows: liveRows(ctx.view) }), scope: `${fyLabel(v.fy - 1)} and ${fyLabel(v.fy)} to date`,
     formula: 'Σ CAD equivalent (ledger sign) of posted IT GL lines by fiscal year, quarter and month.', explain: FORECAST_ASSUMPTIONS, runRate: runRateOf(v) });
-  const select = i => { const q = quarters[i]; if (q.future) return; ctx.openReport(spec([crumb('year', String(q.fy)), crumb('quarter', q.key)])); };
+  // A prior-year quarter that is not read would open as an empty (zero) report: it stays closed until loaded.
+  const select = i => { const q = quarters[i]; if (q.future || (q.fy !== v.fy && q.value === null)) return; ctx.openReport(spec([crumb('year', String(q.fy)), crumb('quarter', q.key)])); };
   return panel(ctx, {
     id: 'period-drill', icon: 'chart', title: 'Period Drill-Down: Year → Quarter → Month → Natural Account Group → Transactions', wide: true,
     subtitle: 'Posted IT spend by fiscal quarter, prior and current fiscal year · select a quarter to explain its months, categories, reversals and transactions',
     chart: (c, body) => columnChart({ width: body.clientWidth, height: 220, labels: quarters.map(q => q.label), format: C, tickFormat: undefined,
       series: [{ name: 'Posted IT spend (CAD)', color: COLORS.CARMINE, values: quarters.map(q => q.value), partial: quarters.map(q => q.partial) }], dim: quarters.map(q => q.fy !== v.fy), onSelect: select }),
     table: () => ({ headers: ['Fiscal quarter', 'Months', 'CAD equivalent', 'Same quarter a year earlier', 'Change', 'Status'], numeric: [2, 3, 4],
-      rows: quarters.map((q, i) => { const p = quarters.find(x => x.fy === q.fy - 1 && x.q === q.q); return Object.assign([q.label, q.months.map(m => monthShort(m)).join('–'), q.value === null ? (q.future ? 'Future' : 'N/A (not loaded)') : { text: cad(q.value), value: q.value },
-        p?.value === null || p?.value === undefined ? 'N/A' : { text: cad(p.value), value: p.value }, p?.value && q.value !== null ? signedPct((q.value - p.value) / Math.abs(p.value)) : '—', q.future ? 'Future' : q.partial ? 'Partial' : 'Complete'], { i }); }),
+      rows: quarters.map((q, i) => { const p = quarters.find(x => x.fy === q.fy - 1 && x.q === q.q); return Object.assign([q.label, q.months.map(m => monthShort(m)).join('–'), q.value === null ? (q.future ? 'Future' : q.missing) : { text: cad(q.value), value: q.value },
+        p?.value === null || p?.value === undefined ? (p?.missing ?? 'N/A') : { text: cad(p.value), value: p.value }, p?.value && q.value !== null ? signedPct((q.value - p.value) / Math.abs(p.value)) : p && p.value === null && !p.future ? p.missing : '—',
+        q.future ? 'Future' : q.value === null ? q.missing : q.partial ? 'Partial' : 'Complete'], { i }); }),
       onRow: cells => select(cells.i) }),
     trend: ALREADY_TREND, map: NO_MAP,
     details: () => spec([])
@@ -1267,7 +1354,7 @@ function warningEvidence(ctx, a) {
   if (a.rule === 'anomaly' && a.month) {
     const e = anomalyEvidence({ series: v.series, rows: v.fyActualRows, month: a.month, vendors: s.vendors });
     if (!e) return null;
-    return detailsSpec(ctx, { ...base, supporting: v.fyActualRows, start: [crumb('month', a.month)], path: ['month', 'category', 'vendor', 'transaction'], compare: fyCompare(v), scope: fyScope(v),
+    return detailsSpec(ctx, { ...base, supporting: v.fyActualRows, start: [crumb('month', a.month)], path: ['month', 'category', 'vendor', 'transaction'], compare: fyCompare, scope: fyScope(v),
       headline: { label: `${monthLong(a.month)} actual vs. trailing 3-month average`, value: e.complete ? `${cad(e.cad)} · ${e.difference >= 0 ? '+' : '−'}${cad(Math.abs(e.difference))} (${pctText(e.deviation)})` : NA_LABEL,
         detail: e.complete ? `Average of ${e.window.map(w => monthShort(w.month)).join(', ')}: ${cad(e.average)}` : 'Fewer than three complete trailing months loaded.', tone: 'warning', state: 'Anomaly' },
       evidence: { kind: 'anomaly', data: e },
@@ -1316,14 +1403,14 @@ export function alertSpec(ctx, a) {
   }
   if (a.rule === 'anomaly' && a.month) {
     const monthRows = v.fyActualRows.filter(r => monthOf(r.tranDate) === a.month);
-    return detailsSpec(ctx, { ...base, supporting: v.fyActualRows, start: [crumb('month', a.month)], path: ['month', 'category', 'vendor', 'transaction'], compare: fyCompare(v), scope: fyScope(v),
+    return detailsSpec(ctx, { ...base, supporting: v.fyActualRows, start: [crumb('month', a.month)], path: ['month', 'category', 'vendor', 'transaction'], compare: fyCompare, scope: fyScope(v),
       impact: [...impactOf(monthRows), ['Trailing 3-month average', cad(a.average)], ['Difference from the average', cad(totals(monthRows).cad - a.average)]], explain: ['The trailing average uses the three complete months before this one. Review the largest transactions, reversals and reclassifications in the month.'] });
   }
   if (a.rule === 'vendor' && a.vendor) {
     const rows = v.actualRows.filter(r => DIMENSIONS.vendor.key(r, ctx.drillContext()) === a.vendor);
-    return detailsSpec(ctx, { ...base, supporting: v.actualRows, start: [crumb('vendor', a.vendor)], path: ['vendor', 'product', 'month', 'transaction'], compare: priorCompare(v), impact: impactOf(rows) });
+    return detailsSpec(ctx, { ...base, supporting: v.actualRows, start: [crumb('vendor', a.vendor)], path: ['vendor', 'product', 'month', 'transaction'], compare: priorCompare, impact: impactOf(rows) });
   }
-  if (a.rule === 'yoy') return detailsSpec(ctx, { ...base, path: ['category', 'vendor', 'treatment', 'transaction'], compare: priorCompare(v), impact: impactOf(v.actualRows) });
+  if (a.rule === 'yoy') return detailsSpec(ctx, { ...base, path: ['category', 'vendor', 'treatment', 'transaction'], compare: priorCompare, impact: impactOf(v.actualRows) });
   if (a.rule === 'vendorUnresolved') {
     const rows = v.fyActualRows.filter(r => /^vendor(bill|credit)$/.test(r.recordType ?? '') && !vendorOf(r, ctx.state.vendors).name);
     return detailsSpec(ctx, { ...base, supporting: rows, path: ['account', 'transaction'], scope: fyScope(v), impact: impactOf(rows) });
@@ -1348,10 +1435,19 @@ export function renderAlerts(root, ctx) {
           a.lineKeys.length ? el('button', { type: 'button', class: 'btn ghost small', text: `View ${num(new Set(a.lineKeys).size)} records`, onclick: () => ctx.goExplorer(a.lineKeys, a.title) }) : null))))),
     el('section', { class: 'card panel wide' },
       el('div', { class: 'panel-head' }, el('h3', { class: 'panel-title' }, icon('list', 16), el('span', { text: 'Exception Rules' })), el('p', { class: 'panel-sub', text: 'Rules needing budget or cost-centre data stay unavailable until that data exists.' })),
-      dataTable({ headers: ['Rule', 'Status', 'Recommended action'], rows: RULES.map(r => [r.label, r.needs ? chipCell('na', `Unavailable — ${r.needs === 'budget' ? 'needs budget data (budget:read)' : 'cost centre not populated'}`) : triggered.has(r.id) ? chipCell('warning', 'Triggered') : chipCell('ok', 'Clear'), { text: RECOMMENDATIONS[r.id] ?? '—', cls: 'muted' }]) })));
+      dataTable({ headers: ['Rule', 'Status', 'Recommended action'], rows: RULES.map(r => [r.label, r.needs ? chipCell('na', `Unavailable — ${r.needs === 'budget' ? 'needs budget data (budget:read)' : 'cost centre not populated'}`)
+        : r.id === 'yoy' && v.prior.state !== 'available' ? chipCell('na', v.prior.state === 'notLoaded' ? 'Not checked — comparison not loaded' : v.prior.state === 'loading' ? 'Not checked — comparison loading' : 'Not checked — N/A before data start') : triggered.has(r.id) ? chipCell('warning', 'Triggered') : chipCell('ok', 'Clear'), { text: RECOMMENDATIONS[r.id] ?? '—', cls: 'muted' }]) })));
 }
 
 // ---------- 7. Data Health ----------
+/** Data Health: the prior fiscal year (read on request), with months read and why any are missing. */
+function priorHealthRow(v, h) {
+  const p = v.priorFy ?? { state: v.prior.state };
+  const months = `${h.completeness.priorLoaded} of ${h.completeness.priorMonths} month chains loaded`;
+  if (p.state === 'notLoaded') return ['Prior fiscal year', 'Same endpoint, previous fiscal year (read on request)', chip('na', 'Not loaded · on request'), `${months}. Read with “Load prior-year comparison” (Trends & Forecast or a report); until then comparisons show “Not loaded”, not zero.`];
+  if (p.state === 'unavailable') return ['Prior fiscal year', 'Same endpoint, previous fiscal year', stateChip('unavailable'), 'Before the data start (N/A, not zero).'];
+  return ['Prior fiscal year', 'Same endpoint, previous fiscal year', stateChip(p.state === 'available' ? 'complete' : 'loading'), months];
+}
 export function renderHealth(root, ctx) {
   const v = ctx.view, h = v.health;
   const itRows = v.scopedRows.filter(r => itAccount(r));
@@ -1384,7 +1480,7 @@ export function renderHealth(root, ctx) {
     ['PO and bill documents (unbilled, settlement)', 'GET /api/v1/transactions/:id (one document a request, retried)', stateChip(docs.failed ? 'error' : !v.payments || v.payments.commitmentStatus?.state === 'loading' || v.payments.commitments.unresolvedLoading ? 'loading' : 'complete', docs.failed ? `${num(docs.failed)} unreadable` : ''),
       `${num(docs.loaded)} read · ${num(docs.failed)} unreadable after retries. An unreadable PO is bounded between 0 and its open line value; retried automatically once the load completes.`],
     ['Transaction headers', 'GET /api/v1/transactions (transactionId list)', stateChip(h.vendors.done ? 'complete' : 'loading'), `${num(h.vendors.resolved ?? 0)} of ${num(h.vendors.requested ?? 0)} vendor documents resolved; journal headers give the stated purpose and reversal flag.`],
-    ['Prior fiscal year', 'Same endpoint, previous fiscal year', stateChip(v.prior.state === 'available' ? 'complete' : v.prior.state === 'loading' ? 'loading' : 'unavailable'), v.prior.state === 'available' || v.prior.state === 'loading' ? `${h.completeness.priorLoaded} of ${h.completeness.priorMonths} months loaded` : 'Before the data start (N/A, not zero).'],
+    priorHealthRow(v, h),
     ['Budget entries in the transaction feed', 'GET /api/v1/transactions/lines (budget record type)', stateChip(v.loadComplete ? 'complete' : 'loading'), `${v.budgetEntries.list.length ? `${v.budgetEntries.list.length} found · ${v.budgetEntries.approved} approved.` : 'None found.'} Budget records are never counted as spend. Pending entries are not used as the approved budget.`],
     // The budget lines the view loaded decide the state; the endpoint check is shown until they are requested.
     (bl => ['Budgets', bl ? '/api/v1/budget/lines' : budget?.path ?? '/api/v1/budget', bl ? budgetLoadChip(bl) : stateChip(budgetSourceState(budget), budget && !budget.available && budget.httpStatus ? `HTTP ${budget.httpStatus}` : ''),
@@ -1396,7 +1492,7 @@ export function renderHealth(root, ctx) {
   const chainRows = set => (set === 'current' ? ctx.state.rows : set === 'prior' ? ctx.state.priorRows : ctx.state.poRows);
   const recon = panel(ctx, {
     id: 'reconciliation', icon: 'table', title: 'Reconciliation (Middleware-Reported vs. Loaded)', subtitle: 'Per month chain: lines the middleware reported (meta.total) vs lines loaded into this tab · select a month for its records',
-    table: () => ({ headers: ['Set', 'Month', 'Reported', 'Loaded', 'Difference', 'Status'], numeric: [2, 3, 4], rows: h.reconciliation.chains.map(c => Object.assign([c.set === 'current' ? fyLabel(v.fy) : c.set === 'prior' ? fyLabel(v.fy - 1) : 'Purchase orders', c.month ? monthLabel(c.month) : 'Since data start', c.reported ?? '—', c.loaded, c.reported === null ? '—' : c.loaded - c.reported, c.done ? (c.reported === null ? chipCell('info', 'No total reported') : c.loaded === c.reported ? chipCell('ok', 'Reconciled') : chipCell('critical', 'Difference')) : chipCell('warning', 'Loading')], { c })),
+    table: () => ({ headers: ['Set', 'Month', 'Reported', 'Loaded', 'Difference', 'Status'], numeric: [2, 3, 4], rows: h.reconciliation.chains.map(c => Object.assign([c.set === 'current' ? fyLabel(v.fy) : c.set === 'prior' ? fyLabel(v.fy - 1) : 'Purchase orders', c.month ? monthLabel(c.month) : 'Since data start', c.reported ?? '—', c.loaded, c.reported === null ? '—' : c.loaded - c.reported, c.done ? (c.reported === null ? chipCell('info', 'No total reported') : c.loaded === c.reported ? chipCell('ok', 'Reconciled') : chipCell('critical', 'Difference')) : c.set === 'prior' && v.priorFy?.requested === false ? chipCell('na', 'Not requested') : chipCell('warning', 'Loading')], { c })),
       onRow: cells => { const c = cells.c; const rows = chainRows(c.set).filter(r => !c.month || monthOf(r.tranDate) === c.month);
         healthReport(`Month chain: ${c.month ? monthLabel(c.month) : 'purchase orders'}`, { supporting: rows, path: ['source', 'account', 'transaction'], formula: 'Lines loaded for the month chain, all stages.',
           explain: [`Reported by the middleware: ${c.reported ?? 'no total'} · loaded: ${num(c.loaded)} · difference: ${c.reported === null ? 'N/A' : num(c.loaded - c.reported)}.`, c.reported !== null && c.loaded !== c.reported ? 'Lines reported but not returned cannot be listed individually; reload to retry.' : 'All reported lines are loaded.'] }); } }),
@@ -1434,7 +1530,7 @@ export function renderHealth(root, ctx) {
       tile('Project coverage', pct(h.fields.project.total ? h.fields.project.populated / h.fields.project.total : null, 1), h.fields.project.total ? h.fields.project.populated / h.fields.project.total : null, 'IT lines with a project segment', reports.fields),
       tile('CAD-equivalent coverage', pct(h.cad.coverage, 1), h.cad.coverage, `${num(h.cad.withCad)} of ${num(h.cad.lines)} posted lines`, reports.cad),
       tile('Vendor resolution', pct(h.vendors.coverage, 1), h.vendors.coverage, `${num(h.vendors.billLines - h.vendors.unresolved)} of ${num(h.vendors.billLines)} bill lines`, reports.vendors),
-      tile('Load completeness', `${h.completeness.loadedMonths}/${h.completeness.months}`, h.completeness.months ? h.completeness.loadedMonths / h.completeness.months : null, `Fiscal-year months loaded · prior year ${h.completeness.priorLoaded}/${h.completeness.priorMonths}`, reports.load)),
+      tile('Load completeness', `${h.completeness.loadedMonths}/${h.completeness.months}`, h.completeness.months ? h.completeness.loadedMonths / h.completeness.months : null, `Fiscal-year months loaded · prior year ${v.priorFy?.state === 'notLoaded' ? 'not loaded (on request)' : `${h.completeness.priorLoaded}/${h.completeness.priorMonths}`}`, reports.load)),
     el('div', { class: 'row two' },
       el('section', { class: 'card panel' }, el('div', { class: 'panel-head' }, el('h3', { class: 'panel-title' }, icon('health', 16), el('span', { text: 'Source Availability' }))),
         dataTable({ headers: ['Source', 'Endpoint', 'Status', 'Detail'], rows: sources.map(([a, b, c2, d]) => [a, { text: b, cls: 'muted' }, { node: c2, text: c2.textContent }, d]) })),

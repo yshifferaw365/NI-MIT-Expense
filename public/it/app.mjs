@@ -15,7 +15,7 @@ import { RENDERERS, planningTotal } from './views.mjs';
 import { applyPayments, documentsNeeded, paymentPosition, reconcileYear } from './payments.mjs';
 import { diagnoseMissingCad, diagnosisMemory } from './evidence.mjs';
 import { indexTransactions, readableLines, recordLabel } from './drill.mjs';
-import { closeReport, isReportOpen, openReport } from './report.mjs';
+import { closeReport, isReportOpen, openReport, refreshReport } from './report.mjs';
 import { ROUTES, SUBVIEWS } from './nav.mjs';
 import { HttpError, createRequester, isAbort } from './requests.mjs';
 import { dateTime, downloadCsv, el, hideTip, icon, num } from './ui.mjs';
@@ -43,6 +43,9 @@ const VIEWS_KEY = 'ni-mit-it-saved-views'; // filters and tab only, never record
 const blankFilters = () => ({ subsidiary: '', currency: '', category: '', account: '', project: '', region: '', source: '', search: '' });
 const state = {
   token: '', connected: false, meta: null, sources: {},
+  // The prior fiscal year is read only on request (Load prior-year comparison), for the year, basis and scope it was
+  // asked for: it survives Refresh and newly found accounts, and is asked again after a change of year, basis or scope.
+  priorWantedFor: null,
   // Source discovery: fiscal years with lines, natural accounts on the GL lines of the months read, and the
   // coverage proof for the reporting period (lines on discovered accounts vs all lines).
   // Years: the listing per year basis (startMonth → result), its error, and each year's line count (`${startMonth}|${fy}`).
@@ -351,9 +354,14 @@ function resetData() {
 // year, newest first, then the prior year for comparison.
 const poChains = () => [state.po, ...(state.poExtra ?? [])].filter(Boolean);
 // What the executive KPIs need: the purchase-order lines and the selected year's lines (with their headers and the
-// open POs' documents). The prior year is for comparisons and is read after them.
+// open POs' documents). The prior year is for comparisons, read only on request and after them.
 const kpiChains = () => [...state.chunks.current.slice(0, 1), ...poChains(), ...state.chunks.current.slice(1)];
-const chainOrder = () => [...kpiChains(), ...state.chunks.prior];
+const priorKeyNow = () => `${FISCAL.startMonth}|${state.fy}|${IT_MAPPING.parent ?? ''}`;
+/** True once the prior-year comparison was requested for the selected year, basis and scope. */
+const priorWanted = () => state.priorWantedFor === priorKeyNow();
+// The chains a load reads: the KPI chains, and the prior year only once it is requested. Prior months already read
+// this session (closed months in the line cache) are used without a request.
+const chainOrder = () => [...kpiChains(), ...(priorWanted() ? state.chunks.prior : [])];
 /** True once the KPI sources are in: every KPI chain done, no header pending and no open-PO document outstanding. */
 function kpiSourcesIn() {
   if (kpiChains().some(c => !c.done)) return false;
@@ -502,7 +510,9 @@ async function load({ resume }) {
   // Order: the newest month beside the purchase-order lines, then the rest of the selected year; as soon as the PO
   // lines are in, the open POs' documents (hard commitments) are read beside the month pages, one batch at a time;
   // then the KPI headers; then the prior year for comparisons; then any remaining headers and bill documents. The KPIs
-  // never wait for the prior year. As before, at most two requests (pages, headers or a document batch) are in flight.
+  // never wait for the prior year, which is read only on request. As before, at most two requests (pages, headers or a
+  // document batch) are in flight.
+  let priorPages = 0;
   const nextJob = () => {
     if (state.pendingIds.size >= 100) return { type: 'vendors', ids: takeIds() };
     const room = loadedLines() < cap;
@@ -514,8 +524,8 @@ async function load({ resume }) {
     // (or when no chain is busy), so prior-year pages do not each trigger a small header request.
     if (state.pendingIds.size && !kpiBusy && !state.priorStarted) return { type: 'vendors', ids: takeIds() };
     if (!state.docLoad.busy && !kpiBusy) { const ids = documentIds().slice(0, DOC_BATCH); if (ids.length) return { type: 'documents', ids }; }
-    const p = room ? state.chunks.prior.find(x => !x.done && !x.busy) : null;
-    if (p) { state.priorStarted = true; return { type: 'page', chain: p }; }
+    const p = room && priorWanted() ? state.chunks.prior.find(x => !x.done && !x.busy) : null;
+    if (p) { state.priorStarted = true; priorPages += 1; return { type: 'page', chain: p }; }
     if (state.pendingIds.size && !chainOrder().some(x => x.busy)) return { type: 'vendors', ids: takeIds() };
     if (!state.docLoad.busy && !state.pendingIds.size) { const ids = documentIds().slice(0, DOC_BATCH); if (ids.length) return { type: 'documents', ids }; }
     return null;
@@ -557,6 +567,8 @@ async function load({ resume }) {
   await Promise.all(Array.from({ length: CONCURRENCY }, worker));
   if (generation !== state.generation) return;
   if (!state.kpiReadyAt && kpiSourcesIn()) state.kpiReadyAt = Date.now();
+  // The prior year was requested as this load's workers finished: it is read now, in the same bounded way.
+  if (!state.error && priorWanted() && !priorPages && state.chunks.prior.some(c => !c.done)) { void load({ resume: true }); return; }
 
   state.loading = false;
   document.body.classList.remove('is-loading');
@@ -568,7 +580,7 @@ async function load({ resume }) {
   render();
   if (state.error) setLoadStatus(state.error.message + (loadedLines() ? ' Lines already loaded are shown; “Load more” retries the rest.' : ''), true);
   else if (incomplete) setLoadStatus(`Loaded ${num(loadedLines())} lines (up to ${num(MAX_LINES)} per load). Figures are partial: use “Load more”.`, true);
-  else setLoadStatus(`Live middleware data loaded: ${num(state.rows.length)} lines on the ${num(itAccountIds().length)} natural accounts in scope for ${fyLabel(state.fy)}, ${num(state.priorRows.length)} for the prior year, ${num(state.poRows.length)} purchase-order lines and settlement fields of ${num(state.docLoad.loaded)} open documents${state.docLoad.failed ? ` (${num(state.docLoad.failed)} unavailable)` : ''}${state.cachedChains ? `; ${num(state.cachedChains)} closed month chain(s) reused from this session, not read again` : ''}${kpiTiming()}.`);
+  else setLoadStatus(`Live middleware data loaded: ${num(state.rows.length)} lines on the ${num(itAccountIds().length)} natural accounts in scope for ${fyLabel(state.fy)}, ${priorWanted() || state.chunks.prior.every(c => c.done) ? `${num(state.priorRows.length)} for the prior year` : 'prior-year comparison not loaded (read on request)'}, ${num(state.poRows.length)} purchase-order lines and settlement fields of ${num(state.docLoad.loaded)} open documents${state.docLoad.failed ? ` (${num(state.docLoad.failed)} unavailable)` : ''}${state.cachedChains ? `; ${num(state.cachedChains)} closed month chain(s) reused from this session, not read again` : ''}${kpiTiming()}.`);
   // Documents that still failed (e.g. HTTP 502 after the server's retries) are asked once more, one at a time, after a pause.
   if (!state.error && [...state.documents.values()].some(d => d.error)) void retryFailedDocuments({ auto: true, generation });
 }
@@ -775,6 +787,17 @@ const ctx = {
     onProgress(years.length, years.length, null);
   },
   selectYear: fy => { if (fy === state.fy) return; state.fy = fy; state.period = 'ytd'; fillFy(); void load({ resume: false }); void discoverRemaining(); render(); },
+  /**
+   * Reads the prior fiscal year for comparisons, on request: after the selected year's pages (a load in progress picks
+   * it up next), with the same two requests at most in flight. Months already read this session are not read again.
+   */
+  loadPrior: () => {
+    if (priorWanted() || !state.connected) return;
+    state.priorWantedFor = priorKeyNow();
+    if (!state.loading && state.chunks.prior.some(c => !c.done)) void load({ resume: true });
+    updateProgress();
+    render();
+  },
   exportLedger: rows => downloadCsv(`ni-mit-it-ledger-${TODAY}.csv`, LEDGER_HEADERS, rows.map(ledgerCsvRow)),
   exportAction: action => runExport(action),
   routeLabel: id => ROUTES[id]?.label ?? id
@@ -786,6 +809,7 @@ const viewInput = ({ filters = state.filters, period = state.period } = {}) => (
   load: {
     current: state.chunks.current, prior: state.chunks.prior,
     po: (() => { const pos = [state.po, ...(state.poExtra ?? [])].filter(Boolean); return { done: pos.every(c => c.done), total: pos.every(c => Number.isFinite(c.total)) ? pos.reduce((t, c) => t + c.total, 0) : null, loaded: pos.reduce((t, c) => t + c.loaded, 0) }; })(),
+    priorRequested: priorWanted(),
     vendors: { ...state.vendorLoad, done: state.vendorLoad.done || (!state.loading && !state.pendingIds.size && chainOrder().every(c => c.done)) },
     requests: state.requests, retries: state.retries, failures: state.failures, firstFetchedAt: state.firstFetchedAt, lastFetchedAt: state.lastFetchedAt,
     error: state.error && !state.loading ? state.error.message : null
@@ -809,11 +833,17 @@ function noteYearCheck() {
   state.yearChecks.set(check.key, check);
 }
 
+let lastPriorState = '';
 function render({ keepFocus } = {}) {
   if (!state.connected) return;
   view = buildItView(viewInput());
   applyPayments(view, paymentPosition(view, { headers: state.vendors, documents: state.documents, poRows: state.poRows, filters: state.filters, planning: planningTotal(ctx), budget: budgetOfView(view) }));
   noteYearCheck();
+  // The prior-year comparison state (not loaded, loading, available, unavailable) is on the page for styling and
+  // tests; an open report follows it when it changes.
+  const priorState = `${view.priorFy.state}|${view.prior.state}`;
+  document.body.dataset.prior = view.priorFy.state;
+  if (priorState !== lastPriorState) { lastPriorState = priorState; refreshReport(); }
   renderHeader();
   populateOptions();
   const section = $('tab-' + state.tab);
