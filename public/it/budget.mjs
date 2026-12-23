@@ -203,6 +203,12 @@ export function hqHeldBudgetKpi(original, reference) {
   };
 }
 
+/** Use a verified HQ annual budget only as a source reference in the Budget Report card. */
+export function budgetReportCardKpi(kpi, reference) {
+  if (!kpi || typeof kpi.value === 'number' || kpi.value?.loading || !kpi.value?.na) return kpi;
+  return hqHeldBudgetKpi(kpi, reference);
+}
+
 /** Sum of the budgets of some accounts: a number only when each is a number. */
 export function budgetOfAccounts(result, ids) {
   let total = 0;
