@@ -834,7 +834,7 @@ function methodologySectionPlanning(ref, fyTag) {
 }
 
 // ---------- IT budget, payment and availability ----------
-const PAY_COLORS = { paid: '#257de0', unpaid: '#A4343A', other: '#6a4ce2', commitments: '#f2a600', available: '#00b894', unknown: '#8a9bab' };
+const PAY_COLORS = { paid: '#257de0', unpaid: '#9D2130', other: '#6a4ce2', commitments: '#f2a600', available: '#00b894', unknown: '#8a9bab' };
 const INVOICE_FILTERS = {
   all: ['All posted IT vendor bills', () => true],
   paid: ['Paid / Settled', i => i.itPaid > 0.005],

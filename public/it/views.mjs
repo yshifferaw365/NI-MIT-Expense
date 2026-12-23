@@ -197,11 +197,11 @@ function heatPanel(ctx, by = 'category') {
     formula: 'Σ CAD equivalent (ledger sign) of posted IT GL lines in the cell (row × fiscal month).' });
   return panel(ctx, {
     id: 'heat-' + by, icon: 'table', title,
-    subtitle: `Budget utilization needs approved monthly budgets (N/A), so shading shows spending intensity: posted CAD per ${by === 'account' ? 'natural account' : 'group'} and fiscal month · hatched = not loaded · select a cell`,
+    subtitle: `Spending intensity: posted CAD per ${by === 'account' ? 'natural account' : 'natural account group'} and fiscal month, in six bands set from these cells (green lower → red higher). Not budget utilization, which needs approved monthly budgets · hatched = not loaded · select a cell for its natural accounts and transactions`,
     chart: (c, body) => heatmapChart({ width: body.clientWidth, rows, columns: months.map(monthShort), max, format: C, rowLabel: r => r.label ?? r.key, onSelect: select }),
     table: () => ({ headers: [by === 'account' ? 'Natural account' : 'Natural account group', ...months.map(monthLabel)], numeric: months.map((_, i) => i + 1), rows: rows.map(r => [r.label ?? r.key, ...r.values.map(x => (x === null ? 'Not loaded' : { text: cad(x), value: x }))]) }),
     trend: (c, body) => multiples(c, body, rows.map(r => ({ key: r.key, label: r.label, cad: r.values.reduce((s, x) => s + (x ?? 0), 0), color: catColor(by === 'account' ? (v.mapping.accounts.find(a => a.number === r.key)?.slot ?? 0) : (v.mapping.groups.find(g => g.key === r.key)?.slot ?? 0)) })), by === 'account' ? r => itAccount(r, v.mapping).number : r => itAccount(r, v.mapping).category),
-    details: c => detailsSpec(c, { title, supporting: v.fyActualRows, compare: fyCompare(v), scope: fyScope(v), path: [by, 'month', 'account', 'transaction'], formula: 'Budget utilization = posted actuals ÷ approved budget per natural account and month: N/A (no budget access). The heatmap shows Σ CAD equivalent per cell (spending intensity); hatched cells are months not loaded.' })
+    details: c => detailsSpec(c, { title, supporting: v.fyActualRows, compare: fyCompare(v), scope: fyScope(v), path: [by, 'month', 'account', 'transaction'], formula: 'Spending intensity, not budget utilization: Σ CAD equivalent (ledger sign) of posted IT GL lines per cell. The six colour bands (green lower → red higher) are the sextiles of the cells shown, so they follow the data, never fixed amounts. Budget utilization would need approved monthly budgets per natural account. Hatched cells are months not loaded.' })
   });
 }
 
@@ -312,8 +312,10 @@ function primaryKpis(ctx) {
     totalForecast: v.payments?.commitments?.range ? 'Total Forecast = Actuals + Hard Commitments (both at the upper bound)' : 'Total Forecast = Actuals + Hard Commitments',
     available: 'Budget Available = Budget − Total Forecast', availablePct: 'Budget Available ÷ Budget × 100'
   };
-  return Object.keys(PRIMARY).map(id => { const k = list.find(x => x.id === id); return k ? { ...k, label: PRIMARY[id], note: NOTE[id] ?? k.note } : null; }).filter(Boolean);
+  return Object.keys(PRIMARY).map(id => { const k = list.find(x => x.id === id); return k ? { ...k, label: PRIMARY[id], note: NOTE[id] ?? k.note, icon: KPI_ICONS[id] ?? k.icon } : null; }).filter(Boolean);
 }
+// Card icons (display only): wallet, receipt, clipboard, forecast line, piggy bank, percent.
+const KPI_ICONS = { budget: 'wallet', actual: 'receipt', commitments: 'clipboard', totalForecast: 'forecast', available: 'piggy', availablePct: 'percent' };
 const periodText = v => `${fyLabel(v.fy)} · ${v.range.label} · ${formatDate(v.range.from)} – ${formatDate(v.range.to)}`;
 /**
  * The scope's natural accounts and their groups with the report measures. Actuals per account come from the view;
@@ -500,7 +502,7 @@ function attentionPanel(ctx) {
     el('div', { class: 'panel-foot' }, el('button', { type: 'button', class: 'link-btn', text: `All alerts and exceptions (${v.alerts.length}) →`, onclick: () => ctx.setTab('alerts') })));
 }
 /**
- * Natural Account Category Summary in the NetSuite budget-report structure: the scope parent, its groups and their
+ * Natural Account Financial Summary in the NetSuite budget-report structure: the scope parent, its groups and their
  * natural accounts, with Budget, Actuals, Hard Commitments, Total Forecast, Budget Available, Budget Available %,
  * Remaining (variance) and Utilization %. Sortable (groups; accounts stay under their group), searchable, filterable
  * by status and exportable. The parent row is the sum of its groups, and each group the sum of its accounts.
@@ -595,18 +597,18 @@ function categorySummary(ctx) {
         el('td', { class: 'num', text: num(g.accounts.length) }),
         ...measureCells(g),
         el('td', {}, statusChip(g)),
-        el('td', {}, el('button', { type: 'button', class: 'link-btn', text: 'View details', onclick: e => { e.stopPropagation(); openGroup(ctx, g, 'Natural Account Category Summary'); } })));
-      tr.addEventListener('click', () => openGroup(ctx, g, 'Natural Account Category Summary'));
-      tr.addEventListener('keydown', e => { if (e.key === 'Enter') openGroup(ctx, g, 'Natural Account Category Summary'); });
+        el('td', {}, el('button', { type: 'button', class: 'link-btn', text: 'View details', onclick: e => { e.stopPropagation(); openGroup(ctx, g, 'Natural Account Financial Summary'); } })));
+      tr.addEventListener('click', () => openGroup(ctx, g, 'Natural Account Financial Summary'));
+      tr.addEventListener('keydown', e => { if (e.key === 'Enter') openGroup(ctx, g, 'Natural Account Financial Summary'); });
       rows.push(tr);
       if (one) continue;
       for (const a of g.accounts) {
         const ar = el('tr', { class: 'clickable child-row', tabindex: 0 },
           el('td', { class: 'indent', text: a.label }), el('td', { class: 'num', text: '1' }), ...measureCells(a),
           el('td', {}, statusChip(a)),
-          el('td', {}, el('button', { type: 'button', class: 'link-btn', text: 'View details', onclick: e => { e.stopPropagation(); openAccount(a, 'Natural Account Category Summary'); } })));
-        ar.addEventListener('click', () => openAccount(a, 'Natural Account Category Summary'));
-        ar.addEventListener('keydown', e => { if (e.key === 'Enter') openAccount(a, 'Natural Account Category Summary'); });
+          el('td', {}, el('button', { type: 'button', class: 'link-btn', text: 'View details', onclick: e => { e.stopPropagation(); openAccount(a, 'Natural Account Financial Summary'); } })));
+        ar.addEventListener('click', () => openAccount(a, 'Natural Account Financial Summary'));
+        ar.addEventListener('keydown', e => { if (e.key === 'Enter') openAccount(a, 'Natural Account Financial Summary'); });
         rows.push(ar);
       }
     }
@@ -614,7 +616,7 @@ function categorySummary(ctx) {
     const sumActual = Math.round(list.reduce((t, g) => t + g.actual, 0) * 100) / 100;
     const root = rootRow();
     const filtered = list.length !== groups.length;
-    body.replaceChildren(list.length ? el('div', { class: 'table-scroll' }, el('table', { class: 'report-table' }, el('caption', { class: 'sr', text: 'Natural Account Category Summary' }), el('thead', {}, head), el('tbody', {}, ...rows),
+    body.replaceChildren(list.length ? el('div', { class: 'table-scroll' }, el('table', { class: 'report-table' }, el('caption', { class: 'sr', text: 'Natural Account Financial Summary' }), el('thead', {}, head), el('tbody', {}, ...rows),
       el('tfoot', {}, el('tr', {}, el('th', { text: `${v.mapping.parent?.split(' : ').at(-1) ?? 'Scope'} (parent total${filtered ? `; ${list.length} of ${groups.length} groups shown` : ''})` }), el('th', { class: 'num', text: num(v.mapping.accounts.length) }),
         ...measureCells(root).map(td => { const th = el('th', { class: td.className, title: td.title, text: td.textContent }); return th; }), el('th', {}), el('th', {})))))
       : el('p', { class: 'empty', text: 'No natural account group matches the search or status filter.' }),
@@ -628,12 +630,12 @@ function categorySummary(ctx) {
   draw();
   return el('section', { class: 'card panel', id: 'panel-category-summary' },
     el('div', { class: 'panel-head' },
-      el('div', { class: 'panel-titles' }, el('h3', { class: 'panel-title' }, icon('table', 16), el('span', { text: 'Natural Account Category Summary' })),
+      el('div', { class: 'panel-titles' }, el('h3', { class: 'panel-title' }, icon('table', 16), el('span', { text: 'Natural Account Financial Summary' })),
         el('p', { class: 'panel-sub', text: `${periodText(v)} · NetSuite parent “${v.mapping.parent}” → groups → natural accounts · responds to year, period, entity and currency filters · ${v.budget?.state === 'ok' ? 'budget from the authorised budget lines (matched by natural account, period, entity, currency and version)' : `budget columns N/A: ${(isNA(p.position.budget) ? p.position.budget.reason : 'budget not matched').replace(/\.$/, '')}`}` })),
       el('div', { class: 'panel-tools' },
-        el('button', { type: 'button', class: 'tool', title: 'Export this table as CSV', 'aria-label': 'Export Natural Account Category Summary as CSV', onclick: () => downloadCsv(`ni-mit-it-category-summary-${v.today}.csv`, CSV_HEADERS, csvRows(visible())) }, icon('download', 14)),
-        el('button', { type: 'button', class: 'tool details-btn', title: 'View details', onclick: () => ctx.openReport(detailsSpec(ctx, { title: 'Natural Account Category Summary', path: GROUP_PATH, ...accountEvidence(ctx),
-          formula: 'Per row: Actuals = Σ CAD equivalent (ledger sign) of posted lines on its natural accounts; Hard Commitments = unbilled amount of approved, open POs on them; Total Forecast = Actuals + Hard Commitments; Budget Available = Budget − Total Forecast; Budget Available % = Budget Available ÷ Budget; Remaining (variance) = Budget − Actuals; Utilization = Actuals ÷ Budget. Budget-based columns are N/A while the budget source is unreadable.', explain: [budgetCheckText(v)] })) }, icon('info', 14), el('span', { text: 'Details' })))),
+        el('button', { type: 'button', class: 'tool', title: 'Export this table as CSV', 'aria-label': 'Export Natural Account Financial Summary as CSV', onclick: () => downloadCsv(`ni-mit-it-category-summary-${v.today}.csv`, CSV_HEADERS, csvRows(visible())) }, icon('download', 14), el('span', { class: 'tool-label', text: 'Export' })),
+        el('button', { type: 'button', class: 'tool details-btn', title: 'View details', onclick: () => ctx.openReport(detailsSpec(ctx, { title: 'Natural Account Financial Summary', path: GROUP_PATH, ...accountEvidence(ctx),
+          formula: 'Per row: Actuals = Σ CAD equivalent (ledger sign) of posted lines on its natural accounts; Hard Commitments = unbilled amount of approved, open POs on them; Total Forecast = Actuals + Hard Commitments; Budget Available = Budget − Total Forecast; Budget Available % = Budget Available ÷ Budget; Remaining (variance) = Budget − Actuals; Utilization = Actuals ÷ Budget. Budget-based columns are N/A while the budget source is unreadable.', explain: [budgetCheckText(v)] })) }, icon('info', 14), el('span', { text: 'View details' })))),
     el('div', { class: 'sum-tools' }, search, status), body);
 }
 /**
@@ -678,7 +680,7 @@ export function renderOverview(root, ctx) {
 const commitCell = (cm, st) => { const d = commitmentDisplay(cm, cad, st); return { text: d.text, value: d.value, title: d.status.text }; };
 /** A budget measure as a table cell: the number, or Loading… / N/A with the reason (never zero for a missing budget). */
 const measure = (x, fmt = cad) => (typeof x === 'number' ? { text: fmt(x), value: x } : { text: x?.loading ? 'Loading…' : NA_LABEL, value: null, title: isNA(x) ? x.reason : '' });
-const PAY_COLORS = { paid: '#257de0', unpaid: '#A4343A', other: '#6a4ce2', commitments: '#f2a600', available: '#00b894', unknown: '#8a9bab' };
+const PAY_COLORS = { paid: '#257de0', unpaid: '#9D2130', other: '#6a4ce2', commitments: '#f2a600', available: '#00b894', unknown: '#8a9bab' };
 const PAY_START = {
   paid: { pay: 'invoices', key: 'paid', label: 'Paid / Settled' },
   unpaid: { pay: 'invoices', key: 'outstanding', label: 'Unpaid balance' },
@@ -1634,4 +1636,35 @@ export function renderScope(root, ctx) {
     discoveryPanel(ctx));
 }
 
-export const RENDERERS = { scope: renderScope, overview: renderOverview, budget: renderBudget, transactions: renderTransactions, vendors: renderVendors, analytics: renderAnalytics, trends: renderTrends, alerts: renderAlerts, health: renderHealth };
+// ---------- Reports & Export ----------
+/** The exports and detailed reports that exist elsewhere in the dashboard, gathered on one page (nothing new is computed). */
+export function renderReports(root, ctx) {
+  const v = ctx.view;
+  const tile = (action, title, text, ic, button) => el('article', { class: 'card report-tile', 'data-export': action },
+    el('div', { class: 'report-tile-head' }, el('span', { class: 'kpi-icon' }, icon(ic, 18)), el('h3', { text: title })),
+    el('p', { class: 'muted', text }),
+    el('button', { type: 'button', class: 'btn', text: button, onclick: () => ctx.exportAction(action) }));
+  const kpis = primaryKpis(ctx);
+  const go = (route, label, text) => el('li', {}, el('a', { href: '#' + route, class: 'link-btn', text: label }), el('span', { class: 'muted', text: ' · ' + text }));
+  root.replaceChildren(
+    el('section', { class: 'card panel wide', id: 'panel-exports', 'aria-labelledby': 'exports-title' },
+      el('div', { class: 'panel-head' }, el('div', { class: 'panel-titles' }, el('h3', { class: 'panel-title', id: 'exports-title' }, icon('download', 16), el('span', { text: 'Exports' })),
+        el('p', { class: 'panel-sub', text: `${periodText(v)} · current scope and filters · CSV opens in Excel; amounts are the middleware CAD equivalent (ledger sign)` }))),
+      el('div', { class: 'report-tiles' },
+        tile('ledger', 'Transaction ledger', `${num(v.inPeriod.length)} GL line(s) in the period, with vendor, natural account, currency and inclusion in actuals.`, 'list', 'Download CSV'),
+        tile('kpis', 'KPI summary with formulas', 'The budget report KPIs with their value or N/A reason and the formula of each.', 'gauge', 'Download CSV'),
+        tile('alerts', 'Alerts & exceptions', `${num(v.alerts.length)} exception(s) with severity, detail and record count.`, 'alert', 'Download CSV'),
+        tile('print', 'Printable view', 'Print the current module or save it as PDF (navigation and controls are left out).', 'print', 'Print or save as PDF')),
+      el('p', { class: 'caption', text: 'Every chart panel also exports its own table (Export), opens fullscreen and has View details.' })),
+    el('section', { class: 'card panel wide', id: 'panel-detail-reports', 'aria-labelledby': 'detail-reports-title' },
+      el('div', { class: 'panel-head' }, el('div', { class: 'panel-titles' }, el('h3', { class: 'panel-title', id: 'detail-reports-title' }, icon('file', 16), el('span', { text: 'Detailed reports' })),
+        el('p', { class: 'panel-sub', text: 'Each report traces its figure to natural accounts, vendors and source transactions, with its formula, coverage and data state' }))),
+      el('ul', { class: 'report-links' },
+        ...kpis.map(k => el('li', {}, el('button', { type: 'button', class: 'link-btn', text: `${k.label} report`, onclick: () => ctx.openReport(primarySpec(ctx, k)) }), ' ', k.status ? chip(k.status.tone, k.status.label) : null)),
+        go('overview', 'Natural Account Financial Summary', 'Executive Overview, every group and natural account with the six measures'),
+        go('alerts', 'Alerts & Exceptions', 'every exception with its evidence report'),
+        go('transactions', 'Transaction Explorer', 'search, filter and export every loaded GL line'),
+        go('health', 'Data Health & Reconciliation', 'sources, coverage, reconciliation and data states'))));
+}
+
+export const RENDERERS = { reports: renderReports, scope: renderScope, overview: renderOverview, budget: renderBudget, transactions: renderTransactions, vendors: renderVendors, analytics: renderAnalytics, trends: renderTrends, alerts: renderAlerts, health: renderHealth };

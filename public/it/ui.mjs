@@ -77,7 +77,12 @@ const ICONS = {
   expand: 'M4 9V4h5M20 9V4h-5M4 15v5h5M20 15v5h-5', info: 'M12 8h.01M11 12h1v5h1M12 3a9 9 0 1 0 0 18 9 9 0 0 0 0-18z',
   refresh: 'M20 11a8 8 0 1 0-2.3 5.7M20 4v7h-7', bookmark: 'M6 3h12v18l-6-4-6 4z', user: 'M12 12a4 4 0 1 0 0-8 4 4 0 0 0 0 8zM4 21a8 8 0 0 1 16 0',
   paid: 'M12 3a9 9 0 1 0 0 18 9 9 0 0 0 0-18zM8 12l3 3 5-6', clock: 'M12 3a9 9 0 1 0 0 18 9 9 0 0 0 0-18zM12 7v5l3 2', process: 'M4 12a8 8 0 0 1 14-5.3M20 12a8 8 0 0 1-14 5.3M18 3v4h-4M6 21v-4h4',
-  close: 'M6 6l12 12M18 6L6 18', search: 'M11 4a7 7 0 1 0 0 14 7 7 0 0 0 0-14zM21 21l-5-5', filter: 'M3 5h18l-7 8v6l-4 2v-8z'
+  close: 'M6 6l12 12M18 6L6 18', search: 'M11 4a7 7 0 1 0 0 14 7 7 0 0 0 0-14zM21 21l-5-5', filter: 'M3 5h18l-7 8v6l-4 2v-8z',
+  // KPI cards: wallet (budget), receipt (actuals), clipboard (commitments), piggy bank (available), percent.
+  wallet: 'M3 7h15a3 3 0 0 1 3 3v7a3 3 0 0 1-3 3H3zM3 7l12-4v4M17 13h.01', receipt: 'M5 3h14v18l-3-2-2 2-2-2-2 2-2-2-3 2zM9 8h6M9 12h6M9 16h4',
+  clipboard: 'M9 4h6v3H9zM7 5H5v16h14V5h-2M9 12l2 2 4-4', piggy: 'M5 11a7 6 0 0 1 13-2h2v4h-2a7 6 0 0 1-3 4v3h-3v-2H9v2H6v-4a6 6 0 0 1-1-5zM15 10h.01',
+  percent: 'M19 5L5 19M7 6a1.5 1.5 0 1 0 0 3 1.5 1.5 0 0 0 0-3zM17 15a1.5 1.5 0 1 0 0 3 1.5 1.5 0 0 0 0-3z', file: 'M14 3H6v18h12V7zM14 3v4h4M9 13h6M9 17h6',
+  print: 'M6 9V3h12v6M6 18H4v-7h16v7h-2M8 14h8v7H8z'
 };
 export function icon(name, size = 16) {
   const s = svg('svg', { viewBox: '0 0 24 24', width: size, height: size, 'aria-hidden': 'true', class: 'icon', fill: 'none', stroke: 'currentColor', 'stroke-width': 2, 'stroke-linecap': 'round', 'stroke-linejoin': 'round' });
@@ -169,13 +174,13 @@ export function panel(ctx, spec) {
     toolbar.append(el('button', { type: 'button', class: 'tool', title: 'Export this analysis as CSV', 'aria-label': 'Export ' + spec.title + ' as CSV', onclick: () => {
       const t = spec.table(ctx);
       downloadCsv(`ni-mit-it-${spec.id}-${ctx.view.today}.csv`, t.headers, t.rows);
-    } }, icon('download', 14)));
+    } }, icon('download', 14), el('span', { class: 'tool-label', text: 'Export' })));
   }
   toolbar.append(el('button', { type: 'button', class: 'tool', title: 'Fullscreen', 'aria-label': 'Show ' + spec.title + ' fullscreen', onclick: () => {
     if (document.fullscreenElement) document.exitFullscreen(); else section.requestFullscreen?.().then(draw).catch(() => {});
-  } }, icon('expand', 14)));
+  } }, icon('expand', 14), el('span', { class: 'tool-label', text: 'Fullscreen' })));
   if (spec.details) {
-    toolbar.append(el('button', { type: 'button', class: 'tool details-btn', title: 'View details', onclick: () => ctx.openDetails(spec.details(ctx)) }, icon('info', 14), el('span', { text: 'Details' })));
+    toolbar.append(el('button', { type: 'button', class: 'tool details-btn', title: 'View details', onclick: () => ctx.openDetails(spec.details(ctx)) }, icon('info', 14), el('span', { text: 'View details' })));
   }
   section.addEventListener('fullscreenchange', () => requestAnimationFrame(draw));
   section.append(
@@ -191,29 +196,39 @@ export function panel(ctx, spec) {
 }
 
 // ---------- KPI card ----------
+/**
+ * One executive KPI: icon, label and data state on top, the value (compact, with the exact amount beneath), the
+ * comparison where real comparison data exists, the note, and How calculated / View details. While loading, the
+ * value area is a skeleton with the text “Loading…”; unavailable shows N/A with its reason. Never a zero stand-in.
+ */
 export function kpiCard(kpi, { spark, onDetails } = {}) {
   const st = kpi.status ?? null;
   const loading = Boolean(kpi.value?.loading);
-  const value = loading ? el('div', { class: 'kpi-value kpi-loading', text: 'Loading…', title: kpi.value.reason })
+  const value = loading ? el('div', { class: 'kpi-value kpi-loading', title: kpi.value.reason }, el('span', { class: 'skeleton-text', text: 'Loading…' }))
     : isNA(kpi.value) ? naBlock(kpi.value, true)
       : kpi.format === 'pct' ? el('div', { class: 'kpi-value', text: pct(kpi.value, 1) })
         : el('div', { class: 'kpi-value', text: cad(kpi.value, true), title: cad(kpi.value) });
   // The exact value is always visible beneath the compact one, so a reader can reconcile it to the report.
   const exact = typeof kpi.value === 'number' && kpi.format !== 'pct' ? el('div', { class: 'kpi-exact', text: cad(kpi.value) }) : null;
+  // A trend only where there is real comparison data (e.g. the same period one year earlier); spend up is shown in
+  // red, down in green, always with the arrow and the label (never colour alone).
   const change = typeof kpi.change === 'number'
-    ? el('div', { class: 'kpi-change ' + (kpi.change >= 0 ? 'up' : 'down') }, el('strong', { text: signedPct(kpi.change) }), el('span', { text: ' ' + kpi.changeLabel }))
+    ? el('div', { class: 'kpi-change ' + (kpi.change >= 0 ? 'up' : 'down') }, el('strong', { class: 'trend-pill', text: signedPct(kpi.change) }), el('span', { text: ' ' + kpi.changeLabel }))
     : kpi.changeLabel ? el('div', { class: 'kpi-change muted', text: kpi.changeLabel }) : null;
   const secondary = kpi.secondary ? el('div', { class: 'kpi-secondary' }, el('span', { text: kpi.secondary.label + ': ' }),
     el('strong', { text: typeof kpi.secondary.value === 'number' ? cad(kpi.secondary.value, true) : kpi.secondary.text ?? NA_LABEL, title: typeof kpi.secondary.value === 'number' ? cad(kpi.secondary.value) : '' })) : null;
-  const status = st ? el('div', { class: 'kpi-status', title: st.text }, chip(st.tone, st.label), el('span', { text: st.text })) : null;
-  return el('article', { class: 'card kpi' + (isNA(kpi.value) && !loading ? ' is-na' : '') + (loading ? ' is-loading' : '') + (kpi.partial ? ' is-partial' : '') + (st ? ' state-' + st.state : ''), 'data-kpi': kpi.id ?? null },
+  const status = st ? el('div', { class: 'kpi-status', title: st.text }, chip(st.tone, st.label), el('span', { class: 'kpi-status-text', text: st.text })) : null;
+  const formula = el('p', { class: 'kpi-formula-text', hidden: true, text: kpi.formula ?? '' });
+  const how = el('button', { type: 'button', class: 'kpi-formula', 'aria-expanded': 'false', title: kpi.formula ?? '', text: 'How calculated' });
+  how.addEventListener('click', () => { const open = formula.hidden; formula.hidden = !open; how.setAttribute('aria-expanded', String(open)); });
+  return el('article', { class: 'card kpi' + (isNA(kpi.value) && !loading ? ' is-na' : '') + (loading ? ' is-loading' : '') + (kpi.partial ? ' is-partial' : '') + (st ? ' state-' + st.state : ''), 'data-kpi': kpi.id ?? null, 'aria-busy': loading ? 'true' : null },
     el('div', { class: 'kpi-head' }, el('span', { class: 'kpi-icon' }, icon(kpi.icon, 18)), el('span', { class: 'kpi-label', text: kpi.label })),
     value, exact, secondary, change, status,
     kpi.note ? el('div', { class: 'kpi-note', text: kpi.note }) : isNA(kpi.value) && !loading ? el('div', { class: 'kpi-note', text: kpi.value.reason }) : null,
     spark ?? null,
-    el('div', { class: 'kpi-foot' },
-      el('span', { class: 'kpi-formula', title: kpi.formula, text: 'How calculated' }),
-      el('button', { type: 'button', class: 'link-btn', text: 'View details', onclick: onDetails })));
+    formula,
+    el('div', { class: 'kpi-foot' }, how,
+      el('button', { type: 'button', class: 'link-btn', text: 'View details →', 'aria-label': 'View details: ' + kpi.label, onclick: onDetails })));
 }
 
 export function meter(fraction, label) {

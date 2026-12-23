@@ -16,6 +16,8 @@ import { applyPayments, documentsNeeded, paymentPosition, reconcileYear } from '
 import { diagnoseMissingCad, diagnosisMemory } from './evidence.mjs';
 import { indexTransactions, readableLines, recordLabel } from './drill.mjs';
 import { closeReport, isReportOpen, openReport } from './report.mjs';
+import { ROUTES, SUBVIEWS } from './nav.mjs';
+import { HttpError, createRequester, isAbort } from './requests.mjs';
 import { dateTime, downloadCsv, el, hideTip, icon, num } from './ui.mjs';
 
 const $ = id => document.getElementById(id);
@@ -33,17 +35,9 @@ const SCOPE_KEY = 'ni-mit-it-scope'; // the chosen NetSuite parent and the ids u
 const DISCOVERY_KEY = 'ni-mit-it-discovery';
 const chunked = (list, n) => Array.from({ length: Math.ceil(list.length / n) }, (_, i) => list.slice(i * n, i * n + n));
 const monthShift = (month, k) => { const [y, m] = month.split('-').map(Number); const d = new Date(Date.UTC(y, m - 1 + k, 1)); return d.toISOString().slice(0, 7); };
-// Five sidebar sections; each holds one or more views (URL hash = view, so earlier links and saved views still open).
-const SECTIONS = [
-  { id: 'overview', views: [['overview', 'Executive Overview']] },
-  { id: 'budget', views: [['budget', 'Budget & Payments'], ['trends', 'Trends & Forecast']] },
-  { id: 'transactions', views: [['transactions', 'Transaction Explorer']] },
-  { id: 'vendors', views: [['vendors', 'Vendor Analysis'], ['analytics', 'Spend Analysis']] },
-  { id: 'health', views: [['health', 'Data Health'], ['alerts', 'Alerts & Exceptions']] }
-];
-const TABS = SECTIONS.flatMap(sec => sec.views.map(([id]) => id));
-const TAB_LABEL = Object.fromEntries(SECTIONS.flatMap(sec => sec.views));
-const sectionOf = tab => SECTIONS.find(sec => sec.views.some(([id]) => id === tab));
+const TABS = [...new Set(Object.values(ROUTES).map(r => r.tab))];
+const TAB_LABEL = Object.fromEntries(Object.entries(ROUTES).filter(([id, r]) => id === r.tab).map(([id, r]) => [id, r.label]));
+const NAV_KEY = 'ni-mit-it-nav'; // sidebar collapsed or expanded: a display setting, never data
 const VIEWS_KEY = 'ni-mit-it-saved-views'; // filters and tab only, never records
 
 const blankFilters = () => ({ subsidiary: '', currency: '', category: '', account: '', project: '', region: '', source: '', search: '' });
@@ -54,12 +48,15 @@ const state = {
   // Years: the listing per year basis (startMonth → result), its error, and each year's line count (`${startMonth}|${fy}`).
   periods: null, periodsByBasis: new Map(), periodsError: null, periodsBusy: false, yearCounts: new Map(),
   directory: emptyDirectory(), discovery: { busy: false, month: null, incomplete: [], error: null }, coverage: null,
-  fy: currentFy(), period: 'ytd', filters: blankFilters(), tab: 'overview',
+  fy: currentFy(), period: 'ytd', filters: blankFilters(), tab: 'overview', route: 'overview',
   rows: [], priorRows: [], poRows: [], vendors: new Map(),
   // Settlement and commitment fields per document (open bills, open POs, and on request), and their load progress.
   documents: new Map(), docPending: new Map(), docRetries: new Map(), docLoad: { requested: 0, loaded: 0, failed: 0, retried: 0, busy: 0 },
   chunks: { current: [], prior: [] }, po: null, pendingIds: new Set(), vendorLoad: { requested: 0, resolved: 0, done: false },
-  requests: 0, retries: 0, failures: 0, firstFetchedAt: null, lastFetchedAt: null,
+  requests: 0, retries: 0, failures: 0, firstFetchedAt: null, lastFetchedAt: null, serverCacheHits: 0, dedupedRequests: 0, cancelled: 0,
+  // The current load's cancel switch (a new year, basis or scope abandons the previous load's requests), and whether
+  // it was started by Refresh (its requests then bypass the server's memory cache).
+  loadAbort: null, refreshLoad: false,
   // When the load started and when the executive KPIs' sources (current year, POs, their headers and documents) were in.
   loadStartedAt: null, kpiReadyAt: null, docAttempts: new Map(),
   // Diagnosis of lines without a CAD equivalent: the other lines of the same transactions (counts only), on request.
@@ -85,32 +82,19 @@ let view = null;
 let layoutFns = [];
 
 // ---------- requests ----------
-class HttpError extends Error { constructor(message, status, body = {}) { super(message); this.status = status; this.body = body; } }
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
-async function getJson(path, params = {}) {
-  const url = path + (Object.keys(params).length ? '?' + new URLSearchParams(params) : '');
-  for (let attempt = 0; ; attempt++) {
-    let status = 0;
-    try {
-      const response = await fetch(url, { method: 'GET', headers: { Authorization: 'Bearer ' + state.token, Accept: 'application/json' }, cache: 'no-store' });
-      status = response.status;
-      const body = await response.json().catch(() => ({}));
-      if (response.ok) return body;
-      if (![502, 503, 504].includes(status) || attempt >= RETRIES) {
-        throw new HttpError(status === 401 ? 'The access token was not accepted.' : (body.error || `Request failed (HTTP ${status}).`), status, body);
-      }
-    } catch (error) {
-      if (error instanceof HttpError) throw error;
-      if (attempt >= RETRIES) throw new HttpError('The dashboard server could not be reached.', 0);
-    }
-    state.retries += 1;
-    await sleep(1500 * (attempt + 1));
-  }
-}
+const api = createRequester({
+  token: () => state.token, retries: RETRIES,
+  onRetry: () => { state.retries += 1; }, onShared: () => { state.dedupedRequests += 1; }, onCacheHit: () => { state.serverCacheHits += 1; }
+});
+/** Read-only GET to this server; requests with a signal belong to the current load (cancelled with it). */
+const getJson = (path, params = {}, { signal = null } = {}) => api.get(path, params, { signal, group: String(state.generation) });
 function noteRequest(source) {
   state.requests += 1;
-  state.firstFetchedAt ??= source?.fetchedAt ?? new Date().toISOString();
-  state.lastFetchedAt = source?.fetchedAt ?? new Date().toISOString();
+  // Earliest and latest reading time of the figures shown (an answer reused by the server keeps its own time).
+  const at = source?.fetchedAt ?? new Date().toISOString();
+  if (!state.firstFetchedAt || at < state.firstFetchedAt) state.firstFetchedAt = at;
+  if (!state.lastFetchedAt || at > state.lastFetchedAt) state.lastFetchedAt = at;
 }
 
 // ---------- source discovery (fiscal years and natural accounts; counts and metadata only) ----------
@@ -196,6 +180,8 @@ async function discoverAccounts(months, { refresh = false } = {}) {
   } finally {
     state.discovery.busy = false;
     state.discovery.month = null;
+    // Discovery done: the status line returns to the outcome of the last load (it never stays on “Discovering…”).
+    if (!state.loading && state.loadStatus) setStatus(state.loadStatus.text, state.loadStatus.warn);
     renderDiscovery();
   }
 }
@@ -345,7 +331,7 @@ function resetData() {
   state.rows = []; state.priorRows = []; state.poRows = [];
   state.vendors = new Map(); state.pendingIds = new Set(); state.vendorLoad = { requested: 0, resolved: 0, done: false };
   state.documents = new Map(); state.docPending = new Map(); state.docRetries = new Map(); state.docLoad = { requested: 0, loaded: 0, failed: 0, retried: 0, busy: 0 };
-  state.requests = 0; state.retries = 0; state.failures = 0; state.firstFetchedAt = null; state.lastFetchedAt = null;
+  state.requests = 0; state.retries = 0; state.failures = 0; state.firstFetchedAt = null; state.lastFetchedAt = null; state.serverCacheHits = 0; state.dedupedRequests = 0;
   state.loadStartedAt = Date.now(); state.kpiReadyAt = null; state.priorStarted = false; state.docAttempts = new Map(); state.cadDiagnosis = null;
   state.explorer.page = 0;
   transactionCache.clear();
@@ -360,11 +346,14 @@ function resetData() {
     state.cachedChains += 1;
   }
 }
-// Newest months of the selected year first, then open purchase orders, then the prior year for comparison.
-const chainOrder = () => [...state.chunks.current, state.po, ...(state.poExtra ?? []), ...state.chunks.prior].filter(Boolean);
-// What the executive KPIs need: the selected year's lines and the purchase-order lines (with their headers and the
+// The newest month's first chain (so Actuals shows a first figure at once) beside the open purchase orders (their
+// documents are the slowest part of the KPIs and start as soon as the PO lines are in), then the rest of the selected
+// year, newest first, then the prior year for comparison.
+const poChains = () => [state.po, ...(state.poExtra ?? [])].filter(Boolean);
+// What the executive KPIs need: the purchase-order lines and the selected year's lines (with their headers and the
 // open POs' documents). The prior year is for comparisons and is read after them.
-const kpiChains = () => [...state.chunks.current, state.po, ...(state.poExtra ?? [])].filter(Boolean);
+const kpiChains = () => [...state.chunks.current.slice(0, 1), ...poChains(), ...state.chunks.current.slice(1)];
+const chainOrder = () => [...kpiChains(), ...state.chunks.prior];
 /** True once the KPI sources are in: every KPI chain done, no header pending and no open-PO document outstanding. */
 function kpiSourcesIn() {
   if (kpiChains().some(c => !c.done)) return false;
@@ -393,13 +382,16 @@ function takeIds() {
   return ids;
 }
 
+// Requests of the current load: cancellable, and after Refresh never answered from the server's memory cache.
+const loadOpts = () => ({ signal: state.loadAbort?.signal ?? null });
+const fresh = params => (state.refreshLoad ? { ...params, refresh: '1' } : params);
 async function pageJob(c) {
   c.busy = true;
   try {
     const params = { limit: PAGE_SIZE, accountId: c.accountId, fromDate: c.from, toDate: c.to };
     if (c.recordType) params.recordType = c.recordType;
     if (c.cursor) params.cursor = c.cursor;
-    const page = await getJson('/api/lines', params);
+    const page = await getJson('/api/lines', fresh(params), loadOpts());
     if (!Array.isArray(page.rows)) throw new HttpError('Invalid response: no financial rows returned.', 502);
     page.rows = readableLines(page.rows);
     return page;
@@ -407,7 +399,7 @@ async function pageJob(c) {
 }
 
 async function vendorJob(ids) {
-  const result = await getJson('/api/transactions', { transactionId: ids.join(',') });
+  const result = await getJson('/api/transactions', fresh({ transactionId: ids.join(',') }), loadOpts());
   noteRequest(result.source);
   const byId = new Map((result.rows ?? []).map(h => [String(h.transactionId), h]));
   for (const id of ids) {
@@ -422,12 +414,12 @@ async function vendorJob(ids) {
 // Settlement fields: approved open POs first (the hard commitments behind the executive KPIs), then open posted bills
 // of the selected year, then those of the prior year; 10 documents per request.
 const DOC_BATCH = 10;
-function documentIds() {
+function documentIds({ poOnly = false } = {}) {
   const poIds = new Set(state.poRows.map(r => String(r.transactionId)));
   const current = new Set(state.rows.map(r => String(r.transactionId)));
   const rank = id => (poIds.has(id) ? 0 : current.has(id) ? 1 : 2) * 10 + (state.docRetries.get(id) ?? 0);
-  return documentsNeeded({ rows: state.rows, priorRows: state.priorRows, poRows: state.poRows, headers: state.vendors, documents: state.documents })
-    .filter(id => !state.docPending.has(id))
+  return documentsNeeded({ rows: poOnly ? [] : state.rows, priorRows: poOnly ? [] : state.priorRows, poRows: state.poRows, headers: state.vendors, documents: state.documents })
+    .filter(id => !state.docPending.has(id) && (!poOnly || poIds.has(id)))
     .sort((a, b) => rank(a) - rank(b));
 }
 const DOC_RETRIES = 1; // the server already retried each document three times with backoff
@@ -442,7 +434,7 @@ async function runDocumentJob(ids) {
   state.docLoad.busy += 1;
   state.docLoad.requested += ids.length;
   try {
-    const result = await getJson('/api/documents', { transactionId: ids.join(',') });
+    const result = await getJson('/api/documents', fresh({ transactionId: ids.join(',') }), loadOpts());
     noteRequest(result.source);
     if (docs !== state.documents) return;
     const byId = new Map((result.rows ?? []).map(d => [String(d.transactionId), d]));
@@ -460,7 +452,7 @@ async function runDocumentJob(ids) {
     }
   } catch (error) {
     // A settlement failure never stops the ledger load: the documents are marked unavailable, with the reason.
-    if (docs !== state.documents) return;
+    if (docs !== state.documents || isAbort(error)) return;
     for (const id of ids) { state.documents.set(id, { transactionId: id, error: error.message }); state.docLoad.failed += 1; }
   } finally {
     if (docs === state.documents) {
@@ -486,6 +478,15 @@ async function loadDocuments(ids, onProgress = () => {}) {
 
 async function load({ resume }) {
   if (!state.connected) return;
+  if (!resume || !state.loadAbort) {
+    // A new load abandons the previous one: its requests still on their way are cancelled (and so are the server's
+    // middleware requests for them), instead of being answered and thrown away.
+    if (state.loadAbort && state.loading) state.cancelled += api.pending(String(state.generation));
+    state.loadAbort?.abort();
+    state.loadAbort = new AbortController();
+    state.refreshLoad = state.pendingRefresh === true;
+    state.pendingRefresh = false;
+  }
   if (!resume) { resetData(); void loadBudget(); }
   const generation = ++state.generation;
   const cap = loadedLines() + MAX_LINES;
@@ -498,11 +499,14 @@ async function load({ resume }) {
   for (const [id, header] of state.vendors) if (header === null) { state.vendors.delete(id); state.pendingIds.add(id); }
   updateProgress();
 
-  // Order: the KPI chains; then their headers and the open POs' documents (hard commitments); then the prior year for
-  // comparisons; then any remaining headers and bill documents. The KPIs therefore never wait for the prior year.
+  // Order: the newest month beside the purchase-order lines, then the rest of the selected year; as soon as the PO
+  // lines are in, the open POs' documents (hard commitments) are read beside the month pages, one batch at a time;
+  // then the KPI headers; then the prior year for comparisons; then any remaining headers and bill documents. The KPIs
+  // never wait for the prior year. As before, at most two requests (pages, headers or a document batch) are in flight.
   const nextJob = () => {
     if (state.pendingIds.size >= 100) return { type: 'vendors', ids: takeIds() };
     const room = loadedLines() < cap;
+    if (!state.docLoad.busy && poChains().every(c => c.done)) { const ids = documentIds({ poOnly: true }).slice(0, DOC_BATCH); if (ids.length) return { type: 'documents', ids }; }
     const k = room ? kpiChains().find(x => !x.done && !x.busy) : null;
     if (k) return { type: 'page', chain: k };
     const kpiBusy = kpiChains().some(x => x.busy);
@@ -539,7 +543,7 @@ async function load({ resume }) {
           if (c.done && closedChain(c)) lineCache.set(chainKey(c), { rows: c.rows, total: c.total });
         }
       } catch (error) {
-        if (generation !== state.generation) return;
+        if (generation !== state.generation || isAbort(error)) return;
         state.failures += 1;
         state.error = error;
         if (job.type === 'vendors') for (const id of job.ids) if (state.vendors.get(id) === null) { state.vendors.delete(id); state.pendingIds.add(id); }
@@ -562,9 +566,9 @@ async function load({ resume }) {
   $('more').hidden = !incomplete;
   updateProgress();
   render();
-  if (state.error) setStatus(state.error.message + (loadedLines() ? ' Lines already loaded are shown; “Load more” retries the rest.' : ''), true);
-  else if (incomplete) setStatus(`Loaded ${num(loadedLines())} lines (up to ${num(MAX_LINES)} per load). Figures are partial: use “Load more”.`, true);
-  else setStatus(`Live middleware data loaded: ${num(state.rows.length)} lines on the ${num(itAccountIds().length)} natural accounts in scope for ${fyLabel(state.fy)}, ${num(state.priorRows.length)} for the prior year, ${num(state.poRows.length)} purchase-order lines and settlement fields of ${num(state.docLoad.loaded)} open documents${state.docLoad.failed ? ` (${num(state.docLoad.failed)} unavailable)` : ''}${state.cachedChains ? `; ${num(state.cachedChains)} closed month chain(s) reused from this session, not read again` : ''}${kpiTiming()}.`);
+  if (state.error) setLoadStatus(state.error.message + (loadedLines() ? ' Lines already loaded are shown; “Load more” retries the rest.' : ''), true);
+  else if (incomplete) setLoadStatus(`Loaded ${num(loadedLines())} lines (up to ${num(MAX_LINES)} per load). Figures are partial: use “Load more”.`, true);
+  else setLoadStatus(`Live middleware data loaded: ${num(state.rows.length)} lines on the ${num(itAccountIds().length)} natural accounts in scope for ${fyLabel(state.fy)}, ${num(state.priorRows.length)} for the prior year, ${num(state.poRows.length)} purchase-order lines and settlement fields of ${num(state.docLoad.loaded)} open documents${state.docLoad.failed ? ` (${num(state.docLoad.failed)} unavailable)` : ''}${state.cachedChains ? `; ${num(state.cachedChains)} closed month chain(s) reused from this session, not read again` : ''}${kpiTiming()}.`);
   // Documents that still failed (e.g. HTTP 502 after the server's retries) are asked once more, one at a time, after a pause.
   if (!state.error && [...state.documents.values()].some(d => d.error)) void retryFailedDocuments({ auto: true, generation });
 }
@@ -601,20 +605,30 @@ function updateProgress() {
   renderSource();
 }
 function renderSource() {
+  const reuse = [state.serverCacheHits ? `${num(state.serverCacheHits)} answered from the server's few-minute memory copy, read at the time shown; Refresh reads again` : null,
+    state.dedupedRequests ? `${num(state.dedupedRequests)} duplicate request(s) shared` : null, state.cancelled ? `${num(state.cancelled)} request(s) of an abandoned load cancelled` : null].filter(Boolean);
   $('source').textContent = state.requests
-    ? `Source: ${num(state.requests)} read-only GET requests via this server (${num(state.retries)} retried) · last response ${dateTime(state.lastFetchedAt)} · financial records held in this browser tab only (the browser keeps only natural-account discovery: account names and line counts per month).`
+    ? `Source: ${num(state.requests)} read-only GET requests via this server (${num(state.retries)} retried${reuse.length ? '; ' + reuse.join('; ') : ''}) · earliest response ${dateTime(state.firstFetchedAt)} · last response ${dateTime(state.lastFetchedAt)} · financial records held in this browser tab only (the browser keeps only natural-account discovery: account names and line counts per month).`
     : '';
 }
 function setStatus(text, warn = false) {
   $('status').textContent = text;
   $('status').classList.toggle('warn', warn);
 }
+/** The outcome of the last load, shown again once background account discovery has finished. */
+function setLoadStatus(text, warn = false) {
+  state.loadStatus = { text, warn };
+  setStatus(text, warn);
+}
 
 // ---------- rendering ----------
 let renderTimer = null, lastRender = 0;
+// While the KPI sources load, the page redraws at most every 0.9 s; once they are in (only the prior-year comparison
+// and remaining documents are loading), every 2.5 s, so redrawing does not hold up the browser.
 function scheduleRender() {
   if (renderTimer) return;
-  renderTimer = setTimeout(() => { renderTimer = null; lastRender = performance.now(); render(); }, Math.max(0, 900 - (performance.now() - lastRender)));
+  const every = state.loading && state.kpiReadyAt ? 2500 : 900;
+  renderTimer = setTimeout(() => { renderTimer = null; lastRender = performance.now(); render(); }, Math.max(0, every - (performance.now() - lastRender)));
 }
 
 /** All GL lines of one transaction (every account, paged) and its header. Cached for the session. */
@@ -691,7 +705,7 @@ const ctx = {
   state,
   panelModes: state.panelModes,
   onLayout: fn => layoutFns.push(fn),
-  openReport: spec => openReport(ctx, { module: TAB_LABEL[state.tab], ...spec }),
+  openReport: spec => openReport(ctx, { module: ROUTES[state.route]?.label ?? TAB_LABEL[state.tab], ...spec }),
   openDetails: spec => ctx.openReport(spec),
   openTransaction: row => ctx.openReport({ kind: 'transaction', transactionId: String(row.transactionId), label: `${row.tranId ?? 'Transaction'} · ${recordLabel(row.recordType)}` }),
   fetchTransaction,
@@ -761,7 +775,9 @@ const ctx = {
     onProgress(years.length, years.length, null);
   },
   selectYear: fy => { if (fy === state.fy) return; state.fy = fy; state.period = 'ytd'; fillFy(); void load({ resume: false }); void discoverRemaining(); render(); },
-  exportLedger: rows => downloadCsv(`ni-mit-it-ledger-${TODAY}.csv`, LEDGER_HEADERS, rows.map(ledgerCsvRow))
+  exportLedger: rows => downloadCsv(`ni-mit-it-ledger-${TODAY}.csv`, LEDGER_HEADERS, rows.map(ledgerCsvRow)),
+  exportAction: action => runExport(action),
+  routeLabel: id => ROUTES[id]?.label ?? id
 };
 
 const viewInput = ({ filters = state.filters, period = state.period } = {}) => ({
@@ -928,20 +944,56 @@ function setBasis(key, { fy = null } = {}) {
   render();
 }
 
-// ---------- tabs ----------
+// ---------- navigation ----------
 function setTabFromHash() {
-  const tab = location.hash.slice(1);
-  state.tab = TABS.includes(tab) ? tab : 'overview';
+  const id = location.hash.slice(1);
+  state.route = ROUTES[id] ? id : 'overview';
+  const route = ROUTES[state.route];
+  const changedTab = state.tab !== route.tab;
+  state.tab = route.tab;
   for (const t of TABS) $('tab-' + t).hidden = t !== state.tab;
-  const current = sectionOf(state.tab);
-  for (const link of document.querySelectorAll('.side-nav [data-section]')) {
-    if (link.dataset.section === current.id) link.setAttribute('aria-current', 'page'); else link.removeAttribute('aria-current');
+  const navId = route.nav ?? state.route;
+  for (const link of document.querySelectorAll('.side-nav [data-route]')) {
+    if (link.dataset.route === navId) link.setAttribute('aria-current', 'page'); else link.removeAttribute('aria-current');
   }
-  // Views of the section, as tabs under the header (hidden when the section has one view).
-  $('subnav').replaceChildren(...(current.views.length > 1 ? current.views.map(([id, label]) => el('a', { href: '#' + id, 'data-tab': id, 'aria-current': id === state.tab ? 'page' : null, text: label })) : []));
+  $('page-title').textContent = route.label;
+  $('page-sub').textContent = route.sub ?? '';
+  const views = SUBVIEWS[state.route] ?? [];
+  $('subnav').replaceChildren(...views.map(v => el('a', { href: '#' + v, 'data-tab': v, 'aria-current': v === state.route ? 'page' : null, text: ROUTES[v].label })));
   if (state.tab !== 'transactions') state.explorer.lineKeys = null;
-  render();
-  $('main').focus({ preventScroll: true });
+  document.body.classList.remove('nav-open');
+  syncNav();
+  // Switching between the Budget entries only scrolls: the module is drawn again only when the module changes.
+  if (changedTab || !route.anchor) render();
+  if (route.anchor) requestAnimationFrame(() => { const target = $(route.anchor); if (target) { target.scrollIntoView({ block: 'start' }); target.setAttribute('tabindex', '-1'); target.focus({ preventScroll: true }); } });
+  else { if (changedTab) scrollTo(0, 0); $('main').focus({ preventScroll: true }); }
+}
+// The sidebar collapses to an icon rail (remembered in this browser); on narrow screens it is a menu that opens.
+const isNarrow = () => matchMedia('(max-width: 900px)').matches;
+function syncNav() {
+  const open = isNarrow() ? document.body.classList.contains('nav-open') : !document.body.classList.contains('nav-collapsed');
+  $('nav-toggle').setAttribute('aria-expanded', String(open));
+  const text = isNarrow() ? (open ? 'Close the menu' : 'Open the menu') : (open ? 'Collapse the menu' : 'Expand the menu');
+  $('nav-toggle').title = text;
+  $('nav-toggle-text').textContent = text;
+}
+function bindNav() {
+  // Collapsed when chosen earlier in this browser, or by default on tablet widths (more room for the figures).
+  let saved = null;
+  try { saved = localStorage.getItem(NAV_KEY); } catch { /* setting unavailable */ }
+  if (saved === 'collapsed' || (!saved && innerWidth <= 1180)) document.body.classList.add('nav-collapsed');
+  const sync = syncNav;
+  $('nav-toggle').addEventListener('click', () => {
+    if (isNarrow()) document.body.classList.toggle('nav-open');
+    else {
+      const collapsed = document.body.classList.toggle('nav-collapsed');
+      try { localStorage.setItem(NAV_KEY, collapsed ? 'collapsed' : 'expanded'); } catch { /* kept for this tab */ }
+      requestAnimationFrame(() => { for (const fn of layoutFns) fn(); }); // charts take the new width
+    }
+    sync();
+  });
+  matchMedia('(max-width: 900px)').addEventListener('change', () => { document.body.classList.remove('nav-open'); sync(); });
+  sync();
 }
 
 // ---------- exports ----------
@@ -960,14 +1012,16 @@ function bindExport() {
     const action = event.target.closest('button')?.dataset.action;
     if (!action || !view) return;
     closeMenus();
-    if (action === 'ledger') ctx.exportLedger(view.inPeriod);
-    if (action === 'kpis') {
-      downloadCsv(`ni-mit-it-kpis-${TODAY}.csv`, ['KPI', 'Value (CAD)', 'Status', 'Formula'],
-        view.kpis.map(k => [k.label, isNA(k.value) ? '' : k.value, isNA(k.value) ? `${NA_LABEL}: ${k.value.reason}` : 'Live', k.formula]));
-    }
-    if (action === 'alerts') downloadCsv(`ni-mit-it-alerts-${TODAY}.csv`, ['Severity', 'Alert', 'Detail', 'Records'], view.alerts.map(a => [a.severity, a.title, a.detail, a.lineKeys.length]));
-    if (action === 'print') print();
+    runExport(action);
   });
+}
+/** Exports offered on Reports & Export: the same functions as the Export menu. */
+function runExport(action) {
+  if (!view) return;
+  if (action === 'ledger') ctx.exportLedger(view.inPeriod);
+  if (action === 'kpis') downloadCsv(`ni-mit-it-kpis-${TODAY}.csv`, ['KPI', 'Value (CAD)', 'Status', 'Formula'], view.kpis.map(k => [k.label, isNA(k.value) ? '' : k.value, isNA(k.value) ? `${NA_LABEL}: ${k.value.reason}` : 'Live', k.formula]));
+  if (action === 'alerts') downloadCsv(`ni-mit-it-alerts-${TODAY}.csv`, ['Severity', 'Alert', 'Detail', 'Records'], view.alerts.map(a => [a.severity, a.title, a.detail, a.lineKeys.length]));
+  if (action === 'print') print();
 }
 
 // ---------- saved views (filters and tab only) ----------
@@ -997,7 +1051,7 @@ function bindSavedViews() {
     const name = $('view-name').value.trim().slice(0, 60);
     if (!name) return;
     const all = savedViews().filter(v => v.name !== name);
-    all.push({ name, tab: state.tab, basis: FISCAL.key, fy: state.fy, period: state.period, filters: state.filters });
+    all.push({ name, tab: state.route, basis: FISCAL.key, fy: state.fy, period: state.period, filters: state.filters });
     localStorage.setItem(VIEWS_KEY, JSON.stringify(all.slice(-20)));
     $('view-name').value = '';
     renderSavedViews();
@@ -1038,8 +1092,11 @@ async function connect(event) {
   getJson('/api/sources').then(sources => { state.sources = sources; render(); }).catch(() => {
     state.sources = { budget: { path: '/api/v1/budget', available: false, httpStatus: null, reason: 'Source check failed.' } };
   });
+  // The remembered scope is applied (synchronously, at the start of start()) before the first render, so the
+  // overview's KPI cards appear at once in their loading state instead of the scope chooser flashing first.
+  const started = start();
   setTabFromHash();
-  await start();
+  await started;
 }
 /**
  * Years and natural accounts from the source, then the scope's lines; the rest in the background.
@@ -1054,6 +1111,8 @@ async function start({ refresh = false } = {}) {
     state.periodsByBasis.clear();
     state.yearCounts.clear();
   }
+  // The load this starts reads every line, header and document again (not from the server's memory copy).
+  state.pendingRefresh = refresh;
   // The years are listed at once (a quick request), so every year is selectable while the lines load.
   void discoverPeriods({ refresh });
   if (refresh) void loadBudget({ refresh: true });
@@ -1085,6 +1144,7 @@ async function start({ refresh = false } = {}) {
 
 // ---------- start ----------
 fillFy();
+bindNav();
 bindFilters();
 bindExport();
 bindSavedViews();
@@ -1101,7 +1161,7 @@ addEventListener('keydown', event => {
 addEventListener('click', event => { if (!event.target.closest('.menu-wrap')) closeMenus(); });
 addEventListener('hashchange', setTabFromHash);
 document.querySelector('.shell').addEventListener('click', event => {
-  const link = event.target.closest('[data-tab]');
+  const link = event.target.closest('[data-tab], [data-route]');
   if (link && !state.connected) { event.preventDefault(); setStatus('Connect first to open the modules.', true); }
 });
 $('today').textContent = formatDate(TODAY);
