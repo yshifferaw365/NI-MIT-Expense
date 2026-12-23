@@ -14,7 +14,7 @@ import {
 } from './charts.mjs';
 import { anomalyEvidence, diagnoseMissingCad, duplicateEvidence, missingCadCause, missingCadEvidence, pendingEvidence } from './evidence.mjs';
 import { PAYMENT_STATUS, SCHEDULED_NA, budgetPosition, commitmentDisplay, commitmentStatus, paymentKpis, poCommitments } from './payments.mjs';
-import { BUDGET_CONFIGURATION, SEGMENT_LABELS, budgetOfAccounts, budgetProgressText, budgetReport, otherEntityBudgetReference } from './budget.mjs';
+import { BUDGET_CONFIGURATION, SEGMENT_LABELS, budgetOfAccounts, budgetProgressText, budgetReport, otherEntityBudgetReference, hqHeldBudgetKpi } from './budget.mjs';
 import { cad, chip, dataTable, dateTime, downloadCsv, el, icon, kpiCard, meter, money, naBlock, num, panel, pct, signedPct } from './ui.mjs';
 
 const C = v => cad(v, true);
@@ -448,15 +448,7 @@ function primaryKpis(ctx) {
       if (other) {
         // The source budget is verified, but it is NOT a subsidiary budget. Make the
         // HQ-held annual amount readable without changing the entity-filtered financial model.
-        Object.assign(out, {
-          value: other.amount,
-          label: 'Budget (HQ-held)',
-          basis: { tag: 'Full-year HQ budget', text: other.holder + ' · reference, not an allocation to ' + other.selectedEntity },
-          note: 'NetSuite records the approved IT budget under ' + other.holder + '. The dashboard cannot confirm a separate ' + other.selectedEntity + ' allocation. Budget Available for ' + other.selectedEntity + ' stays N/A.',
-          status: { state: 'complete', tone: 'info', label: 'HQ source', text: 'Approved annual budget fully read and reconciled at ' + other.holder + '. Reference only: not a verified ' + other.selectedEntity + ' allocation.' },
-          formula: 'HQ budget reference = sum of the verified NetSuite annual budget lines on the selected IT Natural Accounts, held by ' + other.holder + '. This is not ' + other.selectedEntity + '’s allocated budget and must not be used to calculate its available balance.',
-          reference: true
-        });
+        Object.assign(out, hqHeldBudgetKpi(out, other));
       }
     }
     return out;
