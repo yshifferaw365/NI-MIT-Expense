@@ -1315,7 +1315,7 @@ export function renderBudget(root, ctx) {
       ? `Utilization of ${v.range.label.toLowerCase()} is N/A: ${pos.utilization?.reason ?? ''} Annual basis: ${cad(pos.available)} available of the full-year budget ${cad(pos.budget)}${typeof pos.availablePct === 'number' ? ` (${pct(pos.availablePct, 1)})` : ''}.`
       : typeof pos?.available === 'number' ? '' : (periodBudgetNa(v, 'available') ?? pos?.available ?? BUDGET_NA).needs ?? '') }),
     el('button', { type: 'button', class: 'link-btn', text: 'View details →', onclick: () => ctx.openReport(paymentSpec(ctx, 'available')) }));
-  root.replaceChildren(...(budgetReadable ? [] : [banner]), ...(v.payments ? [paymentMonitoring(ctx)] : []), workbookCard(ctx), ...(ref ? [planningPanel(ctx)] : []), el('div', { class: 'row two-one' }, lines, el('div', { class: 'stack' }, waterfall, gaugeCard)), heatPanel(ctx, 'account'), poPanel, entriesPanel);
+  root.replaceChildren(otherEntityBudgetNotice(ctx, 'hq-budget-bva'), ...(budgetReadable ? [] : [banner]), ...(v.payments ? [paymentMonitoring(ctx)] : []), workbookCard(ctx), ...(ref ? [planningPanel(ctx)] : []), el('div', { class: 'row two-one' }, lines, el('div', { class: 'stack' }, waterfall, gaugeCard)), heatPanel(ctx, 'account'), poPanel, entriesPanel);
 }
 
 // ---------- Budget Report (the NetSuite budget report, on the annual basis) ----------
