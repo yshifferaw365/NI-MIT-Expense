@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { hqHeldBudgetKpi, budgetReportCardKpi, otherEntityBudgetReference, budgetFor } from '../public/it/budget.mjs';
+import { hqHeldBudgetKpi, budgetReportCardKpi, hqHeldAvailabilityPrompt, otherEntityBudgetReference, budgetFor } from '../public/it/budget.mjs';
 
 const months = Array.from({ length: 12 }, (_, i) => {
   const m = i < 9 ? i + 4 : i - 8, y = i < 9 ? 2026 : 2027;
@@ -75,4 +75,33 @@ test('Budget Report does not replace complete local budgets or loading values wi
 test('Budget Report does not replace N/A when no verified central budget exists', () => {
   const missing = { id: 'budget', value: { na: true, reason: 'Missing budget' } };
   assert.equal(budgetReportCardKpi(missing, null), missing);
+});
+
+test('HQ availability prompt keeps local Budget Available N/A and links to consolidated source', () => {
+  const ref = otherEntityBudgetReference(budget, params);
+  const local = { id: 'available', value: { na: true, reason: 'No NI Canada approved allocation' }, format: 'cad' };
+  const out = hqHeldAvailabilityPrompt(local, ref);
+  assert.strictEqual(out.value, local.value, 'must never replace unknown Canada availability with HQ amount');
+  assert.equal(out.hqBalanceLink, true);
+  assert.equal(out.detailsLabel, 'View consolidated balances →');
+  assert.match(out.status.text, /NI Canada/);
+  assert.match(out.status.text, /NI Global - Consolidated/);
+  assert.match(out.note, /NOT NI Canada available budget/);
+});
+
+test('HQ available-percent prompt cannot manufacture a Canada percentage', () => {
+  const ref = otherEntityBudgetReference(budget, params);
+  const local = { id: 'availablePct', value: { na: true, reason: 'No allocation' }, format: 'pct' };
+  const out = hqHeldAvailabilityPrompt(local, ref);
+  assert.strictEqual(out.value, local.value);
+  assert.equal(out.hqBalanceLink, true);
+});
+
+test('availability prompt does not replace complete or loading values', () => {
+  const ref = otherEntityBudgetReference(budget, params);
+  const complete = { value: 90, id: 'available' };
+  const loading = { value: { na: true, loading: true, reason: 'Waiting for budget' }, id: 'availablePct' };
+  assert.strictEqual(hqHeldAvailabilityPrompt(complete, ref), complete);
+  assert.strictEqual(hqHeldAvailabilityPrompt(loading, ref), loading);
+  assert.strictEqual(hqHeldAvailabilityPrompt({ value: { na: true } }, null).hqBalanceLink, undefined);
 });

@@ -203,7 +203,7 @@ export function panel(ctx, spec) {
  * comparison where real comparison data exists, the note, and How calculated / View details. While loading, the
  * value area is a skeleton with the text “Loading…”; unavailable shows N/A with its reason. Never a zero stand-in.
  */
-export function kpiCard(kpi, { spark, onDetails } = {}) {
+export function kpiCard(kpi, { spark, onDetails, detailsLabel = 'View details →' } = {}) {
   const st = kpi.status ?? null;
   const loading = Boolean(kpi.value?.loading);
   const value = loading ? el('div', { class: 'kpi-value kpi-loading', title: kpi.value.reason }, el('span', { class: 'skeleton-text', text: 'Loading…' }))
@@ -232,7 +232,7 @@ export function kpiCard(kpi, { spark, onDetails } = {}) {
     spark ?? null,
     formula,
     el('div', { class: 'kpi-foot' }, how,
-      el('button', { type: 'button', class: 'link-btn', text: 'View details →', 'aria-label': 'View details: ' + kpi.label, onclick: onDetails })));
+      el('button', { type: 'button', class: 'link-btn', text: detailsLabel, 'aria-label': detailsLabel.replace(/\s*→$/, '') + ': ' + kpi.label, onclick: onDetails })));
 }
 
 export function meter(fraction, label) {

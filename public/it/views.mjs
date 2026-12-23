@@ -14,7 +14,7 @@ import {
 } from './charts.mjs';
 import { anomalyEvidence, diagnoseMissingCad, duplicateEvidence, missingCadCause, missingCadEvidence, pendingEvidence } from './evidence.mjs';
 import { PAYMENT_STATUS, SCHEDULED_NA, budgetPosition, commitmentDisplay, commitmentStatus, paymentKpis, poCommitments } from './payments.mjs';
-import { BUDGET_CONFIGURATION, SEGMENT_LABELS, budgetOfAccounts, budgetProgressText, budgetReport, otherEntityBudgetReference, hqHeldBudgetKpi, budgetReportCardKpi } from './budget.mjs';
+import { BUDGET_CONFIGURATION, SEGMENT_LABELS, budgetOfAccounts, budgetProgressText, budgetReport, otherEntityBudgetReference, hqHeldBudgetKpi, budgetReportCardKpi, hqHeldAvailabilityPrompt } from './budget.mjs';
 import { cad, chip, dataTable, dateTime, downloadCsv, el, icon, kpiCard, meter, money, naBlock, num, panel, pct, signedPct } from './ui.mjs';
 
 const C = v => cad(v, true);
@@ -443,12 +443,11 @@ function primaryKpis(ctx) {
     }
     const why = BUDGET_SIDE.includes(id) && isNA(k.value) && !k.value.loading ? periodBudgetNa(v, id) : null;
     if (why) Object.assign(out, { value: why, status: dataStatus('unavailable', why.reason), note: null });
-    if (id === 'budget' && isNA(out.value) && !out.value.loading) {
+    if (isNA(out.value) && !out.value.loading && (id === 'budget' || id === 'available' || id === 'availablePct')) {
       const other = otherEntityBudgetForView(ctx);
       if (other) {
-        // The source budget is verified, but it is NOT a subsidiary budget. Make the
-        // HQ-held annual amount readable without changing the entity-filtered financial model.
-        Object.assign(out, hqHeldBudgetKpi(out, other));
+        if (id === 'budget') Object.assign(out, hqHeldBudgetKpi(out, other));
+        else Object.assign(out, hqHeldAvailabilityPrompt(out, other));
       }
     }
     return out;
@@ -945,9 +944,11 @@ export function renderOverview(root, ctx) {
   const v = ctx.view;
   const sparkValues = v.series.filter(p => !p.future).map(p => p.cad);
   const cards = primaryKpis(ctx).map(k => kpiCard(k, { spark: k.id === 'actual' ? sparkline(sparkValues) : null,
-    // A centrally held reference must open its own NetSuite source, not a filtered
-    // NI Canada budget drill-down that has no approved local budget lines.
-    onDetails: () => k.reference ? ctx.showBudgetHoldingEntity() : ctx.openReport(primarySpec(ctx, k)) }));
+    // On a missing subsidiary allocation, navigate to the accurately scoped consolidated
+    // report rather than an empty local drill-down. Never change the entity's value.
+    onDetails: () => k.reference || k.hqBalanceLink ? ctx.showBudgetHoldingEntity() : ctx.openReport(primarySpec(ctx, k)),
+    detailsLabel: k.detailsLabel
+  }));
   const recon = forecastReconciliation(v);
   root.replaceChildren(
     el('div', { class: 'kpi-grid six' }, ...cards),
@@ -1436,16 +1437,18 @@ export function renderBudgetReport(root, ctx) {
   const cards = Object.keys(LABEL).map(id => {
     // The Budget Report previously skipped the HQ-reference fallback used by the Overview.
     // Show a separately labelled source value, never a fictitious NI Canada budget allocation.
-    const k = id === 'budget' ? budgetReportCardKpi(kp[id], hqReference) : kp[id];
+    const k = id === 'budget' ? budgetReportCardKpi(kp[id], hqReference)
+      : id === 'available' || id === 'availablePct' ? hqHeldAvailabilityPrompt(kp[id], hqReference) : kp[id];
     const isHqReference = Boolean(k.reference);
     const basis = isHqReference ? k.basis : id === 'actual' || id === 'totalForecast'
       ? { tag: 'Fiscal year to date', text: id === 'actual' ? actualsSpan : 'actuals + open POs' }
       : cardBasis(annualVcard, id);
     return kpiCard({
       ...k, id: 'br-' + id, label: isHqReference ? k.label : LABEL[id],
-      icon: KPI_ICONS[id], basis, note: isHqReference ? k.note : null
-    }, { onDetails: () => isHqReference ? ctx.showBudgetHoldingEntity() :
-      ctx.openReport(id === 'actual' ? actualsReport() : id === 'commitments' ? paymentSpec(ctx, 'commitments') : budgetDrillSpec(ctx, { title: LABEL[id] })) });
+      icon: KPI_ICONS[id], basis, note: isHqReference || k.hqBalanceLink ? k.note : null
+    }, { onDetails: () => isHqReference || k.hqBalanceLink ? ctx.showBudgetHoldingEntity() :
+      ctx.openReport(id === 'actual' ? actualsReport() : id === 'commitments' ? paymentSpec(ctx, 'commitments') : budgetDrillSpec(ctx, { title: LABEL[id] })),
+      detailsLabel: k.detailsLabel });
   });
   // ---- the report table: groups → natural accounts → budget lines. Amounts are CAD (stated in the headers), so the
   // cells carry the number alone and the ten columns fit beside the sidebar.

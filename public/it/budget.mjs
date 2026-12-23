@@ -203,6 +203,31 @@ export function hqHeldBudgetKpi(original, reference) {
   };
 }
 
+/**
+ * Keep a selected subsidiary's Budget Available / % unavailable when its approved
+ * allocation cannot be matched, but make the valid HQ consolidated comparison
+ * discoverable. This deliberately does NOT change value, calculations or basis.
+ */
+export function hqHeldAvailabilityPrompt(kpi, reference) {
+  if (!kpi || typeof kpi.value === 'number' || !kpi.value?.na || kpi.value.loading
+      || !reference || typeof reference.amount !== 'number' || !reference.holder || !reference.selectedEntity) return kpi;
+  const local = reference.selectedEntity;
+  const holder = reference.holder;
+  return {
+    ...kpi,
+    status: {
+      state: 'unavailable', tone: 'warning', label: 'Local allocation N/A',
+      text: 'No separately attributable approved IT budget has been established for ' + local
+        + '. NetSuite holds the verified annual IT budget under ' + holder + '.'
+    },
+    note: local + ' budget allocation is not yet matched to NetSuite budget lines. '
+      + 'View the consolidated annual balances under ' + holder
+      + '; those balances are NOT ' + local + ' available budget.',
+    hqBalanceLink: true,
+    detailsLabel: 'View consolidated balances →'
+  };
+}
+
 /** Use a verified HQ annual budget only as a source reference in the Budget Report card. */
 export function budgetReportCardKpi(kpi, reference) {
   if (!kpi || typeof kpi.value === 'number' || kpi.value?.loading || !kpi.value?.na) return kpi;
