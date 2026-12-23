@@ -794,6 +794,14 @@ const ctx = {
   budgetSource: () => state.budget,
   budgetVersion: () => state.budgetVersion,
   setBudgetVersion: version => { state.budgetVersion = version || null; render(); },
+  // Explicit navigation from a different-entity budget reference. This does not allocate a HQ budget
+  // to the selected subsidiary: it switches to the source's all-subsidiaries reporting basis.
+  showBudgetHoldingEntity: () => {
+    state.filters = { ...state.filters, subsidiary: '', currency: '', project: '', region: '', source: '', search: '' };
+    state.explorer.page = 0;
+    if (location.hash === '#budgetreport') render();
+    else location.hash = '#budgetreport';
+  },
   /** Chooses a reporting period of the selected year (e.g. the full fiscal year that contains an annual budget). */
   setPeriod: period => { if (!periodOptions(state.fy, FISCAL.startMonth).some(([k]) => k === period)) return; state.period = period; state.explorer.page = 0; render(); },
   yearChecks: () => [...state.yearChecks.values()].sort((a, b) => b.fy - a.fy || a.startMonth - b.startMonth),
