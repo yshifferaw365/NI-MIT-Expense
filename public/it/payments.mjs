@@ -264,8 +264,13 @@ export function settlementStatus(p, value) {
  *   Budget Available %  = Budget Available ÷ Budget × 100
  *   Remaining           = Budget − Actuals;  Utilization = Actuals ÷ Budget
  * Where a mixed PO can only be bounded, the forecast uses the upper bound and the lower bound is kept alongside.
+ * basis 'annual': the budget is the full-year approved budget compared with fiscal-year-to-date actuals (the reporting
+ * period starts on the first day of the fiscal year). Remaining and available are then annual figures; utilization of
+ * the period stays N/A, because the dashboard never phases an annual budget into a period budget.
  */
-export function budgetPosition({ budget, actual, commitments }) {
+export const PERIOD_UTILIZATION_NA = na('Period utilization needs a budget for the reporting period. NetSuite holds this budget as one full-year amount per natural account, and the dashboard never phases it; the annual comparison is Budget Available.',
+  'Choose the full fiscal year, or NetSuite records phased (monthly) budget lines.');
+export function budgetPosition({ budget, actual, commitments, basis = 'period' }) {
   const low = commitments?.low ?? null, high = commitments?.high ?? null;
   const totalForecast = typeof actual !== 'number' ? na('Posted actuals are not available for the period.')
     : high === null ? na('Hard commitments (open purchase orders) are not loaded yet.') : round2(actual + high);
@@ -287,10 +292,10 @@ export function budgetPosition({ budget, actual, commitments }) {
   const remaining = round2(budget - actual);
   const available = low === null ? na('Outstanding commitments are not loaded yet.') : round2(remaining - high);
   return {
-    budget, remaining, totalForecast, totalForecastLow,
+    budget, basis, remaining, totalForecast, totalForecastLow,
     available, availableHigh: low === null ? null : round2(remaining - low), // the range only differs while some PO commitments are bounded
     availablePct: typeof available === 'number' && budget ? available / budget : na('Needs a non-zero approved budget.'),
-    utilization: budget ? actual / budget : null
+    utilization: basis === 'annual' ? PERIOD_UTILIZATION_NA : budget ? actual / budget : null
   };
 }
 
@@ -298,7 +303,7 @@ export function budgetPosition({ budget, actual, commitments }) {
  * The reconciliation behind every payment figure, for the period and filters in view:
  * posted IT actuals = vendor bills (paid + unpaid + settlement not loaded) + vendor credits + journals + other documents.
  */
-export function paymentPosition(view, { headers = new Map(), documents = new Map(), poRows = [], filters = view.filters ?? {}, mapping = view.mapping ?? IT_MAPPING, budget = APPROVED_BUDGET_NA, planning = null } = {}) {
+export function paymentPosition(view, { headers = new Map(), documents = new Map(), poRows = [], filters = view.filters ?? {}, mapping = view.mapping ?? IT_MAPPING, budget = APPROVED_BUDGET_NA, planning = null, basis = 'period' } = {}) {
   const today = view.today;
   const invoices = invoiceSettlement(view.actualRows, { headers, documents, today });
   const known = invoices.filter(i => i.allocation !== 'unknown');
@@ -331,7 +336,7 @@ export function paymentPosition(view, { headers = new Map(), documents = new Map
     const list = invoices.filter(i => i.status === key);
     return { key, ...PAYMENT_STATUS[key], invoices: list, count: list.length, cad: total(list), itUnpaid: round2(sum(list, i => i.itUnpaid)), itPaid: round2(sum(list, i => i.itPaid)) };
   });
-  const position = budgetPosition({ budget, actual, commitments });
+  const position = budgetPosition({ budget, actual, commitments, basis });
   const reconciliationDifference = actual === null ? null : round2(actual - reconciled);
   const poLoaded = view.load?.po ? view.load.po.done !== false : true;
   return {
@@ -451,8 +456,12 @@ export function applyPayments(view, payments) {
   if (typeof pos.budget === 'number') {
     const i = alerts.findIndex(a => a.rule === 'overBudget');
     if (i >= 0) alerts.splice(i, 1); // the “budget alerts unavailable” notice no longer applies
-    if (typeof pos.available === 'number' && pos.available < 0) alerts.push({ rule: 'overBudget', severity: 'critical', title: 'Total forecast exceeds the approved budget', detail: `Budget available ${formatCad(pos.available, { compact: true })}: actuals + hard commitments exceed the approved budget for the period.`, lineKeys: view.actualRows.map(r => r.lineKey) });
-    else if (typeof pos.availablePct === 'number' && pos.availablePct < 0.1) alerts.push({ rule: 'overBudget', severity: 'warning', title: 'Less than 10% of the approved budget available', detail: `Budget available ${formatCad(pos.available, { compact: true })} (${Math.round(pos.availablePct * 1000) / 10}% of budget).`, lineKeys: view.actualRows.map(r => r.lineKey) });
+    const annual = pos.basis === 'annual';
+    if (typeof pos.available === 'number' && pos.available < 0) alerts.push({ rule: 'overBudget', severity: 'critical', title: annual ? 'Total forecast exceeds the full-year approved budget' : 'Total forecast exceeds the approved budget', detail: `Budget available ${formatCad(pos.available, { compact: true })}: actuals + hard commitments exceed the approved budget for ${annual ? 'the full fiscal year' : 'the period'}.`, lineKeys: view.actualRows.map(r => r.lineKey) });
+    else if (typeof pos.availablePct === 'number' && pos.availablePct < 0.1) alerts.push({ rule: 'overBudget', severity: 'warning', title: annual ? 'Less than 10% of the full-year approved budget available' : 'Less than 10% of the approved budget available', detail: `Budget available ${formatCad(pos.available, { compact: true })} (${Math.round(pos.availablePct * 1000) / 10}% of ${annual ? 'the full-year budget' : 'budget'}).`, lineKeys: view.actualRows.map(r => r.lineKey) });
+  } else if (isNA(pos.budget)) {
+    const i = alerts.findIndex(a => a.rule === 'overBudget');
+    if (i >= 0) alerts[i] = { ...alerts[i], title: pos.budget.loading ? 'Budget-based alerts: budget loading' : alerts[i].title, detail: `${pos.budget.reason}${pos.budget.needs ? ' ' + pos.budget.needs : ''}` };
   }
   if (c.boundedCount) {
     const why = [c.boundedCount - (c.unreadableCount ?? 0) ? `${c.boundedCount - (c.unreadableCount ?? 0)} mix IT and other lines and are partly billed` : null, c.unreadableCount ? `${c.unreadableCount} could not be read from the middleware after retries` : null].filter(Boolean).join('; ');

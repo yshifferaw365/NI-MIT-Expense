@@ -386,7 +386,7 @@ async function checkSource(config, path, fetchFn, scope = 'budget:read') {
   try {
     const { httpStatus } = await middlewareGet(config, path, { limit: 1 }, fetchFn);
     console.log(`GET ${path} -> HTTP ${httpStatus} (availability check)`);
-    return { path, available: true, httpStatus, checkedAt, reason: 'Readable with this key; dashboard integration is pending confirmation of its fields.' };
+    return { path, available: true, httpStatus, checkedAt, reason: 'Readable with this key (read-only). Approved figures come from the budget lines, used only once read completely and reconciled with their budget record.' };
   } catch (error) {
     const httpStatus = error?.httpStatus ?? null;
     console.log(`GET ${path} -> ${error?.code ?? 'ERROR'} (availability check)`);

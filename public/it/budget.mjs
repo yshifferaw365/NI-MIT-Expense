@@ -6,8 +6,12 @@
 // its line id), for exactly one natural account; the scope total is checked against the lines it is made of. This
 // file holds no account or amount.
 import { accountPath } from './accounts.mjs';
-import { formatDate, loadingValue, na } from './model.mjs';
+import { formatDate, isNA, itAccount, loadingValue, na } from './model.mjs';
+import { budgetPosition, commitmentStatus, poCommitments } from './payments.mjs';
 
+/** Labels of the NetSuite segments a budget line may carry (lib/budget-source.mjs BUDGET_SEGMENTS), for the line report. */
+export const SEGMENT_LABELS = Object.freeze({ project: 'Project', restriction: 'Restriction', region: 'Region', costCentre: 'Cost centre', expenseCategory: 'Expense category',
+  fundCode: 'Fund code', areaOfWork: 'Area of work', activityCode: 'Activity code', budgetLine: 'Budget line' });
 export const BUDGET_CONFIGURATION = 'Configuration needed (middleware owner): add the read-only budget:read scope to the dashboard’s existing middleware API key, or issue a read-only key with transaction:read and budget:read and store it as the private MIDDLEWARE_API_KEY secret. No write scope is needed. Then confirm the budget-line fields (natural account internal id, period dates or month, subsidiary, currency or CAD amount, budget version) and press Refresh.';
 
 const round2 = x => Math.round(x * 100) / 100;
@@ -162,4 +166,87 @@ export function budgetOfAccounts(result, ids) {
     total += v;
   }
   return round2(total);
+}
+
+/** The matched budget lines behind each natural account of a budget result (budgetFor): Map(account id → lines). */
+export function budgetLinesByAccount(result, accounts = []) {
+  const byId = new Map(accounts.map(a => [String(a.id), a]));
+  const byNumber = new Map(accounts.filter(a => a.number).map(a => [String(a.number), a]));
+  const out = new Map(accounts.map(a => [a.id, []]));
+  for (const r of result?.matched ?? []) {
+    const a = r.accountId ? byId.get(String(r.accountId)) : byNumber.get(String(r.accountNumber));
+    if (a) out.get(a.id).push(r);
+  }
+  return out;
+}
+
+const OTHER_FILTERS = ['project', 'region', 'source', 'search'];
+const sumOrNa = values => {
+  let t = 0;
+  for (const v of values) { if (typeof v !== 'number') return v ?? na('Not available.'); t += v; }
+  return round2(t);
+};
+/**
+ * The NetSuite budget report: natural account groups → natural accounts → budget lines, each with Budget, Actuals,
+ * Hard Commitments, Total Forecast, Budget Available and Budget Available % on one basis (basis 'annual': the full-year
+ * budget against fiscal-year-to-date actuals; 'period': the reporting period's own budget). Actuals per account come from
+ * the view's posted lines; hard commitments are the open purchase orders on each account (bounded where a PO mixes
+ * accounts and is partly billed); budget from the matched budget lines (result, from budgetFor). A figure that cannot be
+ * stated is N/A with its reason, never zero; groups and the total add their accounts only when every one is a number.
+ * total: the view's own budget figure (budgetOfView), so filters the budget lines cannot carry make the report N/A too.
+ * Returns { basis, groups, accounts, total, checks }.
+ */
+export function budgetReport(view, { result, total: totalBudget, basis = 'annual', poRows = [], documents = new Map(), vendors = new Map(), filters = {}, poLoaded = true } = {}) {
+  const mapping = view.mapping;
+  const f = filters ?? {};
+  const lines = budgetLinesByAccount(result, mapping.accounts);
+  const readable = result && (result.state === 'ok' || result.state === 'partial');
+  // A filter the budget lines do not carry (project, region, source document, search) blocks every budget figure.
+  const blocked = OTHER_FILTERS.some(k => f[k]) && isNA(totalBudget) ? totalBudget : null;
+  const budgetOf = id => (blocked ?? (readable ? result.byAccount.get(id) : null) ?? totalBudget ?? result?.total ?? na('The approved budget is not available.'));
+  const poByAccount = new Map();
+  for (const r of poRows) {
+    const a = itAccount(r, mapping);
+    if (a) { const l = poByAccount.get(a.id) ?? []; l.push(r); poByAccount.set(a.id, l); }
+  }
+  const measures = (budget, actual, rows) => {
+    const cm = poCommitments(rows, { documents, filters: f, vendors, mapping });
+    const status = commitmentStatus(cm, { poLoaded });
+    const exact = cm.low !== null && status.state !== 'loading';
+    const pos = budgetPosition({ budget, actual, commitments: exact ? cm : { low: null, high: null }, basis });
+    return { commitments: cm, commitmentStatus: status, commitment: exact ? cm.high : null, commitmentLow: exact ? cm.low : null, ...pos };
+  };
+  const shown = mapping.accounts.filter(a => (!f.category || a.category === f.category) && (!f.account || String(a.number) === String(f.account)));
+  const accounts = shown.map(a => {
+    const found = view.actual.accounts.find(x => x.key === a.number);
+    const own = lines.get(a.id) ?? [];
+    const lineTotal = round2(own.reduce((t, r) => t + r.cad, 0));
+    return { ...a, glLines: found?.lines ?? 0, actual: found?.cad ?? 0, budgetLines: own, lineTotal, ...measures(budgetOf(a.id), found?.cad ?? 0, poByAccount.get(a.id) ?? []) };
+  });
+  const groups = (mapping.groups ?? []).map(g => {
+    const list = accounts.filter(a => a.category === g.key);
+    if (!list.length) return null;
+    const actual = round2(list.reduce((t, a) => t + a.actual, 0));
+    return { key: g.key, label: g.label, slot: g.slot, accounts: list, actual, glLines: list.reduce((t, a) => t + a.glLines, 0), budgetLines: list.flatMap(a => a.budgetLines),
+      ...measures(sumOrNa(list.map(a => a.budget)), actual, list.flatMap(a => poByAccount.get(a.id) ?? [])) };
+  }).filter(Boolean).sort((a, b) => (typeof b.budget === 'number' ? b.budget : -1) - (typeof a.budget === 'number' ? a.budget : -1) || b.actual - a.actual);
+  const actual = typeof view.actual.cad === 'number' ? view.actual.cad : null;
+  const totalLine = sumOrNa(accounts.map(a => a.budget));
+  const total = { label: 'Total', accounts, actual, glLines: accounts.reduce((t, a) => t + a.glLines, 0), budgetLines: accounts.flatMap(a => a.budgetLines),
+    ...measures(blocked ?? (typeof totalBudget === 'number' || isNA(totalBudget) ? totalBudget : totalLine), actual, shown.flatMap(a => poByAccount.get(a.id) ?? [])) };
+  // Reconciliation: each budget line on exactly one account and each account in one group, so the sums agree to the cent.
+  const numbers = list => list.every(x => typeof x === 'number');
+  const accountBudgets = accounts.map(a => a.budget), groupBudgets = groups.map(g => g.budget);
+  const linesSum = round2(accounts.reduce((t, a) => t + a.lineTotal, 0));
+  const checks = {
+    lines: total.budgetLines.length, distinctLines: new Set(total.budgetLines.map((r, i) => r.lineId ?? 'row ' + i)).size,
+    linesSum, accountSum: numbers(accountBudgets) ? round2(accountBudgets.reduce((t, x) => t + x, 0)) : null,
+    groupSum: numbers(groupBudgets) ? round2(groupBudgets.reduce((t, x) => t + x, 0)) : null,
+    actualSum: round2(accounts.reduce((t, a) => t + a.actual, 0)), actualTotal: actual
+  };
+  checks.linesOk = checks.accountSum !== null && Math.abs(checks.accountSum - linesSum) < 0.005 && checks.distinctLines === checks.lines;
+  checks.groupsOk = checks.groupSum !== null && checks.accountSum !== null && Math.abs(checks.groupSum - checks.accountSum) < 0.005;
+  checks.totalOk = typeof total.budget === 'number' && checks.groupSum !== null && Math.abs(total.budget - checks.groupSum) < 0.005;
+  checks.actualOk = actual !== null && Math.abs(checks.actualSum - actual) < 0.005;
+  return { basis, groups, accounts, total, checks };
 }
