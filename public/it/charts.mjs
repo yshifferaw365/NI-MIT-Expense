@@ -2,7 +2,7 @@
 // focus show exact values; every chart is paired with a table view by its panel.
 import { bindTip, el, pct, svg } from './ui.mjs';
 
-const INK = '#1d2a35', MUTED = '#5d6b78', GRID = '#e6eaee', CARMINE = '#A4343A', CONTEXT = '#8a9bab';
+const INK = '#1d2a35', MUTED = '#5d6b78', GRID = '#e6eaee', CARMINE = '#9D2130', CONTEXT = '#8a9bab';
 const compact = v => new Intl.NumberFormat('en-CA', { notation: 'compact', maximumFractionDigits: 1 }).format(v);
 
 export function niceTicks(min, max, count = 4) {
@@ -192,35 +192,64 @@ export function paretoChart({ width, items, format, onSelect = null }) {
 }
 
 // Sequential single-hue ramp (carmine), light to dark. Zero is the lightest tint; "not loaded" is hatched.
-const RAMP = ['#f8ecec', '#efcbcd', '#e0a1a5', '#cc7076', '#b5474e', '#8e2a30'];
-export const rampColor = f => RAMP[Math.min(RAMP.length - 1, Math.max(0, Math.round(f * (RAMP.length - 1))))];
-export function heatmapChart({ width, rows, columns, max, format, rowLabel = r => r.key, onSelect = null }) {
+// Spending-intensity scale: green (lower) → yellow → orange → red (higher). Six bands whose limits are the sextiles
+// of the cells' own posted CAD (no fixed amounts), rounded to two significant figures. Each band has a text label in
+// the legend and every cell its value in the tooltip and table view, so colour is never the only cue.
+export const HEAT_COLORS = ['#d3eddb', '#eaf1b1', '#fbe08a', '#f7b45e', '#ea7d47', '#c93a36'];
+const nice = x => { if (!(x > 0)) return 0; const p = 10 ** (Math.floor(Math.log10(x)) - 1); return Math.round(x / p) * p; };
+/** Band limits from the data: up to five ascending thresholds (fewer when the cells hold few distinct values). */
+export function heatThresholds(values) {
+  const v = values.filter(x => typeof x === 'number' && Number.isFinite(x) && x > 0).sort((a, b) => a - b);
+  if (v.length < 2) return [];
+  const q = f => v[Math.min(v.length - 1, Math.floor(f * v.length))];
+  return [...new Set([1, 2, 3, 4, 5].map(i => nice(q(i / 6))))].filter(t => t > 0 && t < v.at(-1)).sort((a, b) => a - b);
+}
+/** Band index (0 = lowest) of a value: zero and credits fall in the lowest band. */
+export const heatBand = (value, thresholds) => (value > 0 ? thresholds.filter(t => value > t).length : 0);
+/** Colour of a band, spread over the six colours when there are fewer bands. */
+export const heatColor = (band, bands) => HEAT_COLORS[bands <= 1 ? 0 : Math.round(band * (HEAT_COLORS.length - 1) / (bands - 1))];
+// Kept for callers that shade a 0..1 share (not spending intensity).
+export const rampColor = f => HEAT_COLORS[Math.min(HEAT_COLORS.length - 1, Math.max(0, Math.round(f * (HEAT_COLORS.length - 1))))];
+export function heatLegend(thresholds, format) {
+  const bands = thresholds.length + 1;
+  const label = i => (bands === 1 ? 'All cells' : i === 0 ? `≤ ${format(thresholds[0])}` : i === bands - 1 ? `> ${format(thresholds[i - 1])}` : `${format(thresholds[i - 1])} – ${format(thresholds[i])}`);
+  return el('div', { class: 'heat-legend', role: 'list', 'aria-label': 'Spending intensity bands, posted CAD per cell' },
+    el('span', { class: 'heat-legend-title', text: 'Lower spend' }),
+    ...Array.from({ length: bands }, (_, i) => el('span', { class: 'heat-band', role: 'listitem' }, el('i', { style: `--c:${heatColor(i, bands)}` }), el('span', { text: label(i) }))),
+    el('span', { class: 'heat-legend-title', text: 'Higher spend' }),
+    el('span', { class: 'heat-band' }, el('i', { class: 'hatch' }), el('span', { text: 'Not loaded' })));
+}
+export function heatmapChart({ width, rows, columns, max, format, rowLabel = r => r.key, onSelect = null, cellFormat = compact }) {
   if (!rows.length) return empty('No spend in the current scope.');
-  const W = Math.max(300, width), labelW = Math.min(170, W * 0.3), cellH = 24, T = 20, B = 4;
+  const W = Math.max(300, width), labelW = Math.min(170, W * 0.3), cellH = 26, T = 20, B = 4;
   const cellW = (W - labelW - 4) / columns.length;
   const H = T + rows.length * cellH + B;
-  const root = svg('svg', { width: W, height: H, viewBox: `0 0 ${W} ${H}`, role: 'img', 'aria-label': 'Heatmap of IT spend. Use the table view for exact values.' });
+  const thresholds = heatThresholds(rows.flatMap(r => r.values));
+  const bands = thresholds.length + 1;
+  const root = svg('svg', { width: W, height: H, viewBox: `0 0 ${W} ${H}`, role: 'img', 'aria-label': 'Heatmap of IT spending intensity. Use the table view for exact values.' });
   const defs = svg('defs');
   const pattern = svg('pattern', { id: 'hatch', width: 6, height: 6, patternUnits: 'userSpaceOnUse', patternTransform: 'rotate(45)' });
   pattern.append(svg('rect', { width: 6, height: 6, fill: '#f1f3f5' }), svg('line', { x1: 0, y1: 0, x2: 0, y2: 6, stroke: '#c3cbd3', 'stroke-width': 2 }));
   defs.append(pattern);
   root.append(defs);
   const every = Math.max(1, Math.ceil(columns.length * 34 / (W - labelW)));
+  const showValues = cellW >= 44;
   columns.forEach((c, j) => { if (j % every === 0) root.append(svg('text', { x: labelW + j * cellW + cellW / 2, y: 13, 'text-anchor': 'middle', class: 'tick' }, c)); });
   rows.forEach((row, i) => {
     const yy = T + i * cellH;
     const label = rowLabel(row);
     root.append(svg('text', { x: labelW - 6, y: yy + cellH / 2 + 4, 'text-anchor': 'end', class: 'row-label' }, fit(label, labelW - 8)));
     row.values.forEach((v, j) => {
-      const fill = v === null ? 'url(#hatch)' : rampColor(max ? Math.max(0, v) / max : 0);
-      const cell = svg('rect', { x: labelW + j * cellW + 1, y: yy + 1, width: Math.max(1, cellW - 2), height: cellH - 2, rx: 2, fill, tabindex: 0, class: 'cell', 'aria-label': `${label}, ${columns[j]}: ${v === null ? 'not loaded' : format(v)}` });
-      bindTip(cell, () => hinted([label, columns[j], v === null ? 'Not loaded (N/A)' : format(v)], onSelect && v !== null));
+      const band = v === null ? null : heatBand(v, thresholds);
+      const fill = v === null ? 'url(#hatch)' : heatColor(band, bands);
+      const x = labelW + j * cellW + 1;
+      const cell = svg('rect', { x, y: yy + 1, width: Math.max(1, cellW - 2), height: cellH - 2, rx: 3, fill, tabindex: 0, class: 'cell', 'aria-label': `${label}, ${columns[j]}: ${v === null ? 'not loaded' : format(v)}` });
+      bindTip(cell, () => hinted([label, columns[j], v === null ? 'Not loaded (N/A)' : format(v), v === null ? null : `Band ${band + 1} of ${bands} (spending intensity, not budget use)`], onSelect && v !== null));
       root.append(selectable(cell, onSelect && v !== null ? () => onSelect(row, j) : null));
+      if (showValues && v !== null && v !== 0) root.append(svg('text', { x: x + (cellW - 2) / 2, y: yy + cellH / 2 + 4, 'text-anchor': 'middle', class: 'cell-value' + (band >= bands - 1 && bands > 2 ? ' on-dark' : ''), 'pointer-events': 'none' }, cellFormat(v)));
     });
   });
-  const scale = el('div', { class: 'heat-legend' }, el('span', { text: 'Lower' }), ...RAMP.map(c => el('i', { style: `--c:${c}` })), el('span', { text: 'Higher spend' }),
-    el('i', { class: 'hatch' }), el('span', { text: 'Not loaded' }));
-  return el('div', { class: 'chart' }, root, scale);
+  return el('div', { class: 'chart' }, root, heatLegend(thresholds, format));
 }
 
 /** Ranked horizontal bars (HTML). items: [{ label, cad, share, color? }] */

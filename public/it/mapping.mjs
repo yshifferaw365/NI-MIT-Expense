@@ -40,4 +40,4 @@ export const DATA_START = '2025-03-31';
 
 // Categorical colours follow the natural account's position in the scope (fixed order, never re-ranked).
 // This order passed the palette validator for the light surface, including the donut wrap-around.
-export const CATEGORY_COLORS = Object.freeze(['#A4343A', '#257de0', '#00b894', '#f2a600', '#6a4ce2', '#ee7fac']);
+export const CATEGORY_COLORS = Object.freeze(['#9D2130', '#257de0', '#00b894', '#f2a600', '#6a4ce2', '#ee7fac']);

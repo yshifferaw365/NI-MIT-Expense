@@ -1,10 +1,14 @@
 // Minimal read-only finance dashboard backend.
 // Browser -> this server (access token) -> NI middleware (server-side key, GET only).
-// No database, no cache, no background job, no logging of financial values.
+// No database, no files written, no background job, no logging of financial values. Recent middleware answers are
+// kept compressed in this process's memory for a few minutes (server/response-cache.mjs); a restart empties it.
 import http from 'node:http';
 import { createHash, timingSafeEqual } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import { pathToFileURL } from 'node:url';
+import { promisify } from 'node:util';
+import { gzip as gzipCb, gunzipSync } from 'node:zlib';
+import { CACHE_TTL_MS, CHAIN_GRACE_MS, chainKey, createResponseCache, linesTtl, pageKey } from './response-cache.mjs';
 import { LINES_PATH, MiddlewareError, middlewareGet, readMiddlewareConfig } from '../lib/middleware-client.mjs';
 import { MONTH_PATTERN, createDiscovery, isoToday } from './account-discovery.mjs';
 import { BUDGET_LINES_PATH, BUDGET_SCOPE, normalizeBudgetLines } from '../lib/budget-source.mjs';
@@ -84,12 +88,12 @@ const DOCUMENT_CONCURRENCY = 2;
 const TRANSIENT_CODES = new Set(['HTTP_502', 'HTTP_503', 'HTTP_504', 'NETWORK_TIMEOUT', 'NETWORK_FAILURE', 'NETWORK_CONNECT']);
 const DOCUMENT_RETRY_DELAYS_MS = [1000, 3000, 6000];
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
-async function getDocumentWithRetry(config, id, fetchFn) {
+async function getDocumentWithRetry(config, id, fetchFn, signal = null) {
   for (let attempt = 0; ; attempt += 1) {
     try {
-      return await middlewareGet(config, `${TRANSACTIONS_PATH}/${id}`, {}, fetchFn);
+      return await middlewareGet(config, `${TRANSACTIONS_PATH}/${id}`, {}, fetchFn, { signal });
     } catch (error) {
-      const transient = error instanceof MiddlewareError && TRANSIENT_CODES.has(error.code);
+      const transient = error instanceof MiddlewareError && TRANSIENT_CODES.has(error.code) && !signal?.aborted;
       if (!transient || attempt >= DOCUMENT_RETRY_DELAYS_MS.length) { if (error && typeof error === 'object') error.attempts = attempt + 1; throw error; }
       await sleep(DOCUMENT_RETRY_DELAYS_MS[attempt]);
     }
@@ -181,7 +185,7 @@ const STATIC_FILES = {
   // NI-MIT IT Budget & Transaction Dashboard
   '/it': { file: new URL('../public/it/index.html', import.meta.url), type: 'text/html; charset=utf-8' },
   '/it/': { file: new URL('../public/it/index.html', import.meta.url), type: 'text/html; charset=utf-8' },
-  ...Object.fromEntries(['app', 'model', 'mapping', 'charts', 'ui', 'views', 'drill', 'workbook', 'report', 'payments', 'evidence', 'accounts', 'scope', 'budget'].map(name => [
+  ...Object.fromEntries(['app', 'model', 'mapping', 'charts', 'ui', 'views', 'drill', 'workbook', 'report', 'payments', 'evidence', 'accounts', 'scope', 'budget', 'nav', 'requests'].map(name => [
     `/it/${name}.mjs`, { file: new URL(`../public/it/${name}.mjs`, import.meta.url), type: 'text/javascript; charset=utf-8' }
   ]))
 };
@@ -326,17 +330,35 @@ function isAuthorized(req, expectedTokenDigest) {
   return Boolean(match) && timingSafeEqual(digest(match[1]), expectedTokenDigest);
 }
 
-function send(res, status, body, headers = {}) {
+const gzip = promisify(gzipCb);
+const COMPRESS_MIN_BYTES = 1024;
+const acceptsGzip = res => /\bgzip\b/.test(res.req?.headers?.['accept-encoding'] ?? '');
+const baseHeaders = (contentType, headers) => ({
+  'Content-Type': contentType,
+  'Cache-Control': 'no-store',
+  'X-Content-Type-Options': 'nosniff',
+  'Referrer-Policy': 'no-referrer',
+  'Content-Security-Policy': "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
+  ...headers
+});
+/** Sends JSON (or a static body), gzip-compressed when the browser accepts it and the body is not tiny. */
+async function send(res, status, body, headers = {}) {
   const isJson = typeof body !== 'string' && !Buffer.isBuffer(body);
-  res.writeHead(status, {
-    'Content-Type': isJson ? 'application/json; charset=utf-8' : headers['Content-Type'],
-    'Cache-Control': 'no-store',
-    'X-Content-Type-Options': 'nosniff',
-    'Referrer-Policy': 'no-referrer',
-    'Content-Security-Policy': "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
-    ...headers
-  });
-  res.end(isJson ? JSON.stringify(body) : body);
+  const raw = Buffer.from(isJson ? JSON.stringify(body) : body);
+  if (raw.length >= COMPRESS_MIN_BYTES && acceptsGzip(res)) {
+    const packed = await gzip(raw, { level: 5 });
+    if (res.destroyed) return;
+    res.writeHead(status, baseHeaders(isJson ? 'application/json; charset=utf-8' : headers['Content-Type'], { ...headers, 'Content-Encoding': 'gzip', Vary: 'Accept-Encoding' }));
+    return res.end(packed);
+  }
+  res.writeHead(status, baseHeaders(isJson ? 'application/json; charset=utf-8' : headers['Content-Type'], { ...headers, Vary: 'Accept-Encoding' }));
+  res.end(raw);
+}
+/** Sends an answer kept compressed in the response cache, decompressing it for a browser without gzip. */
+function sendPacked(res, packed, headers = {}) {
+  const gz = acceptsGzip(res);
+  res.writeHead(200, baseHeaders('application/json; charset=utf-8', { ...headers, ...(gz ? { 'Content-Encoding': 'gzip' } : {}), Vary: 'Accept-Encoding' }));
+  res.end(gz ? packed : gunzipSync(packed));
 }
 
 export function createDashboardHandler(env, { fetchFn = fetch, readStatic = file => readFile(file) } = {}) {
@@ -347,6 +369,12 @@ export function createDashboardHandler(env, { fetchFn = fetch, readStatic = file
   }
   const expectedTokenDigest = digest(token);
   const discovery = createDiscovery();
+  // Recent middleware answers, compressed, in this process's memory only (DASHBOARD_RESPONSE_CACHE=off disables it).
+  const cacheOn = env.DASHBOARD_RESPONSE_CACHE !== 'off';
+  const cache = createResponseCache({ maxWeight: Number(env.DASHBOARD_RESPONSE_CACHE_MB || 64) * 1024 * 1024 });
+  const packedFor = async body => gzip(Buffer.from(JSON.stringify(body)), { level: 5 });
+  // Static files: revalidated by ETag (no financial data), compressed once per content version.
+  const staticPacked = new Map();
   const budgetCache = new Map(); // from|to → { at, result }: budget lines (normalized), 10 minutes; failures are not kept
   let sourcesCache = null; const SOURCES_TTL_MS = 10 * 60 * 1000; // availability statuses only
 
@@ -355,12 +383,27 @@ export function createDashboardHandler(env, { fetchFn = fetch, readStatic = file
     const url = new URL(req.url, 'http://dashboard.invalid');
 
     const asset = STATIC_FILES[url.pathname];
-    if (asset) return send(res, 200, await readStatic(asset.file), { 'Content-Type': asset.type });
+    if (asset) {
+      const content = Buffer.from(await readStatic(asset.file));
+      const etag = '"' + createHash('sha256').update(content).digest('base64url').slice(0, 27) + '"';
+      const headers = { 'Content-Type': asset.type, 'Cache-Control': 'no-cache', ETag: etag };
+      if (req.headers['if-none-match'] === etag) { res.writeHead(304, baseHeaders(asset.type, headers)); return res.end(); }
+      if (!acceptsGzip(res) || content.length < COMPRESS_MIN_BYTES) return send(res, 200, content, headers);
+      let packed = staticPacked.get(asset.file.href);
+      if (packed?.etag !== etag) { packed = { etag, body: await gzip(content, { level: 9 }) }; staticPacked.set(asset.file.href, packed); }
+      res.writeHead(200, baseHeaders(asset.type, { ...headers, 'Content-Encoding': 'gzip', Vary: 'Accept-Encoding' }));
+      return res.end(packed.body);
+    }
 
     if (!['/api/lines', '/api/transactions', '/api/documents', '/api/sources', '/api/meta', '/api/accounts', '/api/periods', '/api/periods/count', '/api/budget'].includes(url.pathname)) return send(res, 404, { error: 'Not found.' });
     if (!isAuthorized(req, expectedTokenDigest)) {
       return send(res, 401, { error: 'Unauthorized.' }, { 'WWW-Authenticate': 'Bearer' });
     }
+    // When the browser cancels a request (another year or scope was chosen), the middleware request is cancelled too.
+    const gone = new AbortController();
+    res.on('close', () => { if (!res.writableFinished) gone.abort(); });
+    const signal = gone.signal;
+    const refresh = url.searchParams.get('refresh') === '1';
 
     if (url.pathname === '/api/meta') {
       return send(res, 200, {
@@ -444,39 +487,58 @@ export function createDashboardHandler(env, { fetchFn = fetch, readStatic = file
     if (url.pathname === '/api/documents') {
       const parsedDocs = parseDocumentsQuery(url.searchParams);
       if (parsedDocs.error) return send(res, 400, { error: parsedDocs.error });
-      const fetchedAt = new Date().toISOString();
+      let fetchedAt = new Date().toISOString();
       const rows = [];
+      // Documents read in the last minutes are reused (errors never are); the oldest reading time is reported.
+      const todo = [];
+      let reused = 0;
+      for (const id of parsedDocs.ids) {
+        const hit = cacheOn && !refresh ? cache.get('doc|' + id) : null;
+        if (hit) { rows.push(hit.value.row); reused += 1; if (hit.value.fetchedAt < fetchedAt) fetchedAt = hit.value.fetchedAt; } else todo.push(id);
+      }
+      const readAt = new Date().toISOString();
       let next = 0, totalMs = 0;
       const worker = async () => {
-        while (next < parsedDocs.ids.length) {
-          const id = parsedDocs.ids[next++];
+        while (next < todo.length && !signal.aborted) {
+          const id = todo[next++];
           try {
-            const result = await getDocumentWithRetry(config, id, fetchFn);
+            const result = await getDocumentWithRetry(config, id, fetchFn, signal);
             totalMs = Math.max(totalMs, result.totalMs ?? 0);
             if (!result.payload?.data || typeof result.payload.data !== 'object') { rows.push({ transactionId: id, error: 'Unexpected middleware response shape.' }); continue; }
-            rows.push(toDocument(result.payload.data));
+            const row = toDocument(result.payload.data);
+            rows.push(row);
+            if (cacheOn) cache.set('doc|' + id, { row, fetchedAt: readAt }, { ttlMs: CACHE_TTL_MS.documents, weight: 600 });
           } catch (error) {
             rows.push({ transactionId: id, error: error instanceof MiddlewareError ? error.code : 'Request failed', httpStatus: error?.httpStatus ?? null, attempts: error?.attempts ?? 1 });
           }
         }
       };
-      await Promise.all(Array.from({ length: Math.min(DOCUMENT_CONCURRENCY, parsedDocs.ids.length) }, worker));
+      await Promise.all(Array.from({ length: Math.min(DOCUMENT_CONCURRENCY, todo.length) }, worker));
+      if (signal.aborted) { console.log(`GET ${TRANSACTIONS_PATH}/:id x${parsedDocs.ids.length} -> cancelled by the browser`); return; }
       const failedRows = rows.filter(r => r.error), failed = failedRows.length;
       const codes = Object.entries(failedRows.reduce((m, r) => ({ ...m, [r.error]: (m[r.error] ?? 0) + 1 }), {})).map(([code, n]) => `${code}×${n}`).join(', ');
-      console.log(`GET ${TRANSACTIONS_PATH}/:id x${parsedDocs.ids.length} -> ${parsedDocs.ids.length - failed} documents, ${failed} failed${codes ? ` (${codes})` : ''}, slowest ${totalMs} ms`);
-      return send(res, 200, { rows, source: { method: 'GET', path: TRANSACTIONS_PATH + '/:id', fetchedAt, middlewareMs: totalMs } });
+      console.log(`GET ${TRANSACTIONS_PATH}/:id x${parsedDocs.ids.length} -> ${parsedDocs.ids.length - failed} documents${reused ? ` (${reused} from memory)` : ''}, ${failed} failed${codes ? ` (${codes})` : ''}, slowest ${totalMs} ms`);
+      return send(res, 200, { rows, source: { method: 'GET', path: TRANSACTIONS_PATH + '/:id', fetchedAt, middlewareMs: totalMs, cached: reused } }, reused ? { 'X-Dashboard-Cache': reused === parsedDocs.ids.length ? 'hit' : 'partial' } : {});
     }
     if (url.pathname === '/api/transactions') {
       const parsedIds = parseTransactionsQuery(url.searchParams);
       if (parsedIds.error) return send(res, 400, { error: parsedIds.error });
+      const key = 'headers|' + [...new Set(parsedIds.params.transactionId.split(','))].sort().join(',');
+      const hit = cacheOn && !refresh ? cache.get(key) : null;
+      if (hit) { console.log(`GET ${TRANSACTIONS_PATH} -> from memory`); return sendPacked(res, hit.value, { 'X-Dashboard-Cache': 'hit' }); }
       try {
         const fetchedAt = new Date().toISOString();
-        const { httpStatus, payload, totalMs } = await middlewareGet(config, TRANSACTIONS_PATH, parsedIds.params, fetchFn);
+        const { httpStatus, payload, totalMs } = await middlewareGet(config, TRANSACTIONS_PATH, parsedIds.params, fetchFn, { signal });
         if (!Array.isArray(payload?.data)) return send(res, 502, { error: 'Unexpected middleware response shape.' });
         const rows = payload.data.slice(0, 100).map(toTransactionHeader);
         console.log(`GET ${TRANSACTIONS_PATH} -> HTTP ${httpStatus}, ${rows.length} headers, ${totalMs} ms`);
-        return send(res, 200, { rows, source: { method: 'GET', path: TRANSACTIONS_PATH, httpStatus, fetchedAt, middlewareMs: totalMs } });
+        const body = { rows, source: { method: 'GET', path: TRANSACTIONS_PATH, httpStatus, fetchedAt, middlewareMs: totalMs } };
+        if (!cacheOn) return send(res, 200, body);
+        const packed = await packedFor(body);
+        cache.set(key, packed, { ttlMs: CACHE_TTL_MS.headers, weight: packed.length });
+        return sendPacked(res, packed, { 'X-Dashboard-Cache': 'miss' });
       } catch (error) {
+        if (error?.code === 'CLIENT_GONE') return;
         const message = error instanceof MiddlewareError ? error.message : 'Middleware request failed.';
         console.error('Middleware request failed: ' + (error instanceof MiddlewareError ? error.code : 'UNEXPECTED'));
         return send(res, error?.code === 'NETWORK_TIMEOUT' ? 504 : 502, { error: message });
@@ -486,17 +548,25 @@ export function createDashboardHandler(env, { fetchFn = fetch, readStatic = file
     const parsed = parseLinesQuery(url.searchParams);
     if (parsed.error) return send(res, 400, { error: parsed.error });
     const { params } = parsed;
+    // GL line pages: a chain (the query without its cursor) is reused whole or read again whole, never mixed.
+    const ttl = cacheOn ? linesTtl(params, isoToday()) : 0;
+    const key = pageKey(params);
+    if (ttl && !refresh) {
+      const hit = cache.get(key, { minRemainingMs: params.cursor ? 0 : Math.min(CHAIN_GRACE_MS, ttl / 2) });
+      if (hit) { console.log(`GET ${LINES_PATH} -> from memory`); return sendPacked(res, hit.value, { 'X-Dashboard-Cache': 'hit' }); }
+    }
+    if (ttl && !params.cursor) { const chain = chainKey(params); cache.deleteWhere(k => k.startsWith('lines|' + chain + '|')); }
 
     try {
       const fetchedAt = new Date().toISOString();
-      const { httpStatus, payload, totalMs } = await middlewareGet(config, LINES_PATH, params, fetchFn);
+      const { httpStatus, payload, totalMs } = await middlewareGet(config, LINES_PATH, params, fetchFn, { signal });
       if (!Array.isArray(payload?.data)) return send(res, 502, { error: 'Unexpected middleware response shape.' });
       const rows = payload.data.slice(0, params.limit).map(toDashboardRow);
       const nextCursor = typeof payload.meta?.nextCursor === 'string' && CURSOR_PATTERN.test(payload.meta.nextCursor)
         ? payload.meta.nextCursor : null;
       // Counts and timings only: never financial values.
       console.log(`GET ${LINES_PATH} -> HTTP ${httpStatus}, ${rows.length} lines, ${totalMs} ms`);
-      return send(res, 200, {
+      const body = {
         total: Number.isFinite(payload.meta?.total) ? payload.meta.total : null,
         hasMore: payload.meta?.hasMore === true && nextCursor !== null,
         nextCursor,
@@ -509,8 +579,16 @@ export function createDashboardHandler(env, { fetchFn = fetch, readStatic = file
           fetchedAt,
           middlewareMs: totalMs
         }
-      });
+      };
+      if (!ttl) return send(res, 200, body);
+      const packed = await packedFor(body);
+      // Later pages expire with the chain's first page, so a chain read from memory is complete in memory.
+      const first = params.cursor ? null : true;
+      const chainFirst = first ? null : cache.peek(pageKey({ ...params, cursor: undefined }));
+      cache.set(key, packed, { ttlMs: ttl, weight: packed.length, expiresAt: chainFirst?.expiresAt ?? null });
+      return sendPacked(res, packed, { 'X-Dashboard-Cache': 'miss' });
     } catch (error) {
+      if (error?.code === 'CLIENT_GONE') { console.log(`GET ${LINES_PATH} -> cancelled by the browser`); return; }
       const message = error instanceof MiddlewareError ? error.message : 'Middleware request failed.';
       console.error('Middleware request failed: ' + (error instanceof MiddlewareError ? error.code : 'UNEXPECTED'));
       return send(res, error?.code === 'NETWORK_TIMEOUT' ? 504 : 502, { error: message });
