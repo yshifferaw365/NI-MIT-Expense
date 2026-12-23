@@ -73,6 +73,7 @@ a{color:var(--info)}
 
 /* ---------- global filters ---------- */
 .filterbar{background:var(--surface);border-bottom:1px solid var(--border);padding:10px 20px;display:flex;flex-direction:column;gap:8px}
+.scope-field{grid-column:span 2}
 .filters-main,.filters-more{display:grid;grid-template-columns:repeat(auto-fill,minmax(160px,1fr));gap:8px 10px;align-items:end}
 .filters-more{border-top:1px dashed var(--border);padding-top:8px}
 .filterbar label{display:flex;flex-direction:column;gap:3px;font-size:11px;color:var(--muted);font-weight:600;text-transform:uppercase;letter-spacing:.04em}
@@ -167,6 +168,19 @@ main{padding:6px 20px 32px;outline:none}
 .kpi-grid.four,.kpi-grid.four:not(.five){grid-template-columns:repeat(4,minmax(0,1fr))}
 @media(max-width:1100px){.kpi-grid.four,.kpi-grid.four:not(.five){grid-template-columns:repeat(2,minmax(0,1fr))}}
 .kpi-grid.four .kpi-value{font-size:24px}
+.kpi-grid.six,.kpi-grid.six:not(.five){grid-template-columns:repeat(6,minmax(0,1fr))}
+@media(max-width:1400px){.kpi-grid.six,.kpi-grid.six:not(.five){grid-template-columns:repeat(3,minmax(0,1fr))}}
+@media(max-width:760px){.kpi-grid.six,.kpi-grid.six:not(.five){grid-template-columns:repeat(2,minmax(0,1fr))}}
+.kpi-grid.six .kpi-value{font-size:22px}
+.report-table{width:100%;border-collapse:collapse}
+.report-table .group-row td{background:var(--tint);border-top:1px solid var(--border)}
+.report-table .child-row td{font-size:12.5px}
+.report-table td.indent{padding-left:26px;position:relative}
+.report-table td.indent::before{content:"";position:absolute;left:12px;top:50%;width:8px;border-top:1px solid var(--border)}
+.report-table tfoot th{border-top:2px solid var(--bluegrey);font-weight:700}
+.na-cell{color:var(--muted,#6b7280);font-style:italic}
+.discovery-controls{margin:6px 0 10px}
+.discovery-controls select{max-width:280px}
 .kpi{display:flex;flex-direction:column;gap:5px;padding:12px 13px;border-top:3px solid var(--carmine)}
 .kpi.is-na{border-top-color:#b8c2cc}
 .kpi-head{display:flex;align-items:center;gap:7px}
@@ -531,6 +545,7 @@ td .link-btn{white-space:nowrap}
     <label>Period<select id="f-period"></select></label>
     <label>Entity<select id="f-subsidiary"></select></label>
     <label title="Lines in the selected ledger (base) currency. Amounts are always shown as the middleware CAD equivalent.">Currency<select id="f-currency"></select></label>
+    <label class="scope-field" title="The NetSuite parent account whose natural accounts this dashboard reports. Accounts are discovered from the general ledger; the choice is remembered in this browser.">Natural account scope<select id="f-scope"><option value="">Discovering…</option></select></label>
     <div class="refresh-box"><span>Last refresh</span><strong id="asof">—</strong></div>
     <div class="filter-actions">
       <button type="button" class="btn ghost" id="filters-toggle" aria-expanded="false" aria-controls="filters-more">More filters <span class="muted" id="filter-count"></span></button>
@@ -566,7 +581,7 @@ td .link-btn{white-space:nowrap}
     <button class="btn" type="submit">Connect</button>
   </div>
   <ul>
-    <li>IT spend is identified by NetSuite natural account (the approved IT GL accounts under “Expense : Information Technology”), never by vendor name. Account names and groups are read from NetSuite.</li>
+    <li>Spend is identified by NetSuite natural account, never by vendor name. Natural accounts, their names and hierarchy are discovered from the general ledger through the read-only middleware; you choose the NetSuite parent that defines the scope, and groups follow the hierarchy below it.</li>
     <li id="budget-note"></li>
     <li>No records are saved. Saved views keep only filters and the selected module, in this browser.</li>
   </ul>

@@ -4,17 +4,19 @@ import {
   BUDGET_NA, anomalies, applyFilters, buildItView, fiscalYearOf, fyLabel, isItActual, isNA, loadPlan, periodRange,
   possibleDuplicates, priorRange, queryLedger, runRate, stageOf, toCsv, poState, vendorOf, itCad, cadSignCorrected, isBudgetEntry, ledgerStatus
 } from '../public/it/model.mjs';
+import { SYN_ACCOUNTS, synName, useSyntheticScope } from './fixtures/synthetic-scope.mjs';
 
-// Synthetic fixtures only. Account numbers follow the IT mapping; every other value is invented for tests.
+useSyntheticScope();
+
+// Synthetic fixtures only: the scope, account identifiers, names and every amount are invented for tests.
 const TODAY = '2026-12-22';
 let n = 0;
 // Synthetic account names per number: categories now come from the NetSuite name on the line, not from the number.
-const NAMES = { '5151': 'Telephone', '5152': 'Mobile', '5153': 'Hardware', '5154': 'Software Licensing', '5155': 'Consumables', '5156': 'Outsourced Services' };
-const named = o => ('accountName' in o || !NAMES[o.accountNumber] ? {} : { accountName: 'Expense : Information Technology : ' + NAMES[o.accountNumber] });
+const named = o => ('accountName' in o || !SYN_ACCOUNTS.some(a => a.number === o.accountNumber) ? {} : { accountName: synName(o.accountNumber) });
 const line = (o = {}) => ({
   lineKey: 'K' + (++n), transactionId: 'T' + n, tranId: 'DOC-' + n, tranDate: '2026-11-10', postingPeriod: 'Nov 2026',
   recordType: 'journalentry', status: 'Journal : Approved for Posting', subsidiary: 'Subsidiary A',
-  accountNumber: '5154', accountName: 'Expense : Information Technology : Software Licensing', accountType: 'Expense',
+  accountNumber: '7104', accountName: 'Synthetic Expense : Synthetic Technology : Syn Licences', accountType: 'Expense',
   costCentre: null, expenseCategory: null, project: 'P1 - Synthetic', region: 'KEN - Kenya', location: null, entity: null,
   memo: 'synthetic', currency: 'CAD', foreignAmount: 1000, baseCurrency: 'CAD', amount: 1000, cadAmount: 1000,
   isMainline: true, isTaxLine: false, isSummaryLine: false, voided: false, glPosting: true, lastModifiedDate: '2026-12-21 10:00:00', ledgerCheck: true,
@@ -23,23 +25,23 @@ const line = (o = {}) => ({
 
 const rows = [
   line({ lineKey: 'JE1' }),                                                                            // journal lines are flagged mainline: still counted
-  line({ lineKey: 'VB1', transactionId: 'BILL1', recordType: 'vendorbill', isMainline: false, accountNumber: '5151', accountName: 'Expense : Information Technology : Telephone', baseCurrency: 'KES', currency: 'KES', amount: 10000, foreignAmount: 10000, cadAmount: 100, tranDate: '2026-11-15', region: null, project: null }),
+  line({ lineKey: 'VB1', transactionId: 'BILL1', recordType: 'vendorbill', isMainline: false, accountNumber: '7101', accountName: 'Synthetic Expense : Synthetic Technology : Syn Voice', baseCurrency: 'KES', currency: 'KES', amount: 10000, foreignAmount: 10000, cadAmount: 100, tranDate: '2026-11-15', region: null, project: null }),
   line({ lineKey: 'AP1', transactionId: 'BILL1', recordType: 'vendorbill', accountNumber: '2110', accountName: 'Accounts Payable : OPEX', accountType: 'Accounts Payable', amount: -10000, cadAmount: null }),
-  line({ lineKey: 'CR1', accountNumber: '5151', amount: -50, cadAmount: -50, foreignAmount: -50 }),
+  line({ lineKey: 'CR1', accountNumber: '7101', amount: -50, cadAmount: -50, foreignAmount: -50 }),
   line({ lineKey: 'INR', baseCurrency: 'INR', currency: 'INR', amount: 5000, foreignAmount: 5000, cadAmount: null }),
-  line({ lineKey: 'MIS', accountNumber: '5155', accountName: 'Expense : Office Admin : Moved account', amount: 10, cadAmount: 10 }),
-  line({ lineKey: 'PEN', accountNumber: '5156', glPosting: false, status: 'Journal : Pending Approval', tranDate: '2026-10-01' }),
+  line({ lineKey: 'MIS', accountNumber: '7105', accountName: 'Expense : Office Admin : Moved account', amount: 10, cadAmount: 10 }),
+  line({ lineKey: 'PEN', accountNumber: '7106', glPosting: false, status: 'Journal : Pending Approval', tranDate: '2026-10-01' }),
   line({ lineKey: 'VOID', voided: true }),
   line({ lineKey: 'SUM', isSummaryLine: true }),
-  line({ lineKey: 'PO1', recordType: 'purchaseorder', glPosting: false, status: 'Purchase Order : Pending Receipt', accountNumber: '5153' }),
+  line({ lineKey: 'PO1', recordType: 'purchaseorder', glPosting: false, status: 'Purchase Order : Pending Receipt', accountNumber: '7103' }),
   line({ lineKey: 'OTH', accountNumber: '6100', accountName: 'Expense : Travel : Local', amount: 999, cadAmount: 999 })
 ];
 const priorRows = [line({ lineKey: 'PRI', tranDate: '2025-11-10', amount: 800, cadAmount: 800 })];
 const poRows = [
-  line({ lineKey: 'P-R', transactionId: 'PO-A', recordType: 'purchaseorder', glPosting: false, status: 'Purchase Order : Pending Receipt', accountNumber: '5156', amount: 500, cadAmount: 500, tranDate: '2026-06-01' }),
-  line({ lineKey: 'P-P', transactionId: 'PO-B', recordType: 'purchaseorder', glPosting: false, status: 'Purchase Order : Partially Received', accountNumber: '5154', amount: 300, cadAmount: 300 }),
-  line({ lineKey: 'P-B', transactionId: 'PO-C', recordType: 'purchaseorder', glPosting: false, status: 'Purchase Order : Fully Billed', accountNumber: '5151', amount: 200, cadAmount: 200 }),
-  line({ lineKey: 'P-X', transactionId: 'PO-D', recordType: 'purchaseorder', glPosting: false, status: 'Purchase Order : Pending Receipt', accountNumber: '5156', amount: 999, cadAmount: 999, isClosed: true })
+  line({ lineKey: 'P-R', transactionId: 'PO-A', recordType: 'purchaseorder', glPosting: false, status: 'Purchase Order : Pending Receipt', accountNumber: '7106', amount: 500, cadAmount: 500, tranDate: '2026-06-01' }),
+  line({ lineKey: 'P-P', transactionId: 'PO-B', recordType: 'purchaseorder', glPosting: false, status: 'Purchase Order : Partially Received', accountNumber: '7104', amount: 300, cadAmount: 300 }),
+  line({ lineKey: 'P-B', transactionId: 'PO-C', recordType: 'purchaseorder', glPosting: false, status: 'Purchase Order : Fully Billed', accountNumber: '7101', amount: 200, cadAmount: 200 }),
+  line({ lineKey: 'P-X', transactionId: 'PO-D', recordType: 'purchaseorder', glPosting: false, status: 'Purchase Order : Pending Receipt', accountNumber: '7106', amount: 999, cadAmount: 999, isClosed: true })
 ];
 const vendors = new Map([['BILL1', { entity: 'Vendor A', recordType: 'vendorbill' }]]);
 const plan = loadPlan(2026, TODAY);
@@ -159,7 +161,7 @@ test('KPI data states separate loading, partial, zero, complete and calculation 
 });
 
 test('filters scope every figure, including commitments', () => {
-  const v = view({ filters: { category: 'Software Licensing' } });
+  const v = view({ filters: { category: 'Syn Licences' } });
   assert.equal(v.actual.cad, 1000);
   assert.equal(v.commitments.pendingReceipt.lines, 0);
   assert.equal(v.commitments.partial.lines, 1);
@@ -246,7 +248,7 @@ test('CAD equivalent takes its sign from the ledger amount, because cadAmount is
 
 test('budget records in the transaction feed are never spend, never pending spend and never the approved budget', () => {
   const budgetLine = o => line({ recordType: 'customtransaction_bm_budget_transaction', status: 'Custom Budget : Pending Approval', glPosting: false, isMainline: false, ...o });
-  const entries = [budgetLine({ lineKey: 'B1', transactionId: 'BUD1', amount: 4000, cadAmount: null }), budgetLine({ lineKey: 'B2', transactionId: 'BUD1', accountNumber: '5151', amount: 1000, cadAmount: null }),
+  const entries = [budgetLine({ lineKey: 'B1', transactionId: 'BUD1', amount: 4000, cadAmount: null }), budgetLine({ lineKey: 'B2', transactionId: 'BUD1', accountNumber: '7101', amount: 1000, cadAmount: null }),
     budgetLine({ lineKey: 'B3', transactionId: 'BUD2', amount: 4500, cadAmount: null, tranDate: '2026-12-11' })];
   assert.equal(isBudgetEntry(entries[0]), true);
   assert.equal(stageOf(entries[0]), 'budget');

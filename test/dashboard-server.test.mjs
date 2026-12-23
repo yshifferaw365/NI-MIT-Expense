@@ -172,15 +172,77 @@ const auth = { headers: { Authorization: `Bearer ${TOKEN}` } };
 test('forwards a validated GL account list and rejects anything else', async () => {
   const calls = [];
   await withServer(ok(calls), async base => {
-    assert.equal((await fetch(base + '/api/lines?accountNumber=5151,5154&fromDate=2026-04-01&toDate=2026-04-30', auth)).status, 200);
-    for (const bad of ['51;54', 'abc', '5151,', '1,2']) {
+    assert.equal((await fetch(base + '/api/lines?accountNumber=7101,7104&fromDate=2026-04-01&toDate=2026-04-30', auth)).status, 200);
+    for (const bad of ['51;54', 'abc', '7101,', '1,2']) {
       assert.equal((await fetch(base + '/api/lines?accountNumber=' + encodeURIComponent(bad), auth)).status, 400, bad);
     }
   });
   assert.equal(calls.length, 1);
   const forwarded = new URL(calls[0].url);
-  assert.equal(forwarded.searchParams.get('accountNumber'), '5151,5154');
+  assert.equal(forwarded.searchParams.get('accountNumber'), '7101,7104');
   assert.equal(calls[0].options.method, 'GET');
+});
+
+test('forwards a validated natural-account internal id list (the discovered scope)', async () => {
+  const calls = [];
+  await withServer(ok(calls), async base => {
+    assert.equal((await fetch(base + '/api/lines?accountId=9101,9104&fromDate=2026-04-01&toDate=2026-04-30', auth)).status, 200);
+    for (const bad of ['9101;9104', 'abc', '9101,', Array.from({ length: 51 }, (_, i) => 1000 + i).join(',')]) {
+      assert.equal((await fetch(base + '/api/lines?accountId=' + encodeURIComponent(bad), auth)).status, 400, bad.slice(0, 20));
+    }
+  });
+  assert.equal(calls.length, 1);
+  assert.equal(new URL(calls[0].url).searchParams.get('accountId'), '9101,9104');
+});
+
+test('account discovery route: one past month, all accounts, metadata and counts only', async () => {
+  const calls = [];
+  const fetchFn = async (url, options) => {
+    calls.push({ url, options });
+    const page = [
+      { ...syntheticLine, account: { id: '9101', number: '7101', name: 'Synthetic Expense : Synthetic Technology : Syn Voice', type: 'Expense' } },
+      { ...syntheticLine, account: null }
+    ];
+    return Response.json({ data: page, meta: { total: page.length, hasMore: false } });
+  };
+  await withServer(fetchFn, async base => {
+    assert.equal((await fetch(base + '/api/accounts?month=2026-11')).status, 401, 'token required');
+    for (const bad of ['', '2026-13', '2026-1', '2999-01']) assert.equal((await fetch(base + '/api/accounts?month=' + bad, auth)).status, 400, bad);
+    assert.equal(calls.length, 0);
+    const response = await fetch(base + '/api/accounts?month=2026-11', auth);
+    assert.equal(response.status, 200);
+    const body = await response.json();
+    assert.deepEqual(body.accounts, [{ id: '9101', number: '7101', name: 'Synthetic Expense : Synthetic Technology : Syn Voice', type: 'Expense', lines: 2 }]);
+    assert.deepEqual([body.lines, body.expected, body.withoutAccount, body.complete, body.cached], [4, 4, 2, true, false]);
+    assert.ok(!JSON.stringify(body).includes('Synthetic vendor') && !JSON.stringify(body).includes('onerror'), 'no line fields leave the server');
+    const again = await (await fetch(base + '/api/accounts?month=2026-11', auth)).json();
+    assert.equal(again.cached, true);
+    const refreshed = await (await fetch(base + '/api/accounts?month=2026-11&refresh=1', auth)).json();
+    assert.equal(refreshed.cached, false);
+  });
+  for (const c of calls) {
+    const u = new URL(c.url);
+    assert.equal(c.options.method, 'GET');
+    assert.equal(u.pathname, '/api/v1/transactions/lines');
+    assert.ok(!u.searchParams.has('accountNumber') && !u.searchParams.has('accountId'));
+  }
+});
+
+test('period discovery route: fiscal years from line counts', async () => {
+  const calls = [];
+  const fetchFn = async url => {
+    calls.push(url);
+    const from = new URL(url).searchParams.get('fromDate');
+    return Response.json({ data: [], meta: { total: from >= '2025-04-01' ? 3 : 0, hasMore: false } });
+  };
+  await withServer(fetchFn, async base => {
+    assert.equal((await fetch(base + '/api/periods?startMonth=13', auth)).status, 400);
+    const body = await (await fetch(base + '/api/periods?startMonth=4', auth)).json();
+    assert.ok(body.years.length >= 1);
+    assert.equal(body.years[0].fy, body.currentFy);
+    assert.ok(body.years.every(y => y.from && y.to && Number.isInteger(y.lines)));
+  });
+  for (const url of calls) assert.equal(new URL(url).searchParams.get('limit'), '1');
 });
 
 test('IT row fields: empty segments are null and ledger integrity is computed server-side', () => {
@@ -278,8 +340,8 @@ test('drill-down: all GL lines of validated transactions, with item and line det
   });
   assert.equal(calls.length, 1);
   assert.equal(new URL(calls[0].url).searchParams.get('transactionId'), '101,102');
-  const row = toDashboardRow({ ...syntheticLine, item: { id: '7', name: '5154 Synthetic item' }, quantity: 2, rate: 5, lineSequence: 3, accountingLineType: 'EXPENSE', restriction: { id: '1', name: '----' } });
-  assert.deepEqual([row.item, row.quantity, row.rate, row.lineSequence, row.accountingLineType, row.restriction], ['5154 Synthetic item', 2, 5, 3, 'EXPENSE', null]);
+  const row = toDashboardRow({ ...syntheticLine, item: { id: '7', name: '7104 Synthetic item' }, quantity: 2, rate: 5, lineSequence: 3, accountingLineType: 'EXPENSE', restriction: { id: '1', name: '----' } });
+  assert.deepEqual([row.item, row.quantity, row.rate, row.lineSequence, row.accountingLineType, row.restriction], ['7104 Synthetic item', 2, 5, 3, 'EXPENSE', null]);
 });
 
 // Same shape as a real /api/v1/transactions/:id record; values are synthetic.

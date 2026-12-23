@@ -72,7 +72,7 @@ export const TREATMENTS = Object.freeze({
   po: { label: 'Excluded: purchase order (commitment, not spend)', included: false },
   budget: { label: 'Excluded: budget entry (not spend)', included: false },
   other: { label: 'Excluded: not posted', included: false },
-  nonIt: { label: 'Excluded: not a mapped IT expense line', included: false }
+  nonIt: { label: 'Excluded: not an expense line on a natural account in scope', included: false }
 });
 /**
  * Treatment of one line. `context` = { index (indexTransactions), headers (Map id → header) }.
@@ -149,7 +149,7 @@ export const DIMENSIONS = Object.freeze({
   region: { label: 'Region', key: r => r.region ?? 'No region' },
   currency: { label: 'Base currency', key: r => r.baseCurrency ?? '—' },
   status: { label: 'Status', key: r => STAGES[stageOf(r)] },
-  mapping: { label: 'IT mapping check', key: (r, c) => (!itAccount(r, c.mapping) ? 'Not a mapped IT account' : !r.accountName || underItParent(r, c.mapping) ? 'Verified under the IT parent account' : 'Unmatched: outside the IT parent account') },
+  mapping: { label: 'Natural account scope check', key: (r, c) => (!itAccount(r, c.mapping) ? 'Not a natural account in scope' : !r.accountName || underItParent(r, c.mapping) ? 'Verified under the scope root' : 'Unmatched: outside the scope root') },
   missing: { label: 'Missing source fields', key: (r, c) => { const m = missingFields(r, c); return m.length ? 'Missing: ' + m.join(', ') : 'No missing fields'; } }
 });
 /** Source fields a line lacks (N/A in the source, never zero). */
@@ -332,7 +332,9 @@ export function transactionAnalysis(lines, header = null, mapping = IT_MAPPING) 
 // ---------- exceptions: impact and recommended action ----------
 export const RECOMMENDATIONS = Object.freeze({
   load: 'Use “Load more” until every month is loaded before relying on totals.',
-  mapping: 'Ask Finance to confirm whether the account still belongs to IT, then update the IT mapping (public/it/mapping.mjs).',
+  mapping: 'Refresh the account discovery (Data Health); NetSuite moved these accounts, so the scope follows the current hierarchy.',
+  scope: 'Choose the NetSuite parent account that holds the scope (Natural account scope, in the filters); it is remembered in this browser.',
+  coverage: 'Discover the months that hold the undiscovered lines (Data Health) until coverage is complete.',
   duplicate: 'Compare vendor invoice numbers and PO references in NetSuite; credit or void a confirmed duplicate.',
   yoy: 'Review the change decomposition by category, vendor and treatment; confirm large movements with the budget holders.',
   anomaly: 'Open the month and review its largest transactions, reversals and reclassifications.',
