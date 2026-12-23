@@ -77,7 +77,7 @@ Observations:
 A read-only executive view of live vendor-bill lines. Every figure is a sum or count of lines returned by the middleware in this browser tab; nothing is estimated, stored or invented.
 
 - **Backend.** `GET /api/lines` requires `Authorization: Bearer <DASHBOARD_ACCESS_TOKEN>`.
-  - It forwards only validated `recordType`, `fromDate`, `toDate`, `accountNumber` (GL account list), `limit` (10/25/50/100/250/500) and `cursor` to one middleware GET.
+  - It forwards only validated `recordType`, `fromDate`, `toDate`, `accountNumber` or `accountId` (GL account number or internal-id list, up to 50), `limit` (10/25/50/100/250/500) and `cursor` to one middleware GET.
   - It returns whitelisted fields plus a `source` block (method, path, time, latency), so each response shows where it came from.
   - The middleware key never reaches the browser. The server logs only status, line counts and timings.
 - **Loading.** The reporting period (month to date, last full month, last 3 or 6 months, or custom) is split into calendar months.
@@ -110,38 +110,44 @@ A read-only IT view on the same server and token, at `/it`. The Corporate Financ
 
 Screenshots in `docs/screenshots/it-natural-account/` were taken against a synthetic test stub (invented vendors and amounts), never NI financial data.
 
-- **Layout.** A charcoal sidebar with five sections, a white top bar (period, last refresh, saved views, export, fullscreen, refresh) and one row of filters: fiscal year, period, entity (subsidiary), currency (ledger base currency) and last refresh. *More filters* adds natural account group, natural account, project, region, source document and search. Sections with more than one view show sub-tabs.
+- **Layout.** A charcoal sidebar with five sections, a white top bar (period, last refresh, saved views, export, fullscreen, refresh) and one row of filters: fiscal year (the years that hold GL lines), period, entity (subsidiary), currency (ledger base currency), *Natural account scope* and last refresh. *More filters* adds natural account group, natural account, project, region, source document and search. Sections with more than one view show sub-tabs.
   - **Executive Overview:**
-    - four KPIs only: *Approved IT Budget*, *Actual IT Expenditure*, *Remaining Budget* (budget − actual) and *Budget Utilization %* (actual ÷ budget × 100). Each opens a report with its source, formula, period and the contributing natural accounts. Without an approved budget, budget, remaining and utilization read *N/A — Data Required*, never zero;
+    - six KPIs, the columns of the NetSuite budget-vs-actual report: *Budget*, *Actuals*, *Hard Commitments*, *Total Forecast* (Actuals + Hard Commitments), *Budget Available* (Budget − Total Forecast) and *Budget Available %* (Budget Available ÷ Budget × 100). Each opens a report with its source, formula, period and the contributing natural accounts. Without an approved budget, Budget, Budget Available and Budget Available % read *N/A — Data Required*, never zero;
     - *Budget vs Actual by Natural Account Group*: horizontal grouped bars sorted by actual, top 8 with *Show all*, variance, utilization and the period. Budget bars stay a dashed *N/A* placeholder while no approved budget is readable. Drill: group → natural account → vendor / product → transaction → GL lines;
     - a compact *Management Attention / Data Health* list (budget unavailable, over-budget accounts when determinable, natural-account id mismatches, unusual movements, missing CAD equivalents, reconciliation and loading issues). Every item opens its evidence report;
     - *Monthly Budget vs Actual Trend* (actual against the prior year; no budget phasing is invented), *Cumulative Burn vs Planned* (planned only from approved monthly budgets, so N/A for now; prior-year comparison), the *Spending Intensity* heatmap (group × fiscal month; a cell opens its accounts and transactions) and the *Top 10 Vendors* Pareto (cumulative %, 80% line, journals without a vendor kept separate, concentration and total);
-    - the *Natural Account Category Summary*: group, account count, budget, actual, remaining, utilization %, variance, status and *View details*, with sorting, search, a status filter, CSV export and a total row. It follows every filter.
+    - the *Natural Account Category Summary*, laid out like the NetSuite report: each group, its natural accounts indented below it, and the parent total. Columns: accounts, Budget, Actuals, Hard Commitments, Total Forecast, Budget Available, Budget Available %, remaining (variance), utilization %, status and *View details*, with sorting, search, a status filter and CSV export (numbers stay numbers; unknown values are written as N/A or Loading…). Groups are checked to add back to the parent total, so nothing is counted twice. It follows every filter.
   - **Budget vs. Actual:** *Budget & Payments* (the *IT Budget & Payment Monitoring* section below, one line per natural account, the commitments waterfall, the account × month heatmap, open IT purchase orders and the budget records found in the transaction feed) and *Trends & Forecast* (monthly versus prior year, a period drill-down, a run-rate projection labelled as arithmetic, cumulative spend, seasonality and anomaly markers).
   - **Transactions:** searchable, sortable and paged ledger. Each line opens the full transaction report, and *Analyse selection* breaks the current selection down.
   - **Vendors:** *Vendor Analysis* (Pareto, vendor summary, top vendors and concentration year over year) and *Spend Analysis* (group treemap, spend by software / service where evidenced, natural account × month, and spend by project, subsidiary, region, source document and currency).
-  - **Data Health:** *Data Health* (natural-account field availability, approved-id check, mapping coverage, field population, source availability, reconciliation against the middleware's reported totals, ledger integrity and freshness) and *Alerts & Exceptions* (severity filter, *Analyse* for each alert, the rule catalogue).
-- **Natural account model** (`public/it/accounts.mjs`, `public/it/mapping.mjs`, unit-tested with synthetic fixtures):
-  - The approved mapping holds only stable NetSuite identifiers: account number and internal id. It holds no names, categories or groups.
-  - Names, parents and groups come from NetSuite at run time, from the hierarchy path each GL line carries. The *natural account group* is the level directly below *Expense : Information Technology*, so a deeper hierarchy groups itself without a code change.
-  - Each account's internal id is checked against the line data. A mismatch is a critical alert, and the account's spend is still reported.
-  - Group totals are checked to add back to posted IT actuals; a difference is a critical alert. CAD ledger-sign corrections apply before grouping.
-  - Vendor names never classify IT spend.
+  - **Data Health:** *Data Health* (natural-account discovery by month with coverage of the reporting year, the natural accounts in scope, field availability, scope check, field population, source availability, reconciliation against the middleware's reported totals, ledger integrity and freshness) and *Alerts & Exceptions* (severity filter, *Analyse* for each alert, the rule catalogue).
+- **Natural accounts are discovered, never typed** (`server/account-discovery.mjs`, `public/it/scope.mjs`, `public/it/accounts.mjs`, unit-tested with synthetic fixtures). The code holds no account number, internal id, name, group or amount.
+  - The middleware has no chart-of-accounts or Natural Account endpoint and no parent-account filter. Every GL line carries its account (internal id, number, NetSuite name path and type), so `GET /api/accounts?month=YYYY-MM` reads every GL line of one month (all accounts, all record types, all subsidiaries, two date windows in parallel, 500-line pages) and returns the distinct accounts with line counts only, never amounts or other line fields. A month is *complete* only when the lines read equal the middleware's `meta.total`.
+  - The server keeps this metadata in memory: a closed month for 12 hours, the current month for 10 minutes; *Refresh* and *Re-read months already read* bypass it. An incomplete reading is never cached.
+  - On connect, the dashboard reads the current and the previous month, then the rest of the current fiscal year in the background, newest first, pausing while the scope's lines load. Past years are read on request in *Data Health* (a full year can hold several hundred thousand GL lines). `GET /api/periods` counts the GL lines of each fiscal year, so the fiscal-year list comes from the source.
+  - **Scope.** The user chooses a NetSuite parent among the discovered parents that hold expense accounts (*Natural account scope*). The scope is every account under it, including the parent itself when it carries postings (shown as its own group, “… (posted to parent)”). The choice is remembered in the browser as the parent's name path plus the internal ids under it, never amounts. If NetSuite renames or moves the parent, the dashboard follows the parent that now holds most of those ids and says so. `NATURAL_ACCOUNT_SCOPE_ROOT` (optional server setting) can name a default parent.
+  - **Groups** are the hierarchy level directly below the scope parent; names come from the newest lines, so a new, renamed, moved or deactivated account shows after the month holding it is read. Lines are loaded by internal id (`accountId`, 50 ids per request). A line whose account number differs from the discovered one is flagged.
+  - Group totals are checked to add back to the parent total; a difference is a critical alert. Coverage is reported per month: a natural account used only in a month not read yet is not in the scope until that month is read, and the dashboard says which months are missing.
+  - Vendor names never classify spend.
 - **Natural account fields** (also shown under Data Health):
 
   | Field | Status |
   |---|---|
   | Internal id, account number, account type | Available on every GL line |
   | Account name, parent account | Derived from the NetSuite hierarchy path on each line |
-  | Natural account group | Derived from the hierarchy (level below the IT parent); no Group field is exposed |
+  | Natural account list (chart of accounts) | Derived: distinct accounts on the GL lines of the months read (`/api/v1/accounts` returns 404) |
+  | Natural account group | Derived from the hierarchy (level below the scope parent); no Group field is exposed |
+  | Active / inactive flag | **Missing:** not on GL lines and no account endpoint |
+  | Hard commitments (open PO unbilled amounts) | Available (PO lines and `amountunbilled` on the PO record) |
+  | Approved forecast | **Missing:** no forecast endpoint (404); Total Forecast is computed as Actuals + Hard Commitments |
   | Subsidiary, project, region, currency, source document | Available on every GL line |
   | Posted actuals by natural account | Available (posted, non-voided GL lines) |
   | Cost centre, expense category | Exposed but empty on every line |
   | Natural Account report or endpoint, Group field | **Missing:** every probed accounts / chart-of-accounts / reports path returns 404 |
-  | Approved budget by natural account, fiscal year and period | **Missing:** `GET /api/v1/budget` and `/api/v1/budget/lines` return 403 (scope `budget:read` not granted) |
+  | Approved budget by natural account, fiscal year, period and budget version | **Missing:** `GET /api/v1/budget` and `/api/v1/budget/lines` return 403 (scope `budget:read` not granted) |
   | Monthly budget phasing | **Missing:** same 403 |
 
-  To complete the budget side, the middleware owner would grant this key read-only `budget:read`, or Finance would name another approved read-only budget source. If Finance keeps natural-account groups outside the NetSuite hierarchy, a read-only endpoint that returns the Group field by internal id would be needed. The dashboard does not widen its own access.
+  To complete the budget side, the middleware owner would grant this key read-only `budget:read`, or Finance would name another approved read-only budget source. Budget figures would be compared only after matching reporting period, entity, currency, budget version and natural-account scope. A read-only natural-account endpoint (internal id, number, name, parent id, type, inactive flag, Group, subsidiaries) would replace discovery from the GL and list accounts that have no lines yet. If Finance keeps natural-account groups outside the NetSuite hierarchy, a read-only endpoint that returns the Group field by internal id would be needed. The dashboard does not widen its own access.
 - **Panel controls are functional:**
   - Chart, Table, Trend and Map switch the view. An unsupported view is disabled and says why when selected.
   - Export downloads the panel's table as CSV, with spreadsheet-formula protection. Fullscreen enlarges the panel.
@@ -215,20 +221,21 @@ Screenshots in `docs/screenshots/it-natural-account/` were taken against a synth
   - The `Summary` and `Line Analysis` sheets define the group → licence / activity → line structure. Column roles and the fiscal year of each figure are detected, then confirmed or corrected before use. Subtotal rows are kept apart, and the Summary totals are checked against the sum of the lines.
   - It is labelled *unverified* everywhere and is never used as the approved budget. Links from posted transactions to a planning line are suggestions only, made when the vendor matches a single line (and its GL account, where the workbook names one). Journals are never linked.
 - **Data (all GET, held in the tab's memory):**
-  - IT lines: `/api/lines?accountNumber=5151,…,5156`, in 500-line cursor pages, newest month first, two requests at a time. The 502 and 504 responses the middleware sometimes returns are retried with backoff. The current fiscal year loads first, then open IT purchase orders since the data start (2025-03-31), then the prior fiscal year for comparisons.
+  - Scope lines: `/api/lines?accountId=…` (the internal ids in scope, 50 per request), in 500-line cursor pages, newest month first, two requests at a time. The 502 and 504 responses the middleware sometimes returns are retried with backoff. The current fiscal year loads first, then open IT purchase orders since the data start (2025-03-31), then the prior fiscal year for comparisons.
   - Vendor names come from transaction headers (`/api/transactions?transactionId=…`, 100 ids per request), never from memo text.
   - A transaction report fetches every GL line of that one transaction (`/api/lines?transactionId=…`, all accounts, so offsetting lines are visible) and its header. Results are kept in the tab's memory only.
   - Settlement and commitment fields of open bills and POs: `/api/documents?transactionId=…` (above).
-  - `/api/sources` checks whether the middleware budget endpoint is readable with the key and returns status only. `/api/meta` returns the environment and user labels.
-- **IT mapping** (`public/it/mapping.mjs`, versioned): natural accounts 5151–5156 (by number and internal id) under *Expense : Information Technology*. Each line's account is re-checked against that parent and its internal id at run time, and mismatches raise a critical alert. Vendor names never identify IT spend. The mapping awaits Finance sign-off.
+  - Natural accounts and fiscal years: `/api/accounts?month=…` and `/api/periods` (above; metadata and counts only).
+  - `/api/sources` checks whether the middleware budget and natural-account endpoints are readable with the key and returns status only. `/api/meta` returns the environment and user labels, and the optional default scope parent.
 - **Calculation rules** (`public/it/model.mjs`, unit-tested with synthetic fixtures):
-  - *Actual expenditure* is posted, non-voided GL lines on the mapped IT expense accounts, across all source documents. Purchase orders, unapproved documents and budget records do not post, so nothing is counted twice.
+  - *Actuals* are posted, non-voided GL lines on the expense-type natural accounts in scope, across all source documents. Purchase orders, unapproved documents and budget records do not post, so nothing is counted twice.
   - *CAD equivalent* takes its magnitude from the middleware's `cadAmount` and its sign from the ledger `amount` (debit − credit, checked server-side). CAD-base lines use `amount` itself. The middleware's `cadAmount` is unsigned on journal-entry credit lines. Data Health lists every line where the sign came from the ledger, and lines without a CAD equivalent are reported, never converted.
-  - *Commitments* are the unbilled amount of approved, open IT purchase orders (see IT Budget & Payment Monitoring). The figure is bounded, not guessed, where a mixed PO is partly billed.
+  - *Hard Commitments* are the unbilled amount of approved, open purchase orders on the natural accounts in scope (see IT Budget & Payment Monitoring). The figure is bounded, not guessed, where a mixed PO is partly billed.
+  - *Total Forecast* = Actuals + Hard Commitments (the upper bound where a PO is bounded, with the lower bound alongside). *Budget Available* = Budget − Total Forecast and *Budget Available %* = Budget Available ÷ Budget × 100; both stay N/A without an approved budget. No budget is spread, phased or inferred from transactions.
   - *Budget records* in the transaction feed (record types containing "budget") are never spend. They are listed per transaction and never summed, and are not used as the approved budget while pending approval.
   - The *fiscal year* is assumed to run April–March. Comparisons are with the same period last year, and show N/A (not zero) for periods before the data start.
 - **N/A — Data Required** (shown with the reason, never as zero):
-  - Approved budget, remaining budget, available budget, utilization, variance and budget alerts: the middleware budget endpoint answers 403 for this key (missing `budget:read`). This is a source-access limitation. The dashboard does not widen its own access: the middleware owner would grant that read scope, or Finance would confirm another approved budget source.
+  - Budget, Budget Available, Budget Available %, remaining budget, utilization, variance and budget alerts: the middleware budget endpoint answers 403 for this key (missing `budget:read`). This is a source-access limitation. The dashboard does not widen its own access: the middleware owner would grant that read scope, or Finance would confirm another approved budget source.
   - Scheduled for payment: no payment-run or scheduled-payment field is exposed.
   - Year-end forecast: no approved forecast source. The run-rate projection is arithmetic only.
   - Cost centre and expense category: empty on every middleware line.
@@ -252,6 +259,6 @@ Keep the port visibility **Private**: never switch it to Public or Organization.
 
 To run elsewhere, configure `MIDDLEWARE_BASE_URL`, `MIDDLEWARE_API_KEY` and `DASHBOARD_ACCESS_TOKEN` as hosted secrets and run `npm run dashboard` (`HOST`/`PORT` optional; default `127.0.0.1:8080`) behind the organization's SSO.
 
-IT totals use the GL-account mapping in `public/it/mapping.mjs`; Finance should confirm it. Cost centre and expense category are read on every line and reported as not populated while they are empty.
+IT totals cover the natural accounts under the NetSuite parent chosen in the dashboard (or `NATURAL_ACCOUNT_SCOPE_ROOT`); Finance should confirm that parent. Cost centre and expense category are read on every line and reported as not populated while they are empty.
 
 **No**: POST/PUT/PATCH/DELETE to middleware, credential exposure, production tests without approval, financial raw-data logging, database, background job, ETL, fake data in dashboard, deployment or merge without review.

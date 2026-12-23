@@ -1,12 +1,12 @@
 // IT Budget & Transaction Dashboard: pure, tested calculations over middleware lines held in memory.
 // Rules:
-// - Actuals are GL postings on mapped IT accounts (all record types), so nothing is counted twice:
+// - Actuals are GL postings on the natural accounts in scope (all record types), so nothing is counted twice:
 //   purchase orders and unapproved documents do not post, and payable/tax lines sit on other accounts.
 // - Cross-currency totals use only the middleware's CAD equivalent, signed by the ledger (see itCad).
 // - Anything that needs data the middleware does not provide is returned as na(reason), never as zero.
 import { formatCad } from '../executive.mjs';
 import { DATA_START, FISCAL, IT_MAPPING } from './mapping.mjs';
-import { categoriesOf, describeAccount, naturalAccountFields, resolveMapping } from './accounts.mjs';
+import { categoriesOf, describeAccount, isExpenseType, naturalAccountFields, resolveMapping, scopeEntry, scopeIndex } from './accounts.mjs';
 
 export { formatCad };
 
@@ -177,14 +177,15 @@ export function loadPlan(fy, today, startMonth = FISCAL.startMonth, dataStart = 
 }
 
 // ---------- classification ----------
-const ACCOUNTS = mapping => new Map(mapping.accounts.map((a, slot) => [a.number, { ...a, slot }]));
 const accountCache = new WeakMap();
 function accountIndex(mapping) {
   let index = accountCache.get(mapping);
-  if (!index) { index = ACCOUNTS(mapping); accountCache.set(mapping, index); }
+  if (!index) { index = scopeIndex(mapping.accounts.map((a, slot) => (a.slot === undefined ? { ...a, slot } : a))); accountCache.set(mapping, index); }
   return index;
 }
 export const itAccountNumbers = (mapping = IT_MAPPING) => mapping.accounts.map(a => a.number);
+/** NetSuite internal ids of the scope's natural accounts (the line filter used to load them). */
+export const itAccountIds = (mapping = IT_MAPPING) => mapping.accounts.map(a => a.id).filter(Boolean).map(String);
 // The approved list holds identifiers only; names and categories come from NetSuite. Once lines are loaded,
 // resolveItMapping names every account from them, and itAccount(row) then answers from that resolution even when
 // called with the identifier-only list, so every view, report and export groups the same way.
@@ -218,25 +219,25 @@ function nameFromRow(entry, row, mapping) {
 }
 export function itAccount(row, mapping = IT_MAPPING) {
   const active = mapping.resolved ? mapping : resolutions.get(mapping) ?? mapping;
-  const entry = accountIndex(active).get(String(row?.accountNumber ?? '')) ?? null;
+  const { byId, byNumber } = accountIndex(active);
+  const entry = scopeEntry(row, byId, byNumber);
   if (!entry || entry.category) return entry;
   return nameFromRow(entry, row, active);
 }
-/** The approved accounts as named and grouped from NetSuite (identifier-only placeholders until lines load). */
+/** The scope's accounts as named and grouped from NetSuite (identifier-only placeholders until lines load). */
 export const itAccounts = (mapping = IT_MAPPING) => {
   const active = mapping.resolved ? mapping : resolutions.get(mapping) ?? resolveMapping(mapping, []);
   return active.accounts;
 };
-/** The account still sits under the IT parent in the chart of accounts (runtime check of the mapping). */
+/** The account still sits under the scope root in the NetSuite hierarchy (runtime check of the discovered scope). */
 export function underItParent(row, mapping = IT_MAPPING) {
   return describeAccount(row, mapping).underRoot;
 }
-const EXPENSE_TYPE = /^(expense|other expense)$/i;
 
-/** A posted GL line on a mapped IT expense account: the only lines counted as actual expenditure. */
+/** A posted GL line on an expense-type natural account in scope: the only lines counted as actual expenditure. */
 export function isItActual(row, mapping = IT_MAPPING) {
   return row?.glPosting === true && row.voided !== true && row.isSummaryLine !== true && !isBudgetEntry(row) &&
-    itAccount(row, mapping) !== null && EXPENSE_TYPE.test(String(row.accountType ?? '').trim()) &&
+    itAccount(row, mapping) !== null && isExpenseType(row.accountType) &&
     typeof row.amount === 'number' && Number.isFinite(row.amount);
 }
 
@@ -347,7 +348,7 @@ export function summarize(rows, vendors, mapping = IT_MAPPING) {
   s.large.sort((a, b) => itCad(b) - itCad(a));
   const total = s.withCad ? s.cad : 0;
   s.cad = s.withCad ? s.cad : null;
-  // Category order follows the approved account order, so colours follow the category, never its rank.
+  // Category order follows the account-number order, so colours follow the category, never its rank.
   s.categories = [...s.byCategory.values()].sort((a, b) => a.slot - b.slot)
     .map(c => ({ ...c, accounts: [...c.accounts], share: total ? c.cad / total : null }));
   s.accounts = ranked(s.byAccount, total);
@@ -463,7 +464,7 @@ export function heatmap(rows, months, rowKey, loadedMonths, order = null) {
 export function buildItView(input) {
   const {
     rows = [], priorRows = [], poRows = [], vendors = new Map(), filters = {}, fy, period = 'ytd', today,
-    startMonth = FISCAL.startMonth, load = {}, sources = {}
+    startMonth = FISCAL.startMonth, load = {}, sources = {}, coverage = null, discovery = null
   } = input;
   // Natural accounts named and grouped from NetSuite (the loaded lines), never from text typed in the dashboard.
   const mapping = input.mapping?.resolved ? input.mapping : resolveItMapping(input.mapping ?? IT_MAPPING, rows, priorRows, poRows);
@@ -537,7 +538,7 @@ export function buildItView(input) {
     heat, heatAccount, anomalies: anomalies(series.map(p => ({ ...p, partial: p.partial || p.future }))),
     duplicates: possibleDuplicates(actualRows, vendors),
     budgetEntries: budgetEntries(scoped, mapping),
-    loadComplete, load, sources
+    loadComplete, load, sources, coverage, discovery
   };
   view.health = dataHealth(view, { rows: scoped, actualRows: fyActualRows, poRows, vendors, mapping });
   view.kpis = kpis(view);
@@ -586,13 +587,13 @@ function kpis(view) {
     {
       id: 'budget', label: 'Approved Budget', icon: 'budget', value: BUDGET_NA, status: budget,
       note: 'Source-access limitation, not a zero budget.' + (view.budgetEntries.list.length ? ` ${view.budgetEntries.list.length} IT budget transaction${view.budgetEntries.list.length === 1 ? '' : 's'} in the feed, ${view.budgetEntries.approved ? `${view.budgetEntries.approved} approved` : 'none approved'}; not used.` : ''),
-      formula: 'Σ approved IT budget for the fiscal year (by IT account or cost centre), from an authorised budget source.'
+      formula: 'Σ approved budget for the fiscal year on the natural accounts in scope (matched by account, fiscal year, period, entity, currency and budget version), from an authorised budget source.'
     },
     {
       id: 'actual', label: 'Actual Expenditure', icon: 'actual', value: ledger.state === 'loading' ? loadingValue('Ledger lines are loading.') : ledger.state === 'zero' ? 0 : actual.cad, change, changeLabel: priorLabel,
       status: ledger, partial: ledger.state === 'partial',
       note: `${actual.lines.toLocaleString()} posted GL lines · ${range.label}`,
-      formula: 'Σ CAD equivalent of posted, non-voided GL lines on mapped IT accounts dated in the period (ledger sign). Purchase orders and unapproved documents do not post and are excluded.'
+      formula: 'Σ CAD equivalent of posted, non-voided GL lines on the natural accounts in scope dated in the period (ledger sign). Purchase orders and unapproved documents do not post and are excluded.'
     },
     // Replaced by the purchase-order commitment model once settlement documents are applied (payments.mjs).
     { id: 'commitments', label: 'Outstanding PO Commitments', icon: 'commit', value: loadingValue('Open purchase-order balances are loading.'), status: dataStatus('loading', 'Loading open purchase orders…'),
@@ -616,7 +617,9 @@ export const RULES = Object.freeze([
   { id: 'missingBudget', label: 'IT account without an approved budget', needs: 'budget' },
   { id: 'costCentre', label: 'IT transaction without a cost centre', needs: 'costCentre' },
   { id: 'load', label: 'Data not fully loaded for the period' },
-  { id: 'mapping', label: 'Mapped account no longer under the IT parent account' },
+  { id: 'scope', label: 'Natural account scope not selected, or followed a NetSuite rename' },
+  { id: 'coverage', label: 'GL lines in the period on natural accounts not yet discovered' },
+  { id: 'mapping', label: 'Scope account no longer under the scope root (NetSuite reorganization)' },
   { id: 'yoy', label: `Spend changed ±${THRESHOLDS.yoyChange * 100}% or more on the same period last year` },
   { id: 'anomaly', label: `Month more than ±${THRESHOLDS.anomalyRatio * 100}% from its trailing 3-month average` },
   { id: 'vendor', label: `One vendor with ${THRESHOLDS.vendorShare * 100}% or more of IT spend` },
@@ -639,9 +642,13 @@ function alerts(view) {
   const keys = rows => rows.map(r => r.lineKey);
   const push = (rule, severity, title, detail, lineKeys = [], extra = {}) => out.push({ rule, severity, title, detail, lineKeys, ...extra });
   if (!view.loadComplete) push('load', 'critical', 'Figures are partial', `${health.completeness.loadedMonths} of ${health.completeness.months} months loaded for the fiscal year. Use “Load more” to complete them.`);
-  if (health.mapping.idMismatch.length) push('mapping', 'critical', `${health.mapping.idMismatch.length} natural account(s) with a different NetSuite internal id`, `${health.mapping.idMismatch.map(a => `${a.number}: approved ${a.id}, seen ${a.seenIds.join('/')}`).join('; ')}. Confirm the approved IT account list with Finance.`);
+  if (!view.mapping.parent) push('scope', 'critical', 'Natural account scope not selected', 'Choose the NetSuite parent account whose natural accounts this dashboard reports. Until then every figure is N/A.');
+  if (view.mapping.note) push('scope', 'info', 'Natural account scope followed a NetSuite change', view.mapping.note);
+  if (view.coverage?.state === 'gap') push('coverage', 'warning', `${num0(view.coverage.missing)} GL line(s) in the period are on accounts not yet discovered`, `${view.coverage.text} They may or may not belong to the scope: discover the months they fall in (Data Health).`);
+  if (view.discovery?.incomplete?.length) push('coverage', 'warning', `Account discovery incomplete for ${view.discovery.incomplete.join(', ')}`, 'The middleware did not return every line of these months; accounts used only there may be missing. Retry from Data Health.');
+  if (health.mapping.idMismatch.length) push('mapping', 'critical', `${health.mapping.idMismatch.length} natural account(s) whose lines carry a different internal id or number`, `${health.mapping.idMismatch.map(a => `${a.number}: discovered id ${a.id}, seen ${a.seenIds.join('/')}`).join('; ')}. Refresh the account discovery.`);
   if (!health.categories.reconciled) push('load', 'critical', 'Natural account groups do not add back to posted actual', `Σ groups ${formatCad(health.categories.sum)} vs actual ${formatCad(health.categories.total)}.`);
-  if (health.mapping.mismatched.length) push('mapping', 'critical', `${health.mapping.mismatched.length} line(s) on mapped accounts outside the IT parent`, 'The chart of accounts may have changed. Review the IT mapping.', keys(health.mapping.mismatched));
+  if (health.mapping.mismatched.length) push('mapping', 'critical', `${health.mapping.mismatched.length} line(s) on scope accounts now outside “${view.mapping.parent}”`, 'NetSuite reorganized these accounts after they were discovered. Refresh the account discovery.', keys(health.mapping.mismatched));
   if (view.duplicates.length) push('duplicate', 'warning', `${view.duplicates.length} possible duplicate bill group${view.duplicates.length === 1 ? '' : 's'}`, 'Same vendor, date, currency and amount on different bills.', view.duplicates.flatMap(g => keys(g.rows)));
   if (view.change !== null && Math.abs(view.change) >= THRESHOLDS.yoyChange) push('yoy', 'warning', `IT spend ${view.change > 0 ? 'up' : 'down'} ${Math.round(Math.abs(view.change) * 100)}% on last year`, `${formatCad(view.prior.summary.cad, { compact: true })} → ${formatCad(actual.cad, { compact: true })} for the same period.`);
   for (const a of view.anomalies.filter(x => view.range.months.includes(x.month))) {
@@ -664,6 +671,8 @@ function alerts(view) {
   push('overBudget', 'info', 'Budget-based alerts unavailable', BUDGET_NA.reason + ' ' + BUDGET_NA.needs);
   return out.sort((a, b) => SEVERITY[a.severity] - SEVERITY[b.severity]);
 }
+
+const num0 = n => Number(n ?? 0).toLocaleString('en-CA');
 
 // ---------- data health ----------
 function dataHealth(view, { rows, actualRows, poRows, vendors, mapping }) {
@@ -689,7 +698,8 @@ function dataHealth(view, { rows, actualRows, poRows, vendors, mapping }) {
       // Natural accounts as NetSuite names them; approved ids checked against the ids on the lines.
       items: mapping.accounts, groups: mapping.groups ?? [],
       unseen: mapping.accounts.filter(a => a.named === false), idMismatch: mapping.accounts.filter(a => a.idMatches === false),
-      fields: naturalAccountFields(mapping)
+      fields: naturalAccountFields(mapping, { sources: view.sources, coverage: view.coverage }),
+      parent: mapping.parent, how: mapping.how ?? null, note: mapping.note ?? null, months: mapping.months ?? []
     },
     // Category totals must add back to posted IT expenditure (every actual line has exactly one category).
     categories: (() => {

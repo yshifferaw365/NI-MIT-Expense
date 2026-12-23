@@ -6,6 +6,7 @@ import { createHash, timingSafeEqual } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import { pathToFileURL } from 'node:url';
 import { LINES_PATH, MiddlewareError, middlewareGet, readMiddlewareConfig } from '../lib/middleware-client.mjs';
+import { MONTH_PATTERN, createDiscovery, isoToday } from './account-discovery.mjs';
 
 const PAGE_LIMITS = new Set([10, 25, 50, 100, 250, 500]); // per middleware request; the browser pages with `cursor`
 const DEFAULT_PAGE_LIMIT = 100;
@@ -13,9 +14,13 @@ const RECORD_TYPE_PATTERN = /^[a-z]{1,40}$/; // NetSuite record types, e.g. vend
 const DATE_PATTERN = /^\d{4}-\d{2}-\d{2}$/;
 const CURSOR_PATTERN = /^[A-Za-z0-9+/_=-]{1,512}$/; // opaque meta.nextCursor from the middleware
 const ACCOUNT_LIST_PATTERN = /^\d{3,8}(,\d{3,8}){0,29}$/; // GL account numbers, comma separated (confirmed filter)
+const ACCOUNT_ID_LIST_PATTERN = /^\d{1,12}(,\d{1,12}){0,49}$/; // NetSuite account internal ids, comma separated (confirmed filter)
 const TRANSACTION_LIST_PATTERN = /^\d{1,12}(,\d{1,12}){0,99}$/; // NetSuite internal ids, comma separated
 const TRANSACTIONS_PATH = '/api/v1/transactions';
 const BUDGET_PATH = '/api/v1/budget';
+// A natural-account (chart of accounts) endpoint, checked for availability only. Today it answers 404, so the
+// dashboard discovers natural accounts from GL lines instead (server/account-discovery.mjs).
+const NATURAL_ACCOUNTS_PATH = '/api/v1/accounts';
 
 function isCalendarDate(value) {
   if (!DATE_PATTERN.test(value)) return false;
@@ -51,6 +56,12 @@ export function parseLinesQuery(searchParams) {
   if (accountNumber) {
     if (!ACCOUNT_LIST_PATTERN.test(accountNumber)) return { error: 'accountNumber must be one or more GL account numbers, comma separated.' };
     params.accountNumber = accountNumber;
+  }
+  // Natural accounts by NetSuite internal id: the scope discovered from the GL (confirmed filter).
+  const accountId = searchParams.get('accountId');
+  if (accountId) {
+    if (!ACCOUNT_ID_LIST_PATTERN.test(accountId)) return { error: 'accountId must be 1 to 50 NetSuite account internal ids, comma separated.' };
+    params.accountId = accountId;
   }
   // All GL lines of up to 100 transactions (drill-down to the full source document; confirmed filter).
   const transactionId = searchParams.get('transactionId');
@@ -165,7 +176,7 @@ const STATIC_FILES = {
   // NI-MIT IT Budget & Transaction Dashboard
   '/it': { file: new URL('../public/it/index.html', import.meta.url), type: 'text/html; charset=utf-8' },
   '/it/': { file: new URL('../public/it/index.html', import.meta.url), type: 'text/html; charset=utf-8' },
-  ...Object.fromEntries(['app', 'model', 'mapping', 'charts', 'ui', 'views', 'drill', 'workbook', 'report', 'payments', 'evidence', 'accounts'].map(name => [
+  ...Object.fromEntries(['app', 'model', 'mapping', 'charts', 'ui', 'views', 'drill', 'workbook', 'report', 'payments', 'evidence', 'accounts', 'scope'].map(name => [
     `/it/${name}.mjs`, { file: new URL(`../public/it/${name}.mjs`, import.meta.url), type: 'text/javascript; charset=utf-8' }
   ]))
 };
@@ -246,7 +257,7 @@ export function toTransactionHeader(header) {
 }
 
 // Reports whether a middleware source can be read with this key. Status only: no data is returned.
-async function checkSource(config, path, fetchFn) {
+async function checkSource(config, path, fetchFn, scope = 'budget:read') {
   const checkedAt = new Date().toISOString();
   try {
     const { httpStatus } = await middlewareGet(config, path, { limit: 1 }, fetchFn);
@@ -255,7 +266,7 @@ async function checkSource(config, path, fetchFn) {
   } catch (error) {
     const httpStatus = error?.httpStatus ?? null;
     console.log(`GET ${path} -> ${error?.code ?? 'ERROR'} (availability check)`);
-    const reason = httpStatus === 403 ? 'Not authorized for this API key (requires the budget:read scope).'
+    const reason = httpStatus === 403 ? `Not authorized for this API key (requires the ${scope} scope).`
       : httpStatus === 404 ? 'Endpoint not found on the middleware.'
         : 'Unavailable: ' + (error?.code ?? 'request failed') + '.';
     return { path, available: false, httpStatus, checkedAt, reason };
@@ -291,6 +302,7 @@ export function createDashboardHandler(env, { fetchFn = fetch, readStatic = file
     throw new Error('Set DASHBOARD_ACCESS_TOKEN (at least 32 characters) as a private secret before starting the dashboard.');
   }
   const expectedTokenDigest = digest(token);
+  const discovery = createDiscovery();
 
   return async function handle(req, res) {
     if (req.method !== 'GET') return send(res, 405, { error: 'Read-only: only GET is allowed.' }, { Allow: 'GET' });
@@ -299,7 +311,7 @@ export function createDashboardHandler(env, { fetchFn = fetch, readStatic = file
     const asset = STATIC_FILES[url.pathname];
     if (asset) return send(res, 200, await readStatic(asset.file), { 'Content-Type': asset.type });
 
-    if (!['/api/lines', '/api/transactions', '/api/documents', '/api/sources', '/api/meta'].includes(url.pathname)) return send(res, 404, { error: 'Not found.' });
+    if (!['/api/lines', '/api/transactions', '/api/documents', '/api/sources', '/api/meta', '/api/accounts', '/api/periods'].includes(url.pathname)) return send(res, 404, { error: 'Not found.' });
     if (!isAuthorized(req, expectedTokenDigest)) {
       return send(res, 401, { error: 'Unauthorized.' }, { 'WWW-Authenticate': 'Bearer' });
     }
@@ -309,11 +321,43 @@ export function createDashboardHandler(env, { fetchFn = fetch, readStatic = file
         readOnly: true,
         environment: env.CODESPACE_NAME ? 'GitHub Codespaces (private preview)' : 'Local server',
         user: env.GITHUB_USER || null,
+        // Optional deployment setting: the NetSuite parent (name path) used as the scope until a user chooses one.
+        scopeRoot: env.NATURAL_ACCOUNT_SCOPE_ROOT?.trim() || null,
         serverTime: new Date().toISOString()
       });
     }
     if (url.pathname === '/api/sources') {
-      return send(res, 200, { budget: await checkSource(config, BUDGET_PATH, fetchFn) });
+      const [budget, naturalAccounts] = await Promise.all([checkSource(config, BUDGET_PATH, fetchFn), checkSource(config, NATURAL_ACCOUNTS_PATH, fetchFn, 'account read')]);
+      return send(res, 200, { budget, naturalAccounts });
+    }
+    // Natural accounts with GL lines in one month: id, number, name path, type and line counts. Never amounts.
+    if (url.pathname === '/api/accounts') {
+      const month = url.searchParams.get('month') ?? '';
+      const today = isoToday();
+      if (!MONTH_PATTERN.test(month) || month > today.slice(0, 7)) return send(res, 400, { error: 'month must be YYYY-MM, not in the future.' });
+      try {
+        const result = await discovery.month(config, month, { refresh: url.searchParams.get('refresh') === '1', fetchFn, today });
+        console.log(`GET ${LINES_PATH} (account discovery ${month}) -> ${result.cached ? 'cached' : `${result.requests} requests`}, ${result.accounts.length} accounts, ${result.lines} lines${result.complete ? '' : ' (incomplete)'}`);
+        return send(res, 200, { ...result, source: { method: 'GET', path: LINES_PATH, basis: 'Distinct GL accounts on the month’s lines (all record types and subsidiaries)' } });
+      } catch (error) {
+        const message = error instanceof MiddlewareError ? error.message : 'Middleware request failed.';
+        console.error('Account discovery failed: ' + (error instanceof MiddlewareError ? error.code : 'UNEXPECTED'));
+        return send(res, error?.code === 'NETWORK_TIMEOUT' ? 504 : 502, { error: message });
+      }
+    }
+    // Fiscal years that hold GL lines (counts only).
+    if (url.pathname === '/api/periods') {
+      const startMonth = Number(url.searchParams.get('startMonth') ?? 4);
+      if (!Number.isInteger(startMonth) || startMonth < 1 || startMonth > 12) return send(res, 400, { error: 'startMonth must be 1 to 12.' });
+      try {
+        const result = await discovery.periods(config, { startMonth, refresh: url.searchParams.get('refresh') === '1', fetchFn });
+        console.log(`GET ${LINES_PATH} (period discovery) -> ${result.cached ? 'cached' : `${result.requests} count requests`}, ${result.years.length} fiscal years`);
+        return send(res, 200, { ...result, source: { method: 'GET', path: LINES_PATH, basis: 'meta.total line counts per fiscal year' } });
+      } catch (error) {
+        const message = error instanceof MiddlewareError ? error.message : 'Middleware request failed.';
+        console.error('Period discovery failed: ' + (error instanceof MiddlewareError ? error.code : 'UNEXPECTED'));
+        return send(res, error?.code === 'NETWORK_TIMEOUT' ? 504 : 502, { error: message });
+      }
     }
     if (url.pathname === '/api/documents') {
       const parsedDocs = parseDocumentsQuery(url.searchParams);

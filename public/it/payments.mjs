@@ -231,27 +231,39 @@ export function settlementStatus(p, value) {
   return dataStatus('complete', `All ${p.invoices.length} posted bills classified from source fields.`);
 }
 
-/** Remaining, available and utilization. budget is a number or N/A; commitments carries {low, high}. */
+/**
+ * The budget report measures (NetSuite budget-vs-actual structure). budget is a number or N/A; commitments carries {low, high}.
+ *   Total Forecast      = Actuals + Hard Commitments (open, approved PO unbilled amounts); needs no budget.
+ *   Budget Available    = Budget − Total Forecast  (= remaining − commitments)
+ *   Budget Available %  = Budget Available ÷ Budget × 100
+ *   Remaining           = Budget − Actuals;  Utilization = Actuals ÷ Budget
+ * Where a mixed PO can only be bounded, the forecast uses the upper bound and the lower bound is kept alongside.
+ */
 export function budgetPosition({ budget, actual, commitments }) {
+  const low = commitments?.low ?? null, high = commitments?.high ?? null;
+  const totalForecast = typeof actual !== 'number' ? na('Posted actuals are not available for the period.')
+    : high === null ? na('Hard commitments (open purchase orders) are not loaded yet.') : round2(actual + high);
+  const totalForecastLow = typeof actual === 'number' && low !== null ? round2(actual + low) : null;
   if (isNA(budget) || typeof budget !== 'number') {
     const reason = isNA(budget) ? budget : APPROVED_BUDGET_NA;
     return {
-      budget: reason,
+      budget: reason, totalForecast, totalForecastLow,
       remaining: na('Needs the approved budget. ' + reason.reason, reason.needs),
-      available: na('Needs the approved budget (remaining − outstanding commitments). ' + reason.reason, reason.needs),
+      available: na('Needs the approved budget (budget − total forecast). ' + reason.reason, reason.needs),
+      availablePct: na('Needs the approved budget (budget available ÷ budget). ' + reason.reason, reason.needs),
       utilization: na('Needs the approved budget (posted actuals ÷ approved budget). ' + reason.reason, reason.needs)
     };
   }
   if (typeof actual !== 'number') {
     const pending = na('Posted actuals are not available for the period.');
-    return { budget, remaining: pending, available: pending, utilization: pending };
+    return { budget, totalForecast, totalForecastLow, remaining: pending, available: pending, availablePct: pending, utilization: pending };
   }
   const remaining = round2(budget - actual);
-  const low = commitments?.low ?? null, high = commitments?.high ?? null;
   const available = low === null ? na('Outstanding commitments are not loaded yet.') : round2(remaining - high);
   return {
-    budget, remaining,
+    budget, remaining, totalForecast, totalForecastLow,
     available, availableHigh: low === null ? null : round2(remaining - low), // the range only differs while some PO commitments are bounded
+    availablePct: typeof available === 'number' && budget ? available / budget : na('Needs a non-zero approved budget.'),
     utilization: budget ? actual / budget : null
   };
 }
@@ -394,7 +406,7 @@ export function paymentKpis(p) {
       formula: 'Σ approved IT budget for the fiscal year, from an authorised budget source.' },
     { id: 'actual', label: 'Actual Expenditure (posted)', icon: 'actual', value: p.ledger.state === 'loading' ? loadingValue('Ledger lines are loading.') : p.ledger.state === 'zero' ? 0 : t.actual, status: p.ledger, partial: p.ledger.state === 'partial',
       note: `${plural(p.invoices.length, 'vendor bill')} · ${plural(p.journals.length, 'journal')} · ${plural(p.credits.length, 'vendor credit')}`,
-      formula: 'Σ CAD equivalent of posted, non-voided GL lines on mapped IT accounts dated in the period (ledger sign). Purchase orders and unapproved documents do not post.' },
+      formula: 'Σ CAD equivalent of posted, non-voided GL lines on the natural accounts in scope dated in the period (ledger sign). Purchase orders and unapproved documents do not post.' },
     { id: 'paid', label: 'Paid Expenditure', icon: 'paid', value: settled(t.paid), status: st(t.paid), partial: st(t.paid).state === 'partial',
       note: `${plural(p.invoices.filter(i => i.itPaid > CENT).length, 'bill')} settled${t.proRata ? ` · ${t.proRata} pro-rata` : ''}${waiting}`,
       formula: 'Σ IT amount of posted vendor bills × share settled. “Paid In Full” bills (source status) count in full; for open bills the share is amount paid ÷ bill total from the source document. Cash payments are not themselves expenditure.' },
@@ -407,6 +419,12 @@ export function paymentKpis(p) {
     { id: 'commitments', label: 'Outstanding PO Commitments', icon: 'commit', value: commitmentValue(c, cs), status: cs, partial: cs.state === 'partial',
       secondary: c.boundedCount && c.high !== null ? { label: 'Upper bound', value: c.high } : null, note: commitmentKpiText(c),
       formula: 'Σ unbilled amount (NetSuite amountunbilled) of approved, open IT purchase orders, IT share in CAD at the PO’s own CAD rate. Billed amounts are posted actuals, so nothing is counted twice.' },
+    { id: 'totalForecast', label: 'Total Forecast', icon: 'trend', value: isNA(pos.totalForecast) && cs.state === 'loading' ? loadingValue('Hard commitments are loading.') : pos.totalForecast,
+      status: isNA(pos.totalForecast) ? (cs.state === 'loading' ? cs : dataStatus('unavailable', pos.totalForecast.reason)) : p.ledger.state === 'complete' && (cs.state === 'complete' || cs.state === 'zero') ? dataStatus('complete', 'Actuals + hard commitments.') : p.ledger.state !== 'complete' ? p.ledger : cs,
+      partial: p.ledger.state === 'partial' || cs.state === 'partial',
+      secondary: typeof pos.totalForecastLow === 'number' && typeof pos.totalForecast === 'number' && pos.totalForecastLow !== pos.totalForecast ? { label: 'Lower bound', value: pos.totalForecastLow } : null,
+      note: 'Actuals + hard commitments (no approved forecast source)',
+      formula: 'Posted actuals + hard commitments (unbilled amount of approved, open purchase orders), as in the NetSuite budget-vs-actual report. Not an approved forecast: none is exposed by the middleware.' },
     { id: 'remaining', label: 'Remaining Budget', icon: 'remaining', value: pos.remaining, status: isNA(pos.remaining) ? needsBudget : dataStatus('complete', 'Approved budget − posted actuals.'),
       secondary: plan ? { label: 'Against planning reference (unverified)', value: plan.remaining } : null,
       note: isNA(pos.remaining) ? 'Approved budget − posted actuals: needs the approved budget.' : null,
@@ -415,6 +433,9 @@ export function paymentKpis(p) {
       secondary: plan && plan.available !== null ? { label: 'Against planning reference (unverified)', value: plan.available } : null,
       note: isNA(pos.available) ? 'Remaining − outstanding commitments: needs the approved budget.' : typeof pos.availableHigh === 'number' && pos.availableHigh !== pos.available ? `Up to ${formatCad(pos.availableHigh, { compact: true })} if bounded POs resolve low` : null,
       formula: 'Remaining budget − outstanding PO commitments. Paid, unpaid and in-process amounts are already inside posted actuals and are not deducted again.' },
+    { id: 'availablePct', label: 'Budget Available %', icon: 'gauge', value: pos.availablePct, format: 'pct', status: isNA(pos.availablePct) ? needsBudget : cs.state === 'complete' || cs.state === 'zero' ? dataStatus('complete', 'Budget available ÷ budget.') : cs,
+      note: isNA(pos.availablePct) ? 'Budget available ÷ budget × 100: needs the approved budget.' : null,
+      formula: 'Budget available ÷ approved budget × 100, where budget available = budget − total forecast.' },
     { id: 'utilization', label: 'Budget Utilization', icon: 'gauge', value: pos.utilization, format: 'pct', status: isNA(pos.utilization) ? needsBudget : p.ledger,
       note: isNA(pos.utilization) ? 'Posted actuals ÷ approved budget: needs the approved budget.' : null,
       formula: 'Posted actuals ÷ approved budget. Committed utilization adds outstanding commitments to the numerator.' },

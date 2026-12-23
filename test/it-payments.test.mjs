@@ -5,13 +5,16 @@ import {
   APPROVED_BUDGET_NA, SCHEDULED_NA, budgetPosition, classifyInvoice, commitmentDisplay, commitmentStatus, commitmentValue, documentsNeeded, invoiceSettlement, paymentPosition,
   planningPosition, poCommitments, settlementStatus
 } from '../public/it/payments.mjs';
+import { useSyntheticScope } from './fixtures/synthetic-scope.mjs';
+
+useSyntheticScope();
 
 // Synthetic fixtures only: invented documents, vendors and amounts.
 const TODAY = '2026-06-30';
 let n = 0;
 const line = (o = {}) => ({
   lineKey: 'L' + (++n), transactionId: 'T' + n, tranId: 'DOC-' + n, tranDate: '2026-05-10', postingPeriod: 'May 2026', recordType: 'vendorbill',
-  status: 'AP Invoice : Open', subsidiary: 'Sub A', accountNumber: '5154', accountName: 'Expense : Information Technology : Software Licensing',
+  status: 'AP Invoice : Open', subsidiary: 'Sub A', accountNumber: '7104', accountName: 'Synthetic Expense : Synthetic Technology : Syn Licences',
   accountType: 'Expense', amount: 100, cadAmount: 100, baseCurrency: 'CAD', glPosting: true, voided: false, isSummaryLine: false, isClosed: false, ...o
 });
 const header = (status, o = {}) => ({ status, dueDate: '2026-06-15', entity: 'Vendor A', recordType: 'vendorbill', ...o });

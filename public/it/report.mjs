@@ -380,7 +380,7 @@ function methodologySection(dim) {
     `Reporting scope: ${scopeText()}.`,
     `Drill path: ${[R.spec.title, ...R.crumbs.map(c => (c.dim ? `${DIMENSIONS[c.dim].label} = ${c.label}` : c.label))].join(' › ')}; now broken down by ${DIMENSIONS[dim]?.label.toLowerCase() ?? dim}.`,
     'Currency: amounts are the middleware CAD equivalent; no exchange rate is applied in the dashboard. Lines without a CAD equivalent are counted but excluded from CAD totals. The sign always follows the ledger (debit − credit).',
-    `IT scope: ${m.basis}, ${m.accounts.length} approved natural accounts (numbers and internal ids) under “${m.parent}” (version ${m.version}; ${m.status}). Names, parents and groups are read from NetSuite on the loaded lines; no Natural Account Group field is available, so groups follow the NetSuite hierarchy below that parent.`,
+    `Natural account scope: ${m.basis}. ${m.accounts.length} natural account(s) under “${m.parent ?? 'no scope selected'}”, discovered from GL lines of ${m.months?.length ? `${m.months[0]} – ${m.months.at(-1)}` : 'no month yet'} (${m.status}). Names, parents and groups are read from NetSuite on the loaded lines; no Natural Account Group field is available, so groups follow the NetSuite hierarchy below that parent.`,
     `Product or service: taken only from a genuine NetSuite item on the line or a unique, unconfirmed planning-workbook suggestion; otherwise “${UNIDENTIFIED}”. Memo text is shown, never used to classify.`,
     `Completeness: ${h.completeness.loadedMonths} of ${h.completeness.months} fiscal-year months loaded${v.loadComplete ? '' : ' (figures partial)'}; prior year ${h.completeness.priorLoaded} of ${h.completeness.priorMonths} months.`,
     ...(R.spec.notes ?? [])
@@ -443,7 +443,7 @@ function completenessSection(rows, t, b) {
     const c = h.categories;
     add('Natural account groups add back to posted IT actual', `Σ ${fmt(c.sum)} across ${num(c.count)} groups vs ${fmt(c.total)}`, c.reconciled ? 'ok' : 'critical', c.reconciled ? 'Reconciled' : 'Check');
   }
-  if (h?.mapping?.idMismatch) add('Approved natural-account internal ids match NetSuite', h.mapping.idMismatch.length ? h.mapping.idMismatch.map(a => `${a.number}: approved ${a.id}, seen ${a.seenIds.join('/')}`).join('; ') : `${num(h.mapping.items.filter(a => a.named).length)} of ${num(h.mapping.items.length)} accounts seen; all ids match`,
+  if (h?.mapping?.idMismatch) add('Natural-account internal ids and numbers match the loaded lines', h.mapping.idMismatch.length ? h.mapping.idMismatch.map(a => `${a.number}: discovered ${a.id}, seen ${a.seenIds.join('/')}`).join('; ') : `${num(h.mapping.items.filter(a => a.named).length)} of ${num(h.mapping.items.length)} accounts seen; all ids match`,
     h.mapping.idMismatch.length ? 'critical' : 'ok', h.mapping.idMismatch.length ? 'Check' : 'Verified');
   add('CAD equivalents in this selection', `${num(t.lines - t.missingCad)} of ${num(t.lines)} lines`, t.missingCad ? 'warning' : 'ok', t.missingCad ? `${num(t.missingCad)} excluded (N/A)` : 'Complete');
   if (b) {
@@ -548,7 +548,7 @@ function evidenceSections(ev) {
     const rows = d.accounts.map(a => Object.assign([a.group, a.number, a.name ?? 'Not seen on loaded lines', a.id ?? '—',
       a.idMatches === false ? { node: chip('critical', 'Id differs'), text: 'Id differs' } : a.named ? { node: chip('ok', 'Verified'), text: 'Verified' } : { node: chip('na', 'No lines'), text: 'No lines' },
       amountCell(a.actual), a.share === null ? '—' : pct(a.share, 1), num(a.lines), d.budgetText, d.budgetText, d.budgetText], { a }));
-    return [section(`Contributing natural accounts (${num(d.accounts.length)} approved IT accounts · ${num(d.groups)} groups)`,
+    return [section(`Contributing natural accounts (${num(d.accounts.length)} accounts in scope · ${num(d.groups)} groups)`,
       facts([['Source', 'NetSuite GL account on each posted line (GET /api/v1/transactions/lines): internal id, number, name path, type'], ['Scope', d.scope], ['Grouping', d.grouping], ['Period', d.period],
         ['Σ natural accounts', `${fmt(d.sum)} · posted IT actual ${fmt(d.total)} · ${d.reconciled ? 'reconciled' : 'difference ' + fmt(d.sum - d.total)}`]]),
       rowTable('Natural accounts', ['Group', 'Account', 'NetSuite name', 'Internal id', 'Id check', 'Actual (CAD)', 'Share', 'Lines', 'Approved budget', 'Remaining', 'Utilization'], [5, 6, 7], rows,
@@ -697,7 +697,7 @@ async function drawTransaction(body, crumb, seq) {
     return [l.lineSequence ?? l.lineId ?? '—', String(l.accountNumber ?? '—'), acct ? acct.category : 'Not IT', l.project ?? '—', l.region ?? '—', l.subsidiary ?? '—', { text: l.memo ?? '', cls: 'memo', title: l.memo ?? '' },
       { text: money(l.amount, l.baseCurrency), value: l.amount, cls: (l.amount ?? 0) < 0 ? 'negative' : '' }, amountCell(itCad(l)),
       acct ? treatmentOf(l, c).label : 'Offset (not IT spend)', p ? { text: p.label, title: p.evidence, cls: p.label === UNIDENTIFIED ? 'muted' : '' } : '—',
-      acct ? (l.accountName && !underItParent(l) ? 'Unmatched: outside IT parent' : 'Verified IT mapping') : '—'];
+      acct ? (l.accountName && !underItParent(l) ? 'Unmatched: outside the scope root' : 'Verified under the scope root') : '—'];
   });
   const linesHeaders = ['Line', 'GL account', 'Natural account group', 'Project', 'Region', 'Subsidiary', 'Line memo', 'Amount (base, ledger sign)', 'CAD', 'Treatment', 'Product / service', 'Mapping'];
   R.exportTables.push({ name: 'GL lines', primary: true, headers: linesHeaders, rows: lineRows });
@@ -711,11 +711,11 @@ async function drawTransaction(body, crumb, seq) {
 
   const report = ['NI-MIT IT mapping issue', `Transaction: ${a.tranId ?? '—'} (internal id ${a.transactionId || crumb.id})`, `Record type: ${a.recordType ?? '—'} · Date: ${a.tranDate ?? '—'}`,
     `IT accounts: ${a.itAccounts.map(x => x.accountNumber).join(', ') || 'none'} · Offset accounts: ${a.offsetAccounts.map(x => x.accountNumber).join(', ') || 'none'}`,
-    `Treatment: ${a.kind} · Mapping version: ${IT_MAPPING.version}`, 'Issue: '].join('\n');
+    `Treatment: ${a.kind} · Scope: ${IT_MAPPING.parent ?? 'not selected'} (${IT_MAPPING.version ?? 'not discovered'})`, 'Issue: '].join('\n');
   const copied = el('span', { class: 'muted', role: 'status' });
   body.append(section('Source references and mapping', list([
     `Source: GET /api/lines?transactionId=${a.transactionId || crumb.id} (all GL lines) and GET /api/transactions (header), read-only via this server.`,
-    `Mapping basis: ${IT_MAPPING.basis}; ${a.itAccounts.length} IT account(s) checked against the parent “${IT_MAPPING.parent}”.`,
+    `Scope basis: ${IT_MAPPING.basis}; ${a.itAccounts.length} scope account(s) checked against the parent “${IT_MAPPING.parent ?? 'not selected'}”.`,
     'Ledger sign: amount = debit − credit in the subsidiary base currency; the CAD equivalent keeps that sign.'
   ]), el('button', { type: 'button', class: 'btn ghost small', onclick: async () => {
     try { await navigator.clipboard.writeText(report); copied.textContent = ' Copied (identifiers only, no amounts).'; } catch { copied.textContent = ' Clipboard unavailable in this browser.'; }

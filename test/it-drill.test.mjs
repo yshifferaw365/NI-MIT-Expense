@@ -7,12 +7,15 @@ import {
 import {
   budgetReference, colIndex, detectColumns, extractLines, fiscalTag, measureOf, parseSharedStrings, parseSheet, readXlsx, suggestLine, unzip, writeXlsx, zip
 } from '../public/it/workbook.mjs';
+import { useSyntheticScope } from './fixtures/synthetic-scope.mjs';
+
+useSyntheticScope();
 
 // Synthetic fixtures only: invented documents, vendors, projects and amounts.
 let n = 0;
 const line = (o = {}) => ({
   lineKey: 'L' + (++n), transactionId: 'T' + n, tranId: 'DOC-' + n, tranDate: '2026-05-10', postingPeriod: 'May 2026', recordType: 'vendorbill',
-  status: 'Bill : Paid In Full', subsidiary: 'Sub A', accountNumber: '5154', accountName: 'Expense : Information Technology : Software Licensing',
+  status: 'Bill : Paid In Full', subsidiary: 'Sub A', accountNumber: '7104', accountName: 'Synthetic Expense : Synthetic Technology : Syn Licences',
   accountType: 'Expense', project: 'P1', region: 'R1', entity: null, item: null, memo: null, baseCurrency: 'CAD', currency: 'CAD',
   amount: 100, cadAmount: 100, glPosting: true, voided: false, isSummaryLine: false, ...o
 });
@@ -21,8 +24,8 @@ const line = (o = {}) => ({
 const je = [
   line({ lineKey: 'J1', transactionId: 'JE', tranId: 'JE-SYN', recordType: 'journalentry', status: 'Journal : Approved for Posting', amount: 700, cadAmount: 700, project: 'P1' }),
   line({ lineKey: 'J2', transactionId: 'JE', tranId: 'JE-SYN', recordType: 'journalentry', status: 'Journal : Approved for Posting', amount: -700, cadAmount: 700, project: 'P2' }),
-  line({ lineKey: 'J3', transactionId: 'JE', tranId: 'JE-SYN', recordType: 'journalentry', status: 'Journal : Approved for Posting', amount: 50, cadAmount: 50, accountNumber: '5153', project: 'P1' }),
-  line({ lineKey: 'J4', transactionId: 'JE', tranId: 'JE-SYN', recordType: 'journalentry', status: 'Journal : Approved for Posting', amount: -50, cadAmount: 50, accountNumber: '5153', project: 'P2' })
+  line({ lineKey: 'J3', transactionId: 'JE', tranId: 'JE-SYN', recordType: 'journalentry', status: 'Journal : Approved for Posting', amount: 50, cadAmount: 50, accountNumber: '7103', project: 'P1' }),
+  line({ lineKey: 'J4', transactionId: 'JE', tranId: 'JE-SYN', recordType: 'journalentry', status: 'Journal : Approved for Posting', amount: -50, cadAmount: 50, accountNumber: '7103', project: 'P2' })
 ];
 const bill = [
   line({ lineKey: 'B1', transactionId: 'VB', tranId: 'BILL-SYN', amount: 300, cadAmount: 300 }),
@@ -71,12 +74,12 @@ test('totals and breakdowns use ledger-signed CAD and never convert missing CAD'
 test('product evidence: journals and credits are never assigned to a product without evidence', () => {
   assert.equal(productOf(je[1], { headers }).label, UNIDENTIFIED);
   assert.equal(productOf(bill[0], { headers }).label, UNIDENTIFIED);
-  const mirrored = productOf(line({ item: '5154 Software Licensing' }), { headers });
+  const mirrored = productOf(line({ item: '7104 Syn Licences' }), { headers });
   assert.equal(mirrored.status, 'unidentified');
   assert.match(mirrored.evidence, /mirrors the GL account/);
   assert.deepEqual([productOf(line({ item: 'Synthetic Suite Seat' }), {}).status, productOf(line({ item: 'Synthetic Suite Seat' }), {}).label], ['item', 'Synthetic Suite Seat']);
   const reference = { lines: [
-    { group: 'Licences', item: 'Synthetic Cloud Suite', vendor: 'Synthetic Cloud', account: '5154', values: {} },
+    { group: 'Licences', item: 'Synthetic Cloud Suite', vendor: 'Synthetic Cloud', account: '7104', values: {} },
     { group: 'Licences', item: 'Other Tool', vendor: 'Another Vendor', account: null, values: {} }
   ] };
   const suggested = productOf(bill[0], { headers, reference });
@@ -84,7 +87,7 @@ test('product evidence: journals and credits are never assigned to a product wit
   assert.match(suggested.evidence, /unconfirmed/);
   assert.equal(productOf(je[0], { headers, reference }).label, UNIDENTIFIED);   // journals never link
   // A GL account disagreement blocks the suggestion; two matching items are ambiguous.
-  assert.equal(suggestLine(reference, { accountNumber: '5151' }, 'Synthetic Cloud Ltd'), null);
+  assert.equal(suggestLine(reference, { accountNumber: '7101' }, 'Synthetic Cloud Ltd'), null);
   const twice = { lines: [...reference.lines, { group: 'Services', item: 'Synthetic Cloud Support', vendor: 'Synthetic Cloud', account: null, values: {} }] };
   assert.equal(productOf(bill[0], { headers, reference: twice }).status, 'ambiguous');
   assert.equal(purposeOf(je[0], headers), 'Synthetic project correction');
@@ -100,7 +103,7 @@ test('transaction analysis shows offsets, balance and segment movement of a corr
   assert.equal(a.itNet, 0);
   assert.equal(a.purpose, 'Synthetic project correction');
   assert.deepEqual(a.projects, [{ key: 'P1', net: 750 }, { key: 'P2', net: -750 }]);
-  assert.deepEqual(a.accounts.map(x => [x.accountNumber, x.debit, x.credit, x.net]), [['5154', 700, -700, 0], ['5153', 50, -50, 0]]);
+  assert.deepEqual(a.accounts.map(x => [x.accountNumber, x.debit, x.credit, x.net]), [['7104', 700, -700, 0], ['7103', 50, -50, 0]]);
   const b = transactionAnalysis(bill, { entity: 'Synthetic Cloud Ltd' });
   assert.equal(b.kind, 'purchase');
   assert.deepEqual(b.offsetAccounts.map(x => x.accountNumber), ['2110']);
@@ -129,7 +132,7 @@ test('change decomposition, quarters, monthly totals and exception impact', () =
   assert.deepEqual(monthlyTotals([line({ tranDate: '2026-05-02' }), line({ tranDate: '2026-07-02' })], ['2026-05', '2026-06', '2026-07'], new Set(['2026-05', '2026-06'])), [100, 0, null]);
   assert.deepEqual(monthsSpanned([line({ tranDate: '2026-07-02' }), line({ tranDate: '2026-05-02' })]), ['2026-05', '2026-06', '2026-07']);
   const impact = exceptionImpact(['B1', 'C1', 'B1'], [...bill, credit, bill[0]]);
-  assert.deepEqual([impact.lines, impact.cad, impact.accounts], [2, 260, ['5154']]);
+  assert.deepEqual([impact.lines, impact.cad, impact.accounts], [2, 260, ['7104']]);
 });
 
 // ---------- workbook ----------
@@ -166,8 +169,8 @@ test('budget structure: headers, FY tags, measures, subtotals and consistency ch
     ['Synthetic IT review', null, null, null, null, null],
     [],
     ['Group', 'License / Activity', 'Vendor', 'GL Account', 'FY27 Budget', 'FY27 Outlook', 'FY28 Budget'],
-    ['Licences', 'Suite A', 'Vendor One', '5154 Software Licensing', 100, 90, 120],
-    [null, 'Suite B', 'Vendor Two', '5154', 50, 60, 55],
+    ['Licences', 'Suite A', 'Vendor One', '7104 Syn Licences', 100, 90, 120],
+    [null, 'Suite B', 'Vendor Two', '7104', 50, 60, 55],
     ['Total Licences', null, null, null, 150, 150, 175],
     ['Services', 'Helpdesk', 'Vendor Three', null, 30, 30, 35]
   ];
@@ -175,7 +178,7 @@ test('budget structure: headers, FY tags, measures, subtotals and consistency ch
   assert.equal(mapping.headerRow, 2);
   assert.deepEqual(mapping.columns.map(c => c.role ?? `${c.measure}:${c.fy}`), ['group', 'item', 'vendor', 'account', 'budget:27', 'outlook:27', 'budget:28']);
   const { lines, subtotals } = extractLines(lineRows, mapping, 'Line Analysis');
-  assert.deepEqual(lines.map(l => [l.group, l.item, l.account, l.values['budget:27']]), [['Licences', 'Suite A', '5154', 100], ['Licences', 'Suite B', '5154', 50], ['Services', 'Helpdesk', null, 30]]);
+  assert.deepEqual(lines.map(l => [l.group, l.item, l.account, l.values['budget:27']]), [['Licences', 'Suite A', '7104', 100], ['Licences', 'Suite B', '7104', 50], ['Services', 'Helpdesk', null, 30]]);
   assert.equal(subtotals.length, 1);   // never summed with the lines
   const summaryRows = [['Group', 'FY27 Budget', 'FY28 Budget'], ['Licences', 150, 180], ['Services', 30, 35]];
   const ref = budgetReference({ fileName: 'synthetic.xlsx', sheets: [{ name: 'Summary', rows: summaryRows }, { name: 'Line Analysis', rows: lineRows }], mappings: { Summary: detectColumns(summaryRows), 'Line Analysis': mapping } });
@@ -197,9 +200,9 @@ test('time keys shift one year for like-for-like comparison; data-quality dimens
   const quarters = breakdown([line({ tranDate: '2026-04-02' })], 'quarter', {});
   assert.equal(quarters.items[0].label, 'FY 2026–27 Q1');
   assert.deepEqual(missingFields(line({ project: null, cadAmount: null, baseCurrency: 'USD' }), { headers: new Map() }), ['cost centre', 'project', 'location', 'CAD equivalent', 'vendor']);
-  assert.equal(dimensionKey('mapping', line({ accountName: 'Expense : Office : Moved' }), {}), 'Unmatched: outside the IT parent account');
-  assert.equal(dimensionKey('mapping', line(), {}), 'Verified under the IT parent account');
-  assert.equal(dimensionKey('mapping', line({ accountNumber: '6100' }), {}), 'Not a mapped IT account');
+  assert.equal(dimensionKey('mapping', line({ accountName: 'Expense : Office : Moved' }), {}), 'Unmatched: outside the scope root');
+  assert.equal(dimensionKey('mapping', line(), {}), 'Verified under the scope root');
+  assert.equal(dimensionKey('mapping', line({ accountNumber: '6100' }), {}), 'Not a natural account in scope');
   const cache = new WeakMap(), row = line();
   assert.equal(productOf(row, { productCache: cache }), productOf(row, { productCache: cache }));   // cached per line
 });
