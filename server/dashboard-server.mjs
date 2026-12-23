@@ -7,6 +7,7 @@ import { readFile } from 'node:fs/promises';
 import { pathToFileURL } from 'node:url';
 import { LINES_PATH, MiddlewareError, middlewareGet, readMiddlewareConfig } from '../lib/middleware-client.mjs';
 import { MONTH_PATTERN, createDiscovery, isoToday } from './account-discovery.mjs';
+import { BUDGET_LINES_PATH, BUDGET_SCOPE, normalizeBudgetLines } from '../lib/budget-source.mjs';
 
 const PAGE_LIMITS = new Set([10, 25, 50, 100, 250, 500]); // per middleware request; the browser pages with `cursor`
 const DEFAULT_PAGE_LIMIT = 100;
@@ -176,7 +177,7 @@ const STATIC_FILES = {
   // NI-MIT IT Budget & Transaction Dashboard
   '/it': { file: new URL('../public/it/index.html', import.meta.url), type: 'text/html; charset=utf-8' },
   '/it/': { file: new URL('../public/it/index.html', import.meta.url), type: 'text/html; charset=utf-8' },
-  ...Object.fromEntries(['app', 'model', 'mapping', 'charts', 'ui', 'views', 'drill', 'workbook', 'report', 'payments', 'evidence', 'accounts', 'scope'].map(name => [
+  ...Object.fromEntries(['app', 'model', 'mapping', 'charts', 'ui', 'views', 'drill', 'workbook', 'report', 'payments', 'evidence', 'accounts', 'scope', 'budget'].map(name => [
     `/it/${name}.mjs`, { file: new URL(`../public/it/${name}.mjs`, import.meta.url), type: 'text/javascript; charset=utf-8' }
   ]))
 };
@@ -256,6 +257,45 @@ export function toTransactionHeader(header) {
   };
 }
 
+const BUDGET_PAGE = 100, BUDGET_MAX_PAGES = 50;
+/**
+ * Reads every budget line of a span, page by page. The date filter is sent as fromDate/toDate; if the endpoint rejects
+ * it (HTTP 400) the lines are read without it. Either way each line is kept or dropped by its own period dates (client).
+ */
+async function readBudgetLines(config, { fromDate, toDate }, fetchFn) {
+  const fetchedAt = new Date().toISOString();
+  let requests = 0, filtersApplied = true, cursor = null, complete = true, total = null;
+  const raw = [];
+  for (let page = 0; ; page += 1) {
+    if (page >= BUDGET_MAX_PAGES) { complete = false; break; }
+    const params = { limit: BUDGET_PAGE, ...(filtersApplied ? { fromDate, toDate } : {}), ...(cursor ? { cursor } : {}) };
+    let payload;
+    try {
+      requests += 1;
+      ({ payload } = await middlewareGet(config, BUDGET_LINES_PATH, params, fetchFn));
+    } catch (error) {
+      if (error?.httpStatus === 400 && filtersApplied && page === 0) { filtersApplied = false; page = -1; continue; }
+      throw error;
+    }
+    if (!Array.isArray(payload?.data)) {
+      // Field names only (never values), so the response contract can be confirmed.
+      throw new MiddlewareError('UNEXPECTED_SHAPE', `Unexpected budget response shape (top-level fields: ${Object.keys(payload ?? {}).slice(0, 12).join(', ') || 'none'}).`);
+    }
+    raw.push(...payload.data);
+    if (total === null && Number.isFinite(payload.meta?.total)) total = payload.meta.total;
+    const next = typeof payload.meta?.nextCursor === 'string' && CURSOR_PATTERN.test(payload.meta.nextCursor) ? payload.meta.nextCursor : null;
+    if (payload.meta?.hasMore !== true || !next) { if (payload.meta?.hasMore === true) complete = false; break; }
+    cursor = next;
+  }
+  const { rows, excluded, fieldsUsed } = normalizeBudgetLines(raw);
+  if (total !== null && raw.length !== total) complete = false;
+  return {
+    fromDate, toDate, rows, excluded, excludedCount: excluded.reduce((n, e) => n + e.count, 0), fieldsUsed, received: raw.length, total, complete,
+    filtersApplied, requests, fetchedAt,
+    source: { method: 'GET', path: BUDGET_LINES_PATH, scope: BUDGET_SCOPE, basis: filtersApplied ? 'Budget lines for the span (fromDate/toDate), normalized by field name' : 'All budget lines (the endpoint rejected a date filter), kept by their own period dates' }
+  };
+}
+
 // Reports whether a middleware source can be read with this key. Status only: no data is returned.
 async function checkSource(config, path, fetchFn, scope = 'budget:read') {
   const checkedAt = new Date().toISOString();
@@ -266,10 +306,10 @@ async function checkSource(config, path, fetchFn, scope = 'budget:read') {
   } catch (error) {
     const httpStatus = error?.httpStatus ?? null;
     console.log(`GET ${path} -> ${error?.code ?? 'ERROR'} (availability check)`);
-    const reason = httpStatus === 403 ? `Not authorized for this API key (requires the ${scope} scope).`
+    const reason = httpStatus === 403 ? `Not authorized for this API key (${error?.missingScope ? `missing scope ${error.missingScope}` : `requires the ${scope} scope`}).`
       : httpStatus === 404 ? 'Endpoint not found on the middleware.'
         : 'Unavailable: ' + (error?.code ?? 'request failed') + '.';
-    return { path, available: false, httpStatus, checkedAt, reason };
+    return { path, available: false, httpStatus, checkedAt, reason, missingScope: error?.missingScope ?? null };
   }
 }
 
@@ -303,6 +343,7 @@ export function createDashboardHandler(env, { fetchFn = fetch, readStatic = file
   }
   const expectedTokenDigest = digest(token);
   const discovery = createDiscovery();
+  const budgetCache = new Map(); // from|to → { at, result }: budget lines (normalized), 10 minutes; failures are not kept
 
   return async function handle(req, res) {
     if (req.method !== 'GET') return send(res, 405, { error: 'Read-only: only GET is allowed.' }, { Allow: 'GET' });
@@ -311,7 +352,7 @@ export function createDashboardHandler(env, { fetchFn = fetch, readStatic = file
     const asset = STATIC_FILES[url.pathname];
     if (asset) return send(res, 200, await readStatic(asset.file), { 'Content-Type': asset.type });
 
-    if (!['/api/lines', '/api/transactions', '/api/documents', '/api/sources', '/api/meta', '/api/accounts', '/api/periods'].includes(url.pathname)) return send(res, 404, { error: 'Not found.' });
+    if (!['/api/lines', '/api/transactions', '/api/documents', '/api/sources', '/api/meta', '/api/accounts', '/api/periods', '/api/periods/count', '/api/budget'].includes(url.pathname)) return send(res, 404, { error: 'Not found.' });
     if (!isAuthorized(req, expectedTokenDigest)) {
       return send(res, 401, { error: 'Unauthorized.' }, { 'WWW-Authenticate': 'Bearer' });
     }
@@ -336,7 +377,8 @@ export function createDashboardHandler(env, { fetchFn = fetch, readStatic = file
       const today = isoToday();
       if (!MONTH_PATTERN.test(month) || month > today.slice(0, 7)) return send(res, 400, { error: 'month must be YYYY-MM, not in the future.' });
       try {
-        const result = await discovery.month(config, month, { refresh: url.searchParams.get('refresh') === '1', fetchFn, today });
+        const startMonth = Number(url.searchParams.get('startMonth') ?? 4);
+        const result = await discovery.month(config, month, { refresh: url.searchParams.get('refresh') === '1', fetchFn, today, startMonth: Number.isInteger(startMonth) && startMonth >= 1 && startMonth <= 12 ? startMonth : 4 });
         console.log(`GET ${LINES_PATH} (account discovery ${month}) -> ${result.cached ? 'cached' : `${result.requests} requests`}, ${result.accounts.length} accounts, ${result.lines} lines${result.complete ? '' : ' (incomplete)'}`);
         return send(res, 200, { ...result, source: { method: 'GET', path: LINES_PATH, basis: 'Distinct GL accounts on the month’s lines (all record types and subsidiaries)' } });
       } catch (error) {
@@ -345,18 +387,49 @@ export function createDashboardHandler(env, { fetchFn = fetch, readStatic = file
         return send(res, error?.code === 'NETWORK_TIMEOUT' ? 504 : 502, { error: message });
       }
     }
-    // Fiscal years that hold GL lines (counts only).
-    if (url.pathname === '/api/periods') {
+    // Years that hold GL lines (fiscal or calendar basis), listed quickly; each year's line count separately.
+    if (url.pathname === '/api/periods' || url.pathname === '/api/periods/count') {
       const startMonth = Number(url.searchParams.get('startMonth') ?? 4);
       if (!Number.isInteger(startMonth) || startMonth < 1 || startMonth > 12) return send(res, 400, { error: 'startMonth must be 1 to 12.' });
+      const refresh = url.searchParams.get('refresh') === '1';
       try {
-        const result = await discovery.periods(config, { startMonth, refresh: url.searchParams.get('refresh') === '1', fetchFn });
-        console.log(`GET ${LINES_PATH} (period discovery) -> ${result.cached ? 'cached' : `${result.requests} count requests`}, ${result.years.length} fiscal years`);
-        return send(res, 200, { ...result, source: { method: 'GET', path: LINES_PATH, basis: 'meta.total line counts per fiscal year' } });
+        if (url.pathname === '/api/periods') {
+          const result = await discovery.periods(config, { startMonth, refresh, fetchFn });
+          console.log(`GET ${LINES_PATH} (year listing) -> ${result.cached ? 'cached' : `${result.requests} count requests`}, ${result.years.length} years`);
+          return send(res, 200, { ...result, source: { method: 'GET', path: LINES_PATH, basis: 'meta.total line counts; the oldest year with lines is found by counting upward' } });
+        }
+        const fy = Number(url.searchParams.get('fy'));
+        if (!Number.isInteger(fy)) return send(res, 400, { error: 'fy must be a year.' });
+        const result = await discovery.yearCount(config, fy, { startMonth, refresh, fetchFn });
+        console.log(`GET ${LINES_PATH} (year count) -> ${result.cached ? 'cached' : `${result.ms} ms`}`);
+        return send(res, 200, { ...result, source: { method: 'GET', path: LINES_PATH, basis: 'meta.total of the year’s GL lines' } });
       } catch (error) {
         const message = error instanceof MiddlewareError ? error.message : 'Middleware request failed.';
-        console.error('Period discovery failed: ' + (error instanceof MiddlewareError ? error.code : 'UNEXPECTED'));
-        return send(res, error?.code === 'NETWORK_TIMEOUT' ? 504 : 502, { error: message });
+        console.error('Year discovery failed: ' + (error instanceof MiddlewareError ? error.code : 'UNEXPECTED'));
+        return send(res, error?.code === 'INPUT' ? 400 : error?.code === 'NETWORK_TIMEOUT' ? 504 : 502, { error: message, code: error instanceof MiddlewareError ? error.code : 'UNEXPECTED' });
+      }
+    }
+    // Approved budget lines for a date span (read-only GET /api/v1/budget/lines, scope budget:read). Lines are
+    // normalized strictly (lib/budget-source.mjs); without the scope the 403 is passed on with the missing scope's name.
+    if (url.pathname === '/api/budget') {
+      const fromDate = url.searchParams.get('fromDate') ?? '', toDate = url.searchParams.get('toDate') ?? '';
+      if (!isCalendarDate(fromDate) || !isCalendarDate(toDate) || fromDate > toDate) return send(res, 400, { error: 'fromDate and toDate must be dates (YYYY-MM-DD), fromDate first.' });
+      const key = fromDate + '|' + toDate;
+      const hit = budgetCache.get(key);
+      if (url.searchParams.get('refresh') !== '1' && hit && Date.now() - hit.at < 10 * 60 * 1000) return send(res, 200, { ...hit.result, cached: true });
+      try {
+        const result = await readBudgetLines(config, { fromDate, toDate }, fetchFn);
+        budgetCache.set(key, { at: Date.now(), result });
+        console.log(`GET ${BUDGET_LINES_PATH} -> ${result.requests} requests, ${result.rows.length} budget lines read, ${result.excludedCount} excluded${result.complete ? '' : ' (incomplete)'}`);
+        return send(res, 200, { ...result, cached: false });
+      } catch (error) {
+        const code = error instanceof MiddlewareError ? error.code : 'UNEXPECTED';
+        console.error(`GET ${BUDGET_LINES_PATH} -> ${code}`);
+        const status = error?.httpStatus === 403 || error?.httpStatus === 401 ? 403 : code === 'NETWORK_TIMEOUT' ? 504 : 502;
+        return send(res, status, {
+          error: status === 403 ? `The middleware refuses the dashboard key for ${BUDGET_LINES_PATH} (HTTP ${error.httpStatus}${error.missingScope ? `, missing scope ${error.missingScope}` : ''}).` : (error instanceof MiddlewareError ? error.message : 'Middleware request failed.'),
+          code, httpStatus: error?.httpStatus ?? null, missingScope: error?.missingScope ?? null, requiredScope: BUDGET_SCOPE, path: BUDGET_LINES_PATH
+        });
       }
     }
     if (url.pathname === '/api/documents') {

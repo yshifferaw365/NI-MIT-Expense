@@ -20,6 +20,7 @@ const RETRY_DELAYS_MS = [800, 2000, 5000];
 const CLOSED_MONTH_TTL_MS = 12 * 60 * 60 * 1000;
 const OPEN_MONTH_TTL_MS = 10 * 60 * 1000;
 const PERIODS_TTL_MS = 6 * 60 * 60 * 1000;
+const CLOSED_YEAR_TTL_MS = 7 * 24 * 60 * 60 * 1000; // months and counts of years that have ended
 const MAX_YEARS_BACK = 12;
 
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
@@ -130,35 +131,49 @@ export async function countLines(config, { fromDate, toDate, accountId = null },
   const { payload } = await getWithRetry(config, params, fetchFn, stats);
   return Number.isFinite(payload?.meta?.total) ? payload.meta.total : null;
 }
-async function mapLimit(items, limit, fn) {
-  const out = new Array(items.length);
-  let i = 0;
-  await Promise.all(Array.from({ length: Math.min(limit, items.length) }, async () => {
-    while (i < items.length) { const k = i++; out[k] = await fn(items[k], k); }
-  }));
-  return out;
+
+/** The date span of a year (fiscal or calendar), capped at today. fy is named by its first calendar year. */
+export function yearSpan(fy, startMonth, today) {
+  const endY = startMonth === 1 ? fy : fy + 1, endM = startMonth === 1 ? 12 : startMonth - 1;
+  const to = `${endY}-${pad(endM)}-${pad(lastDay(endY, endM))}`;
+  return { from: `${fy}-${pad(startMonth)}-01`, to: to > today ? today : to };
 }
+const checkStart = startMonth => {
+  if (!Number.isInteger(startMonth) || startMonth < 1 || startMonth > 12) throw new MiddlewareError('INPUT', 'startMonth must be 1 to 12.');
+};
+export const currentYearOf = (today, startMonth) => { const [ty, tm] = today.split('-').map(Number); return tm >= startMonth ? ty : ty - 1; };
 
 /**
- * Fiscal years that hold GL lines (counts only), newest first: the source decides which years exist.
- * startMonth: first calendar month of the fiscal year (Finance rule, from the dashboard). Two requests at a time.
+ * The years that hold GL lines, newest first, without counting the large years: the oldest year with lines is found by
+ * counting upward from twelve years back (old years are small and quick), and every year from it to the current one is
+ * listed. Counting a large year can take most of a minute, so each year's count is a separate request (countYear).
  */
-export async function discoverPeriods(config, { startMonth = 4, fetchFn = fetch, today = isoToday() } = {}) {
-  if (!Number.isInteger(startMonth) || startMonth < 1 || startMonth > 12) throw new MiddlewareError('INPUT', 'startMonth must be 1 to 12.');
+export async function discoverPeriods(config, { startMonth = 4, fetchFn = fetch, today = isoToday(), known = new Map() } = {}) {
+  checkStart(startMonth);
   const stats = { requests: 0, retries: 0 };
-  const [ty, tm] = today.split('-').map(Number);
-  const currentFy = tm >= startMonth ? ty : ty - 1; // fiscal year named by its first calendar year
-  const span = fy => {
-    const endY = startMonth === 1 ? fy : fy + 1, endM = startMonth === 1 ? 12 : startMonth - 1;
-    const to = `${endY}-${pad(endM)}-${pad(lastDay(endY, endM))}`;
-    return { from: `${fy}-${pad(startMonth)}-01`, to: to > today ? today : to };
-  };
-  const fys = Array.from({ length: MAX_YEARS_BACK }, (_, k) => currentFy - k);
-  const counts = await mapLimit(fys, 2, fy => { const { from, to } = span(fy); return countLines(config, { fromDate: from, toDate: to }, { fetchFn, stats }); });
-  // The current year is always listed; earlier years down to the oldest year with lines.
-  const oldest = counts.reduce((k, c, i) => (c > 0 ? i : k), 0);
-  const years = fys.slice(0, oldest + 1).map((fy, i) => ({ fy, ...span(fy), lines: counts[i] ?? 0 }));
-  return { startMonth, currentFy, years, requests: stats.requests, retries: stats.retries, fetchedAt: new Date().toISOString() };
+  const currentFy = currentYearOf(today, startMonth);
+  const counts = new Map(known);
+  let oldest = currentFy;
+  for (let fy = currentFy - MAX_YEARS_BACK + 1; fy < currentFy; fy += 1) {
+    const { from, to } = yearSpan(fy, startMonth, today);
+    const lines = counts.has(fy) ? counts.get(fy) : await countLines(config, { fromDate: from, toDate: to }, { fetchFn, stats });
+    counts.set(fy, lines);
+    if (lines > 0) { oldest = fy; break; }
+  }
+  const years = [];
+  for (let fy = currentFy; fy >= oldest; fy -= 1) years.push({ fy, ...yearSpan(fy, startMonth, today), lines: counts.has(fy) ? counts.get(fy) : null });
+  return { startMonth, currentFy, oldestFy: oldest, years, requests: stats.requests, retries: stats.retries, fetchedAt: new Date().toISOString() };
+}
+
+/** GL line count of one year (meta.total only). */
+export async function countYear(config, fy, { startMonth = 4, fetchFn = fetch, today = isoToday() } = {}) {
+  checkStart(startMonth);
+  if (!Number.isInteger(fy) || fy < 1990 || fy > currentYearOf(today, startMonth)) throw new MiddlewareError('INPUT', 'fy must be a year that has started.');
+  const stats = { requests: 0, retries: 0 };
+  const span = yearSpan(fy, startMonth, today);
+  const t = Date.now();
+  const lines = await countLines(config, { fromDate: span.from, toDate: span.to }, { fetchFn, stats });
+  return { fy, startMonth, ...span, lines, ms: Date.now() - t, requests: stats.requests, retries: stats.retries, fetchedAt: new Date().toISOString() };
 }
 
 /**
@@ -166,7 +181,7 @@ export async function discoverPeriods(config, { startMonth = 4, fetchFn = fetch,
  * the current month after 10 minutes, and refresh re-reads at once. Concurrent requests for the same month share one scan.
  */
 export function createDiscovery({ now = () => Date.now() } = {}) {
-  const months = new Map(), periods = new Map(), inflight = new Map();
+  const months = new Map(), periods = new Map(), years = new Map(), inflight = new Map();
   const fresh = (entry, ttl) => entry && now() - entry.at < ttl;
   async function once(key, run) {
     if (inflight.has(key)) return inflight.get(key);
@@ -174,9 +189,14 @@ export function createDiscovery({ now = () => Date.now() } = {}) {
     inflight.set(key, p);
     return p;
   }
+  // A closed month of a closed year rarely changes: kept for days, so a past year's GL pages are not read again.
+  const monthTtl = (month, today, startMonth = 4) => (month >= today.slice(0, 7) ? OPEN_MONTH_TTL_MS
+    : Number(month.slice(0, 4)) * 12 + Number(month.slice(5)) < (currentYearOf(today, startMonth) * 12 + startMonth) ? CLOSED_YEAR_TTL_MS : CLOSED_MONTH_TTL_MS);
+  const yearKey = (startMonth, fy) => startMonth + '|' + fy;
+  const yearTtl = (fy, today, startMonth) => (fy >= currentYearOf(today, startMonth) ? OPEN_MONTH_TTL_MS : CLOSED_YEAR_TTL_MS);
   return {
-    async month(config, month, { refresh = false, fetchFn = fetch, today = isoToday(now()) } = {}) {
-      const ttl = month < today.slice(0, 7) ? CLOSED_MONTH_TTL_MS : OPEN_MONTH_TTL_MS;
+    async month(config, month, { refresh = false, fetchFn = fetch, today = isoToday(now()), startMonth = 4 } = {}) {
+      const ttl = monthTtl(month, today, startMonth);
       const hit = months.get(month);
       if (!refresh && fresh(hit, ttl)) return { ...hit.result, cached: true, cachedAgeMs: now() - hit.at };
       const result = await once('m:' + month, () => discoverMonth(config, month, { fetchFn, today }));
@@ -186,9 +206,19 @@ export function createDiscovery({ now = () => Date.now() } = {}) {
     async periods(config, { startMonth = 4, refresh = false, fetchFn = fetch, today = isoToday(now()) } = {}) {
       const key = startMonth + '|' + today;
       const hit = periods.get(key);
-      if (!refresh && fresh(hit, PERIODS_TTL_MS)) return { ...hit.result, cached: true };
-      const result = await once('p:' + key, () => discoverPeriods(config, { startMonth, fetchFn, today }));
-      periods.set(key, { at: now(), result });
+      const known = new Map();
+      for (const [k, v] of years) if (k.startsWith(startMonth + '|') && fresh(v, yearTtl(v.result.fy, today, startMonth))) known.set(v.result.fy, v.result.lines);
+      const result = !refresh && fresh(hit, PERIODS_TTL_MS) ? { ...hit.result, cached: true }
+        : await once('p:' + key, () => discoverPeriods(config, { startMonth, fetchFn, today, known: refresh ? new Map() : known })).then(r => { periods.set(key, { at: now(), result: r }); return { ...r, cached: false }; });
+      // Counts read since the listing (countYear) are filled in.
+      return { ...result, years: result.years.map(y => (y.lines === null && known.has(y.fy) ? { ...y, lines: known.get(y.fy) } : y)) };
+    },
+    async yearCount(config, fy, { startMonth = 4, refresh = false, fetchFn = fetch, today = isoToday(now()) } = {}) {
+      const key = yearKey(startMonth, fy);
+      const hit = years.get(key);
+      if (!refresh && fresh(hit, yearTtl(fy, today, startMonth))) return { ...hit.result, cached: true };
+      const result = await once('y:' + key, () => countYear(config, fy, { startMonth, fetchFn, today }));
+      years.set(key, { at: now(), result }); // a failed count throws and is not cached
       return { ...result, cached: false };
     }
   };

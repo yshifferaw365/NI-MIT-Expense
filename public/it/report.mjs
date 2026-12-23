@@ -238,6 +238,14 @@ function planningScope(rows) {
   return { text: keys.map(k => `${measureLabel(k)} ${fmt(sums[k])}`).join(' · '), lines: lines.length };
 }
 
+/** The approved budget for the report: the scope's matched budget at the top level; otherwise where to find it, or N/A. */
+function budgetRow(v) {
+  const b = v.payments?.position?.budget ?? BUDGET_NA;
+  if (typeof b !== 'number') return ['Approved budget', b.loading ? 'Loading…' : NA_LABEL, `${b.reason}${b.needs ? ' ' + b.needs : ''}`];
+  if (R.crumbs.length) return ['Approved budget', '—', 'Budgets are stated per natural account and group (Natural Account Category Summary); a breakdown by vendor, transaction or other dimension has no budget.'];
+  return ['Approved budget', amountCell(b), 'Authorised middleware budget lines, matched by natural account, period, entity, currency and version'];
+}
+
 function comparisonTable(t, cmp) {
   const v = R.ctx.view;
   const plan = planningScope(applyCrumbs(R.spec.rows, R.crumbs) ?? []);
@@ -245,7 +253,7 @@ function comparisonTable(t, cmp) {
   const rows = [
     [R.spec.measure ?? 'Actual (posted GL)', amountCell(t.cad), 'Live middleware lines, ledger sign, CAD equivalent'],
     cmp.rows ? [cmp.label, amountCell(totals(cmp.rows).cad), 'Live middleware, aligned period one year earlier'] : [R.spec.compare ? 'Prior-period comparison' : 'Prior period', 'N/A', cmp.reason ?? 'Not applicable to this measure'],
-    ['Approved budget', NA_LABEL, BUDGET_NA.reason + ' ' + BUDGET_NA.needs],
+    budgetRow(v),
     ['Planning reference (workbook, unverified)', plan.text ?? 'N/A', plan.na ?? `${plural(plan.lines, 'planning line')}; dated planning reference, not the approved budget. FY${fyTag} = ${fyLabel(v.fy)}.`],
     ['Approved forecast', NA_LABEL, FORECAST_NA.reason],
     R.spec.runRate ? ['Run-rate projection (arithmetic)', amountCell(R.spec.runRate.value), R.spec.runRate.note] : null
@@ -742,7 +750,7 @@ function drawPlanning(body) {
   const v = R.ctx.view;
   if (!ref) {
     body.append(el('header', { class: 'report-head' }, el('h2', { id: 'report-title', text: R.spec.title })),
-      section('Planning reference not loaded', list(['Load the budget review workbook in Budget vs. Actual › Budget & Payments (“Load workbook, session only”). It is read in this browser tab only: never uploaded, stored or committed.', `Approved budget: ${NA_LABEL}. ${BUDGET_NA.reason}`])));
+      section('Planning reference not loaded', list(['Load the budget review workbook in Budget vs. Actual › Budget & Payments (“Load workbook, session only”). It is read in this browser tab only: never uploaded, stored or committed.', typeof v.payments?.position?.budget === 'number' ? 'The approved budget comes from the authorised middleware budget lines; the workbook stays an unverified planning reference.' : `Approved budget: ${NA_LABEL}. ${(v.payments?.position?.budget ?? BUDGET_NA).reason}`])));
     R.exports = { name: 'Planning reference', scope: [['Status', 'Not loaded']], tables: [] };
     return;
   }

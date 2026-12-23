@@ -129,19 +129,19 @@ export function fiscalRange(fy, startMonth = FISCAL.startMonth) {
   return { from: months[0] + '-01', to: monthEnd(months[11]) };
 }
 export function fyLabel(fy, startMonth = FISCAL.startMonth) {
-  return startMonth === 1 ? `FY ${fy}` : `FY ${fy}–${pad((fy + 1) % 100)}`;
+  return startMonth === 1 ? `CY ${fy}` : `FY ${fy}–${pad((fy + 1) % 100)}`;
 }
 export function periodOptions(fy, startMonth = FISCAL.startMonth) {
   const months = fiscalMonths(fy, startMonth);
   const quarter = i => [`q${i + 1}`, `Q${i + 1} (${monthShort(months[i * 3])}–${monthShort(months[i * 3 + 2])})`];
-  return [['ytd', 'Year to date'], ['full', 'Full fiscal year'], ...[0, 1, 2, 3].map(quarter), ...months.map(m => ['m:' + m, monthLong(m)])];
+  return [['ytd', 'Year to date'], ['full', startMonth === 1 ? 'Full calendar year' : 'Full fiscal year'], ...[0, 1, 2, 3].map(quarter), ...months.map(m => ['m:' + m, monthLong(m)])];
 }
 
 /** The reporting window for a fiscal year and period, never past `today`. */
 export function periodRange(fy, period = 'ytd', today, startMonth = FISCAL.startMonth) {
   const months = fiscalMonths(fy, startMonth);
   const year = fiscalRange(fy, startMonth);
-  let from = year.from, to = year.to, label = 'Full fiscal year';
+  let from = year.from, to = year.to, label = startMonth === 1 ? 'Full calendar year' : 'Full fiscal year';
   if (period === 'ytd') label = 'Year to date';
   else if (/^q[1-4]$/.test(period)) {
     const i = Number(period[1]) - 1;
@@ -473,8 +473,10 @@ export function buildItView(input) {
   const fyMonths = fiscalMonths(fy, startMonth);
   const currentChunks = load.current ?? [];
   const priorChunks = load.prior ?? [];
-  const doneMonths = new Set(currentChunks.filter(c => c.done).map(c => c.month));
-  const priorDone = new Set(priorChunks.filter(c => c.done).map(c => c.month));
+  // A month is loaded when every chain of it (one per 50 natural accounts) is complete.
+  const monthsDone = chunks => { const by = new Map(); for (const c of chunks) by.set(c.month, (by.get(c.month) ?? true) && Boolean(c.done)); return new Set([...by].filter(([, d]) => d).map(([m]) => m)); };
+  const doneMonths = monthsDone(currentChunks);
+  const priorDone = monthsDone(priorChunks);
   const monthToDate = monthOf(today);
 
   const scoped = applyFilters(rows, filters, vendors, mapping);

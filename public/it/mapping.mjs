@@ -23,8 +23,15 @@ export const EMPTY_SCOPE = Object.freeze({
 export let IT_MAPPING = EMPTY_SCOPE;
 export function setItScope(scope) { IT_MAPPING = scope ?? EMPTY_SCOPE; }
 
-// NI fiscal year runs April to March (Finance reporting rule). Change startMonth if Finance reports on another basis.
-export const FISCAL = Object.freeze({ startMonth: 4, basis: 'April–March fiscal year' });
+// Year bases. NI's fiscal year runs April to March (Finance reporting rule) and is the default; the calendar year
+// (January to December) is offered separately for calendar-year reporting. A year is named by its first calendar year.
+export const YEAR_BASES = Object.freeze({
+  fiscal: Object.freeze({ key: 'fiscal', startMonth: 4, basis: 'April–March fiscal year', noun: 'fiscal year' }),
+  calendar: Object.freeze({ key: 'calendar', startMonth: 1, basis: 'January–December calendar year', noun: 'calendar year' })
+});
+/** The active year basis (a live binding, like IT_MAPPING). Set only by the controller's Year basis control or by tests. */
+export let FISCAL = YEAR_BASES.fiscal;
+export function setYearBasis(key) { FISCAL = YEAR_BASES[key] ?? YEAR_BASES.fiscal; return FISCAL; }
 
 // NetSuite go-live in the middleware (system cutover, not a financial figure). Earlier dates hold only migration lines
 // (the source's own line counts per fiscal year are shown in Data Health), so comparisons that reach before this date

@@ -14,8 +14,8 @@
 //    posted actuals, so nothing is counted twice. Receipts do not post for these POs and are not deducted.
 //  - Remaining = approved budget − posted actuals; Available = remaining − outstanding commitments.
 //  - A value without an authoritative source is N/A — Data Required, never zero.
-import { IT_MAPPING } from './mapping.mjs';
-import { BUDGET_NA, NA_LABEL, applyFilters, budgetStatus, dataStatus, daysBetween, formatCad, isNA, itAccount, itCad, ledgerStatus, loadingValue, na, poState, stageOf, vendorOf } from './model.mjs';
+import { FISCAL, IT_MAPPING } from './mapping.mjs';
+import { BUDGET_NA, NA_LABEL, applyFilters, budgetStatus, dataStatus, daysBetween, formatCad, fyLabel, isNA, itAccount, itCad, ledgerStatus, loadingValue, na, poState, stageOf, vendorOf } from './model.mjs';
 
 const CENT = 0.005;
 const round2 = x => Math.round(x * 100) / 100 + 0;
@@ -323,6 +323,45 @@ export function paymentPosition(view, { headers = new Map(), documents = new Map
   };
 }
 
+/**
+ * Reconciliation of one year's report measures (Data Health → Reconciliation by Year), for the whole scope, no filters.
+ * Each check compares two independently summed or computed figures; N/A where a side is unavailable (never zero):
+ *   Σ natural account groups = Σ natural accounts = Actuals; lines loaded = lines the middleware reported;
+ *   Total Forecast = Actuals + Hard Commitments; Budget Available = Budget − Total Forecast;
+ *   Budget Available % = Budget Available ÷ Budget × 100.
+ * Agreement with NetSuite's own budget-vs-actual report is confirmed by Finance; the dashboard has no NetSuite access.
+ */
+export function reconcileYear(view, payments, { basis = FISCAL, budgetResult = null, checkedAt = new Date().toISOString() } = {}) {
+  const a = view.actual, pos = payments.position, c = payments.commitments;
+  const actual = typeof a.cad === 'number' ? a.cad : null;
+  const num = x => (typeof x === 'number' ? x : null);
+  const check = (label, left, right, formula, naReason = null) => {
+    const l = num(left), r = num(right);
+    const state = l === null || r === null ? 'na' : Math.abs(l - r) < 0.005 ? 'ok' : 'fail';
+    return { label, formula, left: l, right: r, difference: state === 'na' ? null : round2(l - r), state, reason: state === 'na' ? (naReason ?? 'A side is not available.') : null };
+  };
+  const chains = view.health.reconciliation.chains.filter(ch => ch.set === 'current');
+  const reported = chains.every(ch => ch.reported !== null) ? chains.reduce((t, ch) => t + ch.reported, 0) : null;
+  const loaded = chains.reduce((t, ch) => t + ch.loaded, 0);
+  const budget = num(pos.budget), forecast = num(pos.totalForecast), available = num(pos.available);
+  const budgetNA = isNA(pos.budget) ? pos.budget.reason : null;
+  return {
+    key: `${basis.startMonth}|${view.fy}`, fy: view.fy, startMonth: basis.startMonth, label: fyLabel(view.fy, basis.startMonth), basis: basis.basis, checkedAt,
+    period: { from: view.range.from, to: view.range.to, label: view.range.label, partial: view.range.partial },
+    entities: a.subsidiaries.map(x => x.label), currencies: a.currencies.map(x => x.key), currency: 'CAD equivalent (middleware), ledger sign',
+    version: budgetResult?.version ?? null, budgetState: budgetResult?.state ?? 'unavailable',
+    measures: { budget: pos.budget, actual, commitments: c.high, commitmentsLow: c.low, totalForecast: pos.totalForecast, available: pos.available, availablePct: pos.availablePct, lines: a.lines },
+    checks: [
+      check('Σ natural account groups = Actuals', round2(sum(a.categories, x => x.cad)), actual, 'Sum of the group totals against the posted-actuals total.'),
+      check('Σ natural accounts = Actuals', round2(sum(a.accounts, x => x.cad)), actual, 'Sum of the account totals against the posted-actuals total.'),
+      check('GL lines loaded = lines reported by the middleware', loaded, reported, 'Lines read for the year against meta.total of each month request.', 'The middleware did not report a total for every month.'),
+      check('Total Forecast = Actuals + Hard Commitments', forecast, actual === null || c.high === null ? null : round2(actual + c.high), 'Actuals + unbilled amount of approved, open purchase orders.', 'Hard commitments are not loaded.'),
+      check('Budget Available = Budget − Total Forecast', available, budget === null || forecast === null ? null : round2(budget - forecast), 'Approved budget − (actuals + hard commitments).', budgetNA ?? 'Needs the approved budget and the total forecast.'),
+      check('Budget Available % = Budget Available ÷ Budget × 100', num(pos.availablePct) === null ? null : round2(pos.availablePct * 100), budget && available !== null ? round2(available / budget * 100) : null, 'Budget available ÷ approved budget × 100.', budgetNA ?? 'Needs a non-zero approved budget.')
+    ]
+  };
+}
+
 /** Planning workbook comparison: clearly a dated, unverified reference, never the approved budget. */
 export function planningPosition(planning, actual, commitments) {
   if (!planning || typeof planning.value !== 'number' || typeof actual !== 'number') return null;
@@ -379,6 +418,13 @@ export function applyPayments(view, payments) {
   if (held.length) alerts.push({ rule: 'paymentHold', severity: 'info', title: `${held.length} unpaid IT invoice${held.length === 1 ? '' : 's'} on payment hold`, detail: 'NetSuite payment hold is set on these bills.', lineKeys: keysOf(held) });
   const late = payments.pending.filter(p => p.pastDue);
   if (late.length) alerts.push({ rule: 'pendingPastDue', severity: 'warning', title: `${late.length} IT invoice${late.length === 1 ? '' : 's'} awaiting approval past due`, detail: `${formatCad(round2(sum(late, p => p.cad)), { compact: true })} not yet posted or payable; oldest ${Math.max(...late.map(p => p.daysPastDue))} days past due.`, lineKeys: keysOf(late) });
+  const pos = payments.position;
+  if (typeof pos.budget === 'number') {
+    const i = alerts.findIndex(a => a.rule === 'overBudget');
+    if (i >= 0) alerts.splice(i, 1); // the “budget alerts unavailable” notice no longer applies
+    if (typeof pos.available === 'number' && pos.available < 0) alerts.push({ rule: 'overBudget', severity: 'critical', title: 'Total forecast exceeds the approved budget', detail: `Budget available ${formatCad(pos.available, { compact: true })}: actuals + hard commitments exceed the approved budget for the period.`, lineKeys: view.actualRows.map(r => r.lineKey) });
+    else if (typeof pos.availablePct === 'number' && pos.availablePct < 0.1) alerts.push({ rule: 'overBudget', severity: 'warning', title: 'Less than 10% of the approved budget available', detail: `Budget available ${formatCad(pos.available, { compact: true })} (${Math.round(pos.availablePct * 1000) / 10}% of budget).`, lineKeys: view.actualRows.map(r => r.lineKey) });
+  }
   if (c.boundedCount) alerts.push({ rule: 'partialPo', severity: 'info', lineKeys: keysOf(c.outstanding.filter(g => g.low !== null && !g.exact)), title: `${c.boundedCount} open IT PO${c.boundedCount === 1 ? '' : 's'} bounded, not exact`, detail: `Mixed IT and non-IT lines, partly billed: outstanding IT share between ${formatCad(round2(c.low - c.exact), { compact: true })} and ${formatCad(round2(c.high - c.exact), { compact: true })}.` });
   const order = { critical: 0, warning: 1, info: 2, ok: 3 };
   view.alerts = alerts.sort((a, b) => order[a.severity] - order[b.severity]);
@@ -399,11 +445,11 @@ export function paymentKpis(p) {
   const cs = p.commitmentStatus;
   const settled = value => (settlementStatus(p, value).state === 'loading' ? loadingValue('Settlement fields are loading.') : value);
   const st = value => settlementStatus(p, value);
-  const needsBudget = dataStatus('unavailable', isNA(pos.budget) ? 'Needs the approved budget (budget source: HTTP 403, budget:read missing).' : 'Needs the approved budget.');
+  const needsBudget = pos.budget?.loading ? dataStatus('loading', pos.budget.reason) : dataStatus('unavailable', isNA(pos.budget) ? 'Needs the approved budget: ' + pos.budget.reason : 'Needs the approved budget.');
   return [
-    { id: 'budget', label: 'Approved Budget', icon: 'budget', value: pos.budget, status: typeof pos.budget === 'number' ? dataStatus('complete', 'Authorised budget source.') : p.budgetStatus, note: isNA(pos.budget) ? 'Source-access limitation: budget endpoint answers HTTP 403 (missing budget:read).' : null,
+    { id: 'budget', label: 'Approved Budget', icon: 'budget', value: pos.budget, status: typeof pos.budget === 'number' ? dataStatus(pos.budget === 0 ? 'zero' : 'complete', pos.budget === 0 ? 'No approved budget line for the period (authorised budget source).' : 'Authorised budget source (middleware budget lines).') : pos.budget?.loading ? dataStatus('loading', pos.budget.reason) : dataStatus('unavailable', pos.budget?.reason ?? p.budgetStatus.text), note: isNA(pos.budget) && !pos.budget.loading ? pos.budget.reason : null,
       secondary: plan ? { label: `Planning reference (workbook, unverified) ${plan.label}`, value: plan.value } : null,
-      formula: 'Σ approved IT budget for the fiscal year, from an authorised budget source.' },
+      formula: 'Σ approved budget lines on the natural accounts in scope for the period (matched by natural account, period, entity, ledger currency and budget version), CAD, from the authorised middleware budget lines. Never phased, converted or combined across versions.' },
     { id: 'actual', label: 'Actual Expenditure (posted)', icon: 'actual', value: p.ledger.state === 'loading' ? loadingValue('Ledger lines are loading.') : p.ledger.state === 'zero' ? 0 : t.actual, status: p.ledger, partial: p.ledger.state === 'partial',
       note: `${plural(p.invoices.length, 'vendor bill')} · ${plural(p.journals.length, 'journal')} · ${plural(p.credits.length, 'vendor credit')}`,
       formula: 'Σ CAD equivalent of posted, non-voided GL lines on the natural accounts in scope dated in the period (ledger sign). Purchase orders and unapproved documents do not post.' },
