@@ -1172,19 +1172,37 @@ function closeMenus() {
 // ---------- connect ----------
 async function connect(event) {
   event.preventDefault();
-  const token = $('token').value.trim();
-  if (!token) { setStatus('Enter the private dashboard access token.', true); return; }
+  const tokenInput = $('token');
+  const feedback = $('connect-feedback');
+  const submit = $('connect-submit');
+  const token = tokenInput.value.trim();
+  feedback.hidden = true;
+  feedback.textContent = '';
+  if (!token) {
+    feedback.textContent = 'Enter the private dashboard access token.';
+    feedback.hidden = false;
+    tokenInput.focus();
+    return;
+  }
+  submit.disabled = true;
+  submit.textContent = 'Connecting…';
   state.token = token;
   setStatus('Checking access…');
   try {
     state.meta = await getJson('/api/meta');
   } catch (error) {
     state.token = '';
+    feedback.textContent = error.message;
+    feedback.hidden = false;
     setStatus(error.message, true);
+    tokenInput.focus();
     return;
+  } finally {
+    submit.disabled = false;
+    submit.replaceChildren('Connect ', Object.assign(document.createElement('span'), { textContent: '→' }));
   }
   state.connected = true;
-  $('token').value = '';
+  tokenInput.value = '';
   $('connect').hidden = true;
   document.body.classList.add('is-connected');
   $('user').textContent = state.meta.user ?? 'Access-token session';
