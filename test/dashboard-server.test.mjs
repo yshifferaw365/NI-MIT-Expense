@@ -281,10 +281,11 @@ test('budget route: 403 passes on the missing scope only; authorised lines are r
     { id: 'b3', accountId: '9103', fiscalYear: 2026, currency: 'CAD', amount: 5 },
     { id: 'b4', accountId: '9104', month: '2026-06', currency: 'EUR', amount: 7 }
   ];
+  // A source without the budget-record route (HTTP 404): every line is read, here by cursor, and checked against meta.total.
   const fetchFn = async url => {
     const u = new URL(url);
     calls.push(u);
-    if (u.searchParams.has('fromDate')) return new Response('bad filter', { status: 400 });
+    if (u.pathname === '/api/v1/budget') return new Response('not found', { status: 404 });
     const start = Number(u.searchParams.get('cursor') ?? 0);
     const page = lines.slice(start, start + 2);
     const hasMore = start + 2 < lines.length;
@@ -293,17 +294,20 @@ test('budget route: 403 passes on the missing scope only; authorised lines are r
   await withServer(fetchFn, async base => {
     const body = await (await fetch(base + '/api/budget?fromDate=2026-04-01&toDate=2027-03-31', auth)).json();
     assert.equal(body.complete, true);
-    assert.equal(body.filtersApplied, false, 'the endpoint rejected the date filter, so lines are kept by their own dates');
+    assert.equal(body.filtersApplied, false, 'without budget records every line is read and kept by its own dates');
+    assert.equal(body.budgets, null);
     assert.deepEqual(body.rows.map(r => [r.accountId, r.month, r.cad]), [['9101', '2026-04', 100.5], ['9102', '2026-05', 110]]);
     assert.deepEqual(body.excluded.map(e => e.count).sort(), [1, 1]);
     assert.equal(body.excludedCount, 2);
+    assert.deepEqual(body.excludedAccounts.map(e => e.accountId).sort(), ['9103', '9104'], 'an excluded line keeps its natural account');
     assert.deepEqual(body.fieldsUsed.accountId.map(f => f.name).sort(), ['account.id', 'accountId']);
-    // Cached for ten minutes: the second read makes no middleware request.
+    // A complete read is kept for ten minutes: the second read makes no middleware request.
     const n = calls.length;
     assert.equal((await (await fetch(base + '/api/budget?fromDate=2026-04-01&toDate=2027-03-31', auth)).json()).cached, true);
     assert.equal(calls.length, n);
   });
-  for (const u of calls) assert.equal(u.pathname, '/api/v1/budget/lines');
+  for (const u of calls) assert.ok(['/api/v1/budget', '/api/v1/budget/lines'].includes(u.pathname));
+  assert.ok(!calls.some(u => u.searchParams.has('fromDate')), 'fromDate/toDate are not budget-line filters and are not sent');
 });
 
 test('IT row fields: empty segments are null and ledger integrity is computed server-side', () => {

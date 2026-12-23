@@ -17,7 +17,7 @@ const month = (accountId, m, cad, o = {}) => ({ accountId, accountNumber: null, 
 
 test('budget lines are read only under known field names; anything inexact is excluded with its reason', () => {
   assert.deepEqual(normalizeBudgetLine({ accountId: '9101', month: '2026-04', currency: 'CAD', amount: '12.345' }).row,
-    { lineId: null, accountId: '9101', accountNumber: null, from: '2026-04-01', to: '2026-04-30', month: '2026-04', granularity: 'month', subsidiary: null, subsidiaryId: null, currency: 'CAD', amount: 12.345, cad: 12.35, category: null, version: null });
+    { lineId: null, budgetId: null, accountId: '9101', accountNumber: null, accountName: null, from: '2026-04-01', to: '2026-04-30', month: '2026-04', granularity: 'month', subsidiary: null, subsidiaryId: null, currency: 'CAD', amount: 12.345, cad: 12.35, category: null, version: null });
   // A NetSuite posting-period name and nested account/subsidiary objects.
   const named = normalizeBudgetLine({ account: { id: 9102, number: '7102' }, postingPeriod: 'May 2026', subsidiary: { name: 'Syn Sub A', id: '3' }, currency: 'USD', amount: 10, amountCad: 13.5 });
   assert.deepEqual([named.row.accountId, named.row.month, named.row.subsidiary, named.row.cad], ['9102', '2026-05', 'Syn Sub A', 13.5]);
@@ -162,4 +162,44 @@ test('a month counts as loaded only when every chain of it (one per 50 accounts)
   const may = v => v.series.find(p => p.month === '2026-05');
   assert.equal(may(buildItView({ ...base, load: chains(false) })).partial, true);
   assert.equal(may(buildItView({ ...base, load: chains(true) })).partial, false);
+});
+
+test('budget guards: no budget for the period, another entity, a repeated line, an account outside the scope, an unreadable line', () => {
+  const root = IT_MAPPING.parent;
+  const full = periodRange(2026, 'full', '2026-12-23');
+  const annual = (id, cad, o = {}) => ({ ...month(id, '2026-04', cad), month: null, from: '2026-04-01', to: '2027-03-31', granularity: 'span', lineId: 'L' + id + '-' + cad, accountName: o.accountName ?? null, ...o });
+  const base = [annual(idOf('7101'), 600), annual(idOf('7101'), 400), annual(idOf('7104'), 1000)];
+  const ok = budgetFor(okSource(base, { budgets: [{ budgetId: 'S1', from: '2026-04-01', to: '2027-03-31' }] }), { accounts: accounts(), range: full, root });
+  assert.equal(ok.total, 2000, 'several lines of one account are summed: they are distinct budget lines');
+  assert.deepEqual([ok.reconciliation.matched, ok.reconciliation.lines, ok.reconciliation.lineTotal, ok.reconciliation.accountTotal, ok.reconciliation.ok], [3, 3, 2000, 2000, true]);
+  // The same line twice (one line id) counts once.
+  assert.equal(budgetFor(okSource([...base, base[0]]), { accounts: accounts(), range: full, root }).total, 2000);
+  // No budget line of any account in the period: not a zero budget.
+  const none = budgetFor(okSource(base, { fromDate: '2025-04-01', toDate: '2026-03-31', budgets: [{ from: '2026-04-01', to: '2027-03-31' }] }), { accounts: accounts(), range: periodRange(2025, 'full', '2026-12-23'), root });
+  assert.equal(none.state, 'unavailable');
+  assert.match(none.total.reason, /No approved budget is recorded in NetSuite.*not a zero budget/);
+  // An entity that holds no budget line: N/A, never 0.
+  const entity = budgetFor(okSource(base), { accounts: accounts(), range: full, filters: { subsidiary: 'Syn Sub Z' }, root });
+  assert.ok(isNA(entity.total));
+  assert.match(entity.total.reason, /held for the entity “Syn Sub A”, not for “Syn Sub Z”/);
+  // A line on an account under the scope parent that is not in the scope: the scope budget would be understated.
+  const outside = budgetFor(okSource([...base, annual('9199', 50, { accountNumber: '7199', accountName: `${root} : Syn Unposted` })]), { accounts: accounts(), range: full, root });
+  assert.ok(isNA(outside.total));
+  assert.match(outside.total.reason, /not in the scope.*7199 · Syn Unposted/);
+  // A line under another parent is simply not IT and is ignored.
+  assert.equal(budgetFor(okSource([...base, annual('9900', 50, { accountName: 'Synthetic Expense : Synthetic Travel : Syn Local' })]), { accounts: accounts(), range: full, root }).total, 2000);
+  // A line of a scope account the source could not read exactly: that account (and the total) are N/A.
+  const unreadable = budgetFor(okSource(base, { excludedAccounts: [{ reason: 'No numeric amount', accountId: idOf('7104'), accountNumber: '7104', accountName: null, count: 1 }] }), { accounts: accounts(), range: full, root });
+  assert.ok(isNA(unreadable.byAccount.get(idOf('7104'))));
+  assert.ok(isNA(unreadable.total));
+  assert.equal(unreadable.byAccount.get(idOf('7101')), 1000);
+  // The year to date: the annual lines run beyond the period, so the budget is N/A with the span that contains them.
+  const ytd = budgetFor(okSource(base), { accounts: accounts(), range: periodRange(2026, 'ytd', '2026-12-23'), root });
+  assert.ok(isNA(ytd.total));
+  assert.deepEqual(ytd.spans, [{ from: '2026-04-01', to: '2027-03-31' }]);
+  assert.match(ytd.total.reason, /never phases/);
+  // An incomplete read is never used, and says why.
+  const partial = budgetSourceProblem({ state: 'ok', complete: false, received: 1000, total: 2636, problems: ['Budget S1: Page 2 was answered as page 1.'] });
+  assert.match(partial.reason, /1,000 of 2,636 lines\). Budget S1: Page 2 was answered as page 1\. A partial budget is not shown/);
+  assert.match(budgetSourceProblem({ state: 'loading', progress: { state: 'reading', phase: 'lines', received: 2000, expected: 4500, pages: 2, budgets: 1 } }).reason, /2,000 of 4,500 budget lines read \(2 pages, 1 budget\)/);
 });

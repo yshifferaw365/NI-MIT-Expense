@@ -285,31 +285,48 @@ function renderDiscovery() {
 
 // ---------- approved budget (read-only budget lines of the selected year) ----------
 /**
- * Reads the approved budget lines of the selected year's dates once per year (the server keeps them 10 minutes).
- * Without the budget:read scope the middleware answers 403: the state keeps the missing scope and the budget stays N/A.
+ * Reads the approved budget lines of the selected year's dates once per year (the server keeps a complete read 10
+ * minutes; an incomplete one is never kept). While the read runs, its progress (pages and lines read against the lines
+ * the budget records state) is asked for about twice a second and shown. Without the budget:read scope the middleware answers
+ * 403: the state keeps the missing scope and the budget stays N/A.
  */
 async function loadBudget({ refresh = false } = {}) {
   const { from, to } = fiscalRange(state.fy);
   const key = from + '|' + to;
   // A refusal for missing authorisation (403) is not asked again until Refresh; other errors are retried.
   if (!refresh && state.budget?.key === key && (state.budget.state !== 'error' || state.budget.httpStatus === 403)) return;
-  state.budget = { key, state: 'loading', fromDate: from, toDate: to };
+  state.budget = { key, state: 'loading', fromDate: from, toDate: to, progress: null };
+  let polling = true;
+  const poll = async () => {
+    await sleep(400);
+    while (polling && state.budget?.key === key && state.budget.state === 'loading') {
+      try {
+        const p = await api.get('/api/budget/progress', { fromDate: from, toDate: to });
+        if (polling && state.budget?.key === key && state.budget.state === 'loading' && p?.state === 'reading') { state.budget.progress = p; scheduleRender(); }
+      } catch { /* progress is informative only */ }
+      await sleep(600);
+    }
+  };
+  void poll();
   try {
     const r = await getJson('/api/budget', refresh ? { fromDate: from, toDate: to, refresh: '1' } : { fromDate: from, toDate: to });
     noteRequest(r);
     if (state.budget?.key !== key) return;
     state.budget = { key, state: 'ok', ...r };
-    if (r.excludedCount) setStatus(`${num(r.excludedCount)} approved budget line(s) could not be read exactly and are excluded (Data Health → Approved Budget Source).`, true);
+    if (!r.complete) setStatus(`The approved budget lines were read incompletely (${num(r.received)} of ${r.total === null ? 'an unknown number of' : num(r.total)}); budget figures stay N/A. See Data Health → Approved Budget Source.`, true);
+    else if (r.excludedCount) setStatus(`${num(r.excludedCount)} approved budget line(s) could not be read exactly and are excluded (Data Health → Approved Budget Source).`, true);
   } catch (error) {
     if (state.budget?.key !== key) return;
     const b = error.body ?? {};
     state.budget = { key, state: 'error', fromDate: from, toDate: to, error: error.message, httpStatus: b.httpStatus ?? error.status ?? null, missingScope: b.missingScope ?? null, requiredScope: b.requiredScope ?? 'budget:read', path: b.path ?? '/api/v1/budget/lines' };
+  } finally {
+    polling = false;
   }
   scheduleRender();
 }
 /** The budget figure for the view: the scope's matched budget, narrowed to the account filters in force. */
 function budgetOfView(v, f = state.filters) {
-  const result = budgetFor(state.budget, { accounts: v.mapping.accounts, range: v.range, filters: f, version: state.budgetVersion });
+  const result = budgetFor(state.budget, { accounts: v.mapping.accounts, range: v.range, filters: f, version: state.budgetVersion, root: v.mapping.parent });
   v.budget = result;
   // Budget lines are by natural account, period, entity and currency: other filters cannot be applied to them.
   const other = ['project', 'region', 'source', 'search'].filter(k => f[k]);
@@ -770,6 +787,8 @@ const ctx = {
   budgetSource: () => state.budget,
   budgetVersion: () => state.budgetVersion,
   setBudgetVersion: version => { state.budgetVersion = version || null; render(); },
+  /** Chooses a reporting period of the selected year (e.g. the full fiscal year that contains an annual budget). */
+  setPeriod: period => { if (!periodOptions(state.fy, FISCAL.startMonth).some(([k]) => k === period)) return; state.period = period; state.explorer.page = 0; render(); },
   yearChecks: () => [...state.yearChecks.values()].sort((a, b) => b.fy - a.fy || a.startMonth - b.startMonth),
   /** Loads each listed year since the NetSuite cutover in turn (closed months come from the session cache), so each is reconciled. */
   reconcileAllYears: async (onProgress = () => {}) => {

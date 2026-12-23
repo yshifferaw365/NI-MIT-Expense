@@ -14,7 +14,7 @@ import {
 } from './charts.mjs';
 import { anomalyEvidence, diagnoseMissingCad, duplicateEvidence, missingCadCause, missingCadEvidence, pendingEvidence } from './evidence.mjs';
 import { PAYMENT_STATUS, SCHEDULED_NA, budgetPosition, commitmentDisplay, commitmentStatus, paymentKpis, poCommitments } from './payments.mjs';
-import { BUDGET_CONFIGURATION, budgetOfAccounts } from './budget.mjs';
+import { BUDGET_CONFIGURATION, budgetOfAccounts, budgetProgressText } from './budget.mjs';
 import { cad, chip, dataTable, dateTime, downloadCsv, el, icon, kpiCard, meter, money, naBlock, num, panel, pct, signedPct } from './ui.mjs';
 
 const C = v => cad(v, true);
@@ -736,6 +736,39 @@ export function forecastReconciliation(v) {
   if (!v.loadComplete) parts.push('Actuals are still loading.');
   return { state, text: parts.join(' '), agrees, actual: a, high: c.high, low: c.low, range: c.range ?? 0 };
 }
+/**
+ * The approved-budget line under the KPI cards: lines read of the lines NetSuite states (with progress while loading),
+ * the budget records read and whether they reconcile, the scope check, and why a budget figure is N/A. When the budget
+ * is held as annual lines and the period is shorter, it offers the full fiscal year (the dashboard never phases).
+ */
+export function budgetStatusLine(ctx, { id = 'budget-status' } = {}) {
+  const b = ctx.budgetSource?.();
+  const r = ctx.view.budget;
+  if (!b) return null;
+  const records = (b.budgets ?? []).map(x => `${x.financialYear ?? x.name ?? 'budget ' + x.budgetId}${x.version ? ' · ' + x.version : ''}`);
+  let state, text, action = null;
+  if (b.state === 'loading') {
+    state = 'loading';
+    text = `Approved budget: loading — ${budgetProgressText(b) ?? 'reading the budget records'}.`;
+  } else if (b.state === 'error') {
+    state = budgetLoadState(b);
+    text = `Approved budget: ${NA_LABEL}. ${b.error}`;
+  } else if (!b.complete) {
+    state = 'partial';
+    text = `Approved budget: ${NA_LABEL} — read incompletely (${num(b.received)} of ${b.total === null ? '?' : num(b.total)} lines). ${b.problems?.[0] ?? ''} A partial budget is not shown; the incomplete read was not kept.`;
+  } else {
+    const reconciled = (b.budgets ?? []).every(x => x.reconciled !== false);
+    const read = `${num(b.received)} of ${num(b.total)} budget lines read (${num(b.pages)} page${b.pages === 1 ? '' : 's'}${b.retries ? `, ${b.retries} retried` : ''})${records.length ? ` from ${records.join(', ')}` : ''}${b.budgets?.length ? reconciled ? ' · line totals reconcile to the NetSuite budget records ✓' : ' · line totals do not reconcile' : ''}`;
+    const rc = r?.reconciliation;
+    const scope = rc ? ` · ${num(rc.matched)} line${rc.matched === 1 ? '' : 's'} on the scope’s natural accounts${rc.lines ? `, ${num(rc.lines)} counted once for this period (Σ accounts = Σ lines ${rc.ok ? '✓' : '✗'})` : ''}` : '';
+    const total = r?.total;
+    state = typeof total === 'number' ? 'complete' : total?.loading ? 'loading' : 'unavailable';
+    text = `Approved budget: ${read}${scope}.${typeof total === 'number' ? '' : ` Budget ${NA_LABEL} for this view: ${total?.reason ?? ''}`}`;
+    const full = r?.spans?.length === 1 && ctx.state?.period !== 'full' && ctx.setPeriod;
+    if (full) action = el('button', { type: 'button', class: 'link-btn', id: id + '-full', text: 'Show the full fiscal year', title: `The approved budget is held for ${r.spans[0].from} – ${r.spans[0].to}; the full fiscal year contains it.`, onclick: () => ctx.setPeriod('full') });
+  }
+  return el('p', { class: 'caption budget-status', id, 'data-state': state }, stateChip(state, state === 'complete' ? 'budget read' : ''), el('span', { text: ' ' + text + ' ' }), action);
+}
 export function renderOverview(root, ctx) {
   const v = ctx.view;
   const sparkValues = v.series.filter(p => !p.future).map(p => p.cad);
@@ -745,6 +778,7 @@ export function renderOverview(root, ctx) {
     el('div', { class: 'kpi-grid six' }, ...cards),
     v.priorFy?.state === 'notLoaded' || v.priorFy?.state === 'loading' ? priorControl(ctx, { compact: true }) : null,
     recon ? el('p', { class: 'caption forecast-recon', id: 'forecast-recon' }, stateChip(recon.state, recon.agrees ? 'reconciled' : recon.state === 'error' ? 'does not reconcile' : ''), el('span', { text: ' ' + recon.text })) : null,
+    budgetStatusLine(ctx),
     el('div', { class: 'row two-one stretch' }, groupBudgetPanel(ctx), attentionPanel(ctx)),
     el('div', { class: 'row two stretch' }, monthlyTrendPanel(ctx), cumulativePanel(ctx)),
     el('div', { class: 'row two stretch' }, heatPanel(ctx), vendorPanel(ctx, 'pareto')),
@@ -777,7 +811,8 @@ function paymentExplain(p, id) {
   const reason = p?.position.budget?.reason ?? BUDGET_NA.reason;
   const needsBudget = `Approved budget: ${NA_LABEL}. ${reason}`;
   const base = {
-    budget: [needsBudget, 'This is a technical source-access limitation, not a zero budget. The dashboard does not expand its own access: the middleware owner would grant the read-only budget:read scope.',
+    budget: [needsBudget, /HTTP 40[13]|budget:read/.test(reason) ? 'This is a technical source-access limitation, not a zero budget. The dashboard does not expand its own access: the middleware owner would grant the read-only budget:read scope.'
+      : 'Not a zero budget: the approved budget lines were read, but they cannot be stated for this period or filter, for the reason above. The dashboard never phases, allocates or partially totals a budget.',
       'Budget transactions in the transaction feed are listed in Budget vs. Actual › Budget & Payments but never used as the approved budget without Finance confirmation. A loaded planning workbook appears only as an unverified planning reference.'],
     actual: ['Posted actuals = paid vendor bills + unpaid vendor bills + vendor credits + journal entries + other posted documents. The reconciliation below shows the components adding back to the KPI.',
       'A cash payment is not expenditure: the expense posts when the bill or journal posts, and the payment only settles the payable. Payments are therefore never added to actuals.'],
@@ -1011,9 +1046,14 @@ export function renderBudget(root, ctx) {
   const budgetReadable = typeof pos?.budget === 'number';
   const openAccount = a => open(ctx, { title: 'IT Budget Lines', start: [crumb('account', accountKey(v, a.number), a.label)], path: ['account', 'product', 'vendor', 'transaction'],
     formula: 'Per IT account: Actual = Σ posted CAD (ledger sign); Outstanding commitments = unbilled amount of approved, open IT POs on the account (bounded where a PO is mixed and partly billed); Remaining = Budget − Actual; Available = Remaining − Commitments' + (budgetReadable ? ' (budget from the authorised budget lines).' : ' (budget N/A).') });
+  const linesRead = ctx.budgetSource?.();
+  const readable = linesRead?.state === 'ok' && linesRead.complete;
   const banner = el('section', { class: 'card banner na-banner' }, icon('budget', 22),
     el('div', {}, el('strong', { text: `Budgets: ${NA_LABEL}` }),
-      el('p', { text: (budget ? `Live check of ${budget.path}: ${budget.httpStatus ? 'HTTP ' + budget.httpStatus + ' — ' : ''}${budget.reason} ` : '') + BUDGET_NA.needs + ` The transaction feed carries ${v.budgetEntries.list.length} IT budget transaction${v.budgetEntries.list.length === 1 ? '' : 's'} (${v.budgetEntries.approved} approved), listed below but not used. Until an approved budget is available, budget, remaining budget, utilization and budget alerts stay N/A; actuals and commitments are live.` })));
+      readable || linesRead?.state === 'loading'
+        ? el('p', { text: `${pos?.budget?.reason ?? 'The approved budget is loading.'}${pos?.budget?.needs ? ' ' + pos.budget.needs : ''} Budget, remaining budget, utilization and budget alerts stay N/A for this view; actuals and commitments are live.` })
+        : el('p', { text: (budget ? `Live check of ${budget.path}: ${budget.httpStatus ? 'HTTP ' + budget.httpStatus + ' — ' : ''}${budget.reason} ` : '') + BUDGET_NA.needs + ` The transaction feed carries ${v.budgetEntries.list.length} IT budget transaction${v.budgetEntries.list.length === 1 ? '' : 's'} (${v.budgetEntries.approved} approved), listed below but not used. Until an approved budget is available, budget, remaining budget, utilization and budget alerts stay N/A; actuals and commitments are live.` }),
+      budgetStatusLine(ctx, { id: 'budget-status-page' })));
   const lines = panel(ctx, {
     id: 'budget-lines', icon: 'table', title: 'IT Budget Lines', subtitle: 'One line per natural account in scope (named from NetSuite) · CAD equivalent · select an account to drill down',
     chart: (cx, body) => columnChart({ width: body.clientWidth, labels: accounts.map(a => a.number), format: C,
@@ -1483,8 +1523,9 @@ export function renderHealth(root, ctx) {
     priorHealthRow(v, h),
     ['Budget entries in the transaction feed', 'GET /api/v1/transactions/lines (budget record type)', stateChip(v.loadComplete ? 'complete' : 'loading'), `${v.budgetEntries.list.length ? `${v.budgetEntries.list.length} found · ${v.budgetEntries.approved} approved.` : 'None found.'} Budget records are never counted as spend. Pending entries are not used as the approved budget.`],
     // The budget lines the view loaded decide the state; the endpoint check is shown until they are requested.
-    (bl => ['Budgets', bl ? '/api/v1/budget/lines' : budget?.path ?? '/api/v1/budget', bl ? budgetLoadChip(bl) : stateChip(budgetSourceState(budget), budget && !budget.available && budget.httpStatus ? `HTTP ${budget.httpStatus}` : ''),
-      bl?.state === 'ok' ? `${num(bl.rows?.length ?? 0)} budget line(s) read for the selected year; see Approved Budget Source below.` : bl?.state === 'error' ? bl.error : budget?.reason ?? BUDGET_NA.reason])(ctx.budgetSource()),
+    (bl => ['Budgets', bl ? 'GET /api/v1/budget (records) + /api/v1/budget/lines (?budgetId=, paged)' : budget?.path ?? '/api/v1/budget', bl ? budgetLoadChip(bl) : stateChip(budgetSourceState(budget), budget && !budget.available && budget.httpStatus ? `HTTP ${budget.httpStatus}` : ''),
+      bl?.state === 'ok' ? `${num(bl.received ?? bl.rows?.length ?? 0)} of ${bl.total === null || bl.total === undefined ? '?' : num(bl.total)} budget line(s) read for the selected year${bl.complete ? '' : ' — incomplete, not used'}; see Approved Budget Source below.`
+        : bl?.state === 'loading' ? `Reading: ${budgetProgressText(bl) ?? 'the budget records'}.` : bl?.state === 'error' ? bl.error : budget?.reason ?? BUDGET_NA.reason])(ctx.budgetSource()),
     ['Planning workbook', 'Loaded in this browser tab only', stateChip(ctx.state.workbook ? 'complete' : 'unavailable', ctx.state.workbook ? 'reference only' : 'not loaded'), 'Dated planning reference; never uploaded, stored or used as the approved budget.'],
     ['Approved forecast', 'No source', stateChip('unavailable'), FORECAST_NA.reason],
     ['Exchange rates (CAD equivalent)', 'cadAmount on each line', stateChip(h.cad.coverage === 1 ? 'complete' : h.cad.coverage === null ? 'loading' : 'partial', h.cad.coverage === null ? '' : pct(h.cad.coverage, 1) + ' of posted lines'), `No rate table is applied: the middleware CAD magnitude is used with the ledger sign (debit − credit). Sign taken from the ledger on ${num(h.cad.signCorrected.length)} posted line${h.cad.signCorrected.length === 1 ? '' : 's'} where the middleware CAD figure is unsigned.`]
@@ -1596,14 +1637,34 @@ function budgetSourcePanel(ctx) {
   const versionSelect = result?.versions?.length > 1 ? el('label', { class: 'inline-field' }, 'Budget version ',
     el('select', { 'aria-label': 'Budget version', onchange: e => ctx.setBudgetVersion(e.target.value) }, el('option', { value: '', text: 'Choose the approved version…' }),
       ...result.versions.map(v => el('option', { value: v, text: v, selected: v === ctx.budgetVersion() })))) : null;
+  const ok = b?.state === 'ok';
+  const caption = ok
+    ? `${num(b.received)} of ${b.total === null || b.total === undefined ? 'an unknown number of' : num(b.total)} budget line(s) read for ${formatDate(b.fromDate)} – ${formatDate(b.toDate)} in ${num(b.pages ?? 0)} page(s) of up to ${num(b.source?.pageSize ?? 0)} (${num(b.requests ?? 0)} request(s)${b.retries ? `, ${num(b.retries)} retried after HTTP 502/503/504` : ''}${b.duplicates ? `, ${num(b.duplicates)} repeated line(s) counted once` : ''})${b.excludedCount ? `, ${num(b.excludedCount)} excluded` : ''}; ${b.filtersApplied === 'budgetId' ? `only the budget(s) whose period overlaps the year are read (${num(b.budgetsOutsideSpan ?? 0)} other budget(s) not read)` : 'the source lists no budget records, so every line was read and kept by its own dates'}. ${b.complete ? 'Complete: every check passed.' : 'Incomplete — not used and not kept: ' + (b.problems ?? []).join(' ')} ${result?.notes?.join(' ') ?? ''}`
+    : b?.state === 'error' ? `${b.error}` : `Reading the budget lines of the selected year… ${budgetProgressText(b) ?? ''}`;
+  const yesNo = x => (x === true ? chipCell('ok', 'Yes') : x === false ? chipCell('critical', 'No') : chipCell('na', 'Not stated'));
+  const records = ok && b.budgets?.length ? dataTable({
+    headers: ['NetSuite budget', 'Period', 'Version', 'Current', 'Lines (record)', 'Lines read', 'Pages', 'Σ line amounts', 'Record total', 'Reconciled'], numeric: [4, 5, 6, 7, 8],
+    rows: b.budgets.map(x => [x.financialYear ?? x.name ?? x.budgetId, x.from ? `${formatDate(x.from)} – ${formatDate(x.to)}` : 'Not dated', x.version ?? '—', yesNo(x.isCurrent),
+      x.lineCount ?? '—', x.read, x.pages, x.lineTotal === null ? '—' : { text: cad(x.lineTotal), value: x.lineTotal }, x.headerTotal === null ? '—' : { text: cad(x.headerTotal), value: x.headerTotal },
+      x.reconciled === null ? chipCell('na', 'No record total') : x.complete ? chipCell('ok', 'Yes') : chipCell('critical', x.problems?.[0] ?? 'No')])
+  }) : null;
+  // The scope check: each matched line counted once, for one natural account; the accounts add up to the groups and
+  // the scope total (parents are the sum of their accounts, never a separate figure added on top).
+  const rec = result?.reconciliation;
+  const groups = ctx.view.mapping?.groups ?? [];
+  const groupSum = rec && typeof result.total === 'number' ? Math.round(groups.reduce((t, g) => t + g.accounts.reduce((u, a) => u + (typeof result.byAccount.get(a.id) === 'number' ? result.byAccount.get(a.id) : 0), 0), 0) * 100) / 100 : null;
+  const scopeCheck = rec ? el('p', { class: 'caption', id: 'budget-scope-check' },
+    stateChip(rec.ok && (groupSum === null || Math.abs(groupSum - result.total) < 0.005) && !result.outside?.length ? 'complete' : 'error'),
+    ` Scope: ${num(rec.matched)} budget line(s) on ${num(ctx.view.mapping.accounts.length - result.noLine.size)} of ${num(ctx.view.mapping.accounts.length)} natural account(s); ${num(rec.lines)} counted for this period, each once. Σ natural accounts ${cad(rec.accountTotal)} = Σ matched lines ${cad(rec.lineTotal)} ${rec.ok ? '✓' : '✗'}${groupSum === null ? '' : ` · Σ groups ${cad(groupSum)} = scope total ${cad(result.total)} ${Math.abs(groupSum - result.total) < 0.005 ? '✓' : '✗'}`}.${result.outside?.length ? ` ${result.outside.length} account(s) under the scope parent hold budget lines but are not in the scope: ${result.outside.join(', ')}.` : ''}`) : null;
   return el('section', { class: 'card panel wide', id: 'panel-budget-source' },
     el('div', { class: 'panel-head' }, el('div', { class: 'panel-titles' }, el('h3', { class: 'panel-title' }, icon('budget', 16), el('span', { text: 'Approved Budget Source' })),
-      el('p', { class: 'panel-sub', text: 'GET /api/v1/budget/lines through this server (read-only, scope budget:read). Lines are matched by natural account internal id (or number), period dates, subsidiary, currency (or the CAD amount) and budget version. A line that cannot be read exactly is excluded and counted; an annual budget is never phased and no exchange rate is applied.' }))),
-    el('p', { class: 'caption' }, st, ' ', b?.state === 'ok' ? `${num(b.rows.length)} budget line(s) read for ${formatDate(b.fromDate)} – ${formatDate(b.toDate)}${b.excludedCount ? `, ${num(b.excludedCount)} excluded` : ''}; ${b.filtersApplied ? 'filtered by date at the source' : 'the source rejected a date filter, so lines were kept by their own dates'}. ${result?.notes?.join(' ') ?? ''}`
-      : b?.state === 'error' ? `${b.error}` : 'Reading the budget lines of the selected year…'),
+      el('p', { class: 'panel-sub', text: 'GET /api/v1/budget (the NetSuite budget records, with line count and total) and GET /api/v1/budget/lines?budgetId= through this server (read-only, scope budget:read), page by page until NetSuite’s stated line count is reached. A read counts only when it is complete: every page as asked, no repeated page or cursor, the distinct lines equal the stated count and the line amounts equal the record’s total; otherwise it is not used and not kept. Lines are matched by natural account internal id (or number), period dates, subsidiary, currency (or the CAD amount) and budget version. A line that cannot be read exactly is excluded and counted; an annual budget is never phased and no exchange rate is applied.' }))),
+    el('p', { class: 'caption' }, st, ' ', caption),
     b?.state === 'error' && (b.httpStatus === 403 || b.httpStatus === 401) ? el('p', { class: 'warn-note', text: BUDGET_CONFIGURATION }) : null,
     versionSelect,
-    b?.state === 'ok' && b.excluded?.length ? dataTable({ headers: ['Excluded because', 'Lines'], numeric: [1], rows: b.excluded.map(e => [e.reason, e.count]) }) : null,
+    records,
+    scopeCheck,
+    ok && b.excluded?.length ? dataTable({ headers: ['Excluded because', 'Lines'], numeric: [1], rows: b.excluded.map(e => [e.reason, e.count]) }) : null,
     fields.length ? dataTable({ headers: ['Budget field', 'Read from source field (lines)'], rows: fields }) : null);
 }
 
