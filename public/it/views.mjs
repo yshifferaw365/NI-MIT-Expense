@@ -1287,7 +1287,7 @@ export function renderBudget(root, ctx) {
 
 // ---------- Budget Report (the NetSuite budget report, on the annual basis) ----------
 // Display state kept across re-renders: expanded groups and natural accounts.
-const br = { groups: new Set(), accounts: new Set(), touched: false };
+const br = { groups: new Set(), accounts: new Set(), touched: false, detailsOpen: false };
 const BR_INLINE_LINES = 12;
 const reportMemo = new WeakMap();
 /**
@@ -1361,13 +1361,33 @@ export function renderBudgetReport(root, ctx) {
     ['Scope', `${num(rep.accounts.length)} natural account(s) in ${num(rep.groups.length)} group(s) under “${v.mapping.parent}”, from the NetSuite account hierarchy`],
     ['Source', b?.state === 'ok' ? `GET /api/v1/budget and /api/v1/budget/lines?budgetId= (read-only, budget:read): ${num(b.received)} of ${b.total === null ? '?' : num(b.total)} lines read${b.complete ? '' : ' — incomplete, not used'}; ${num(ck.lines)} on the scope’s natural accounts` : b?.state === 'loading' ? `Reading: ${budgetProgressText(b) ?? 'the budget records'}` : b?.error ?? 'Not read yet']
   ];
-  const head = el('section', { class: 'card br-head', id: 'budget-report-head', 'data-state': reportState },
-    el('div', { class: 'br-title' }, el('h2', { text: `NetSuite Budget Report — ${fyLabel(v.fy)}` }), stateChip(reportState, reportState === 'error' ? 'does not reconcile' : '')),
-    el('p', { class: 'caption', text: reportState === 'complete' ? 'Every figure below is read completely and reconciles with its source.' : fs.text }),
+  // Keep the fiscal-year summary and status visible; the verbose metadata and checks are optional.
+  // Store the preference across render() calls so live loading updates do not reopen the section.
+  const passedChecks = checkChips.filter(c => c.classList.contains('ok')).length;
+  const reportDetails = el('div', { class: 'br-head-details', id: 'budget-report-head-details', hidden: !br.detailsOpen },
     el('dl', { class: 'facts' }, ...facts.flatMap(([k, x]) => [el('dt', { text: k }), el('dd', { text: x })])),
     versionSelect,
     el('div', { class: 'br-checks', id: 'budget-report-checks', 'aria-label': 'Reconciliation checks' }, ...checkChips),
     budgetStatusLine(ctx, { id: 'budget-status-report', annual: true }));
+  const toggleDetails = el('button', {
+    type: 'button', class: 'btn ghost small br-info-toggle',
+    'aria-expanded': String(br.detailsOpen), 'aria-controls': 'budget-report-head-details',
+    text: br.detailsOpen ? 'Hide details ▲' : 'Show details ▼',
+    onclick: () => {
+      br.detailsOpen = !br.detailsOpen;
+      reportDetails.hidden = !br.detailsOpen;
+      toggleDetails.setAttribute('aria-expanded', String(br.detailsOpen));
+      toggleDetails.textContent = br.detailsOpen ? 'Hide details ▲' : 'Show details ▼';
+    }
+  });
+  const head = el('section', { class: 'card br-head', id: 'budget-report-head', 'data-state': reportState },
+    el('div', { class: 'br-title' },
+      el('h2', { text: `NetSuite Budget Report — ${fyLabel(v.fy)}` }),
+      stateChip(reportState, reportState === 'error' ? 'does not reconcile' : ''),
+      toggleDetails),
+    el('p', { class: 'caption br-head-summary',
+      text: `${reportState === 'complete' ? 'Every figure is read completely.' : fs.text} · ${passedChecks} of ${checkChips.length} reconciliation checks passed. Expand for source, period, version and detailed checks.` }),
+    reportDetails);
   // ---- the six report measures (annual basis), each opening its source
   const annualVcard = { ...v, budgetBasis: 'annual' };
   const LABEL = { budget: 'Budget (full year)', actual: 'Actuals (fiscal year to date)', commitments: 'Hard Commitments', totalForecast: 'Total Forecast', available: 'Budget Available (annual)', availablePct: 'Budget Available % (annual)' };
