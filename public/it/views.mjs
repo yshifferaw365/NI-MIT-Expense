@@ -14,7 +14,7 @@ import {
 } from './charts.mjs';
 import { anomalyEvidence, diagnoseMissingCad, duplicateEvidence, missingCadCause, missingCadEvidence, pendingEvidence } from './evidence.mjs';
 import { PAYMENT_STATUS, SCHEDULED_NA, budgetPosition, commitmentDisplay, commitmentStatus, paymentKpis, poCommitments } from './payments.mjs';
-import { BUDGET_CONFIGURATION, SEGMENT_LABELS, budgetOfAccounts, budgetProgressText, budgetReport } from './budget.mjs';
+import { BUDGET_CONFIGURATION, SEGMENT_LABELS, budgetOfAccounts, budgetProgressText, budgetReport, otherEntityBudgetReference } from './budget.mjs';
 import { cad, chip, dataTable, dateTime, downloadCsv, el, icon, kpiCard, meter, money, naBlock, num, panel, pct, signedPct } from './ui.mjs';
 
 const C = v => cad(v, true);
@@ -443,6 +443,13 @@ function primaryKpis(ctx) {
     }
     const why = BUDGET_SIDE.includes(id) && isNA(k.value) && !k.value.loading ? periodBudgetNa(v, id) : null;
     if (why) Object.assign(out, { value: why, status: dataStatus('unavailable', why.reason), note: null });
+    if (id === 'budget' && isNA(out.value) && !out.value.loading) {
+      const other = otherEntityBudgetForView(ctx);
+      if (other) {
+        out.secondary = { label: 'Other-entity annual budget (' + other.holder + ', reference only)', value: other.amount };
+        out.note = 'The budget is held under ' + other.holder + ', not allocated to ' + other.selectedEntity + '. Budget Available for this entity remains N/A.';
+      }
+    }
     return out;
   }).filter(Boolean);
 }
@@ -855,6 +862,31 @@ export function budgetStatusLine(ctx, { id = 'budget-status', annual = false } =
  * annual budget = budget − actuals; Budget Available = budget − (actuals + hard commitments). Each figure opens its
  * source: the budget lines, the posted GL lines, or the open purchase orders. Never a phased or pro-rated budget.
  */
+/** The real approved annual budget may be held centrally rather than on the selected subsidiary. */
+function otherEntityBudgetForView(ctx) {
+  const v = ctx.view, annual = v.annual;
+  if (!annual) return null;
+  return otherEntityBudgetReference(ctx.budgetSource?.(), {
+    accounts: annual.view.mapping.accounts, range: annual.view.range,
+    filters: ctx.state.filters, version: ctx.budgetVersion?.(), root: annual.view.mapping.parent
+  });
+}
+/** An independently labelled reference: never used to calculate selected-entity availability. */
+function otherEntityBudgetNotice(ctx, id) {
+  const ref = otherEntityBudgetForView(ctx);
+  if (!ref) return null;
+  const isHq = /global|consolidat|head.?office|\bhq\b/i.test(ref.holder);
+  return el('section', { class: 'card hq-budget-notice', id, role: 'note' },
+    el('div', { class: 'hq-budget-copy' },
+      el('strong', { text: (isHq ? 'HQ-held approved budget' : 'Other-entity approved budget') + ' — ' + ref.holder }),
+      el('p', { text: 'Selected entity: ' + ref.selectedEntity + '. NetSuite holds this budget under ' + ref.holder + ', not as a separate allocation to ' + ref.selectedEntity + '. The selected entity’s actuals and commitments remain filtered; its own Budget Available and Budget Available % remain N/A until an approved allocation exists.' }),
+      el('span', { class: 'muted', text: fyLabel(ctx.view.fy) + ' · full-year source reference · ' + num(ref.lineCount) + ' budget lines' + (ref.version ? ' · ' + ref.version : '') })),
+    el('div', { class: 'hq-budget-side' },
+      el('strong', { class: 'hq-budget-amount', text: cad(ref.amount) }),
+      el('span', { class: 'muted', text: 'Annual reference · CAD · not a ' + ref.selectedEntity + ' allocation' }),
+      el('button', { type: 'button', class: 'btn ghost small', text: 'Open source budget (All subsidiaries) →', onclick: () => ctx.showBudgetHoldingEntity() })));
+}
+
 export function annualReferencePanel(ctx) {
   const v = ctx.view, a = v.annual;
   if (!a) return null;
@@ -915,6 +947,7 @@ export function renderOverview(root, ctx) {
   const recon = forecastReconciliation(v);
   root.replaceChildren(
     el('div', { class: 'kpi-grid six' }, ...cards),
+    otherEntityBudgetNotice(ctx, 'hq-budget-overview'),
     v.priorFy?.state === 'notLoaded' || v.priorFy?.state === 'loading' ? priorControl(ctx, { compact: true }) : null,
     recon ? el('p', { class: 'caption forecast-recon', id: 'forecast-recon' }, stateChip(recon.state, recon.agrees ? 'reconciled' : recon.state === 'error' ? 'does not reconcile' : ''), el('span', { text: ' ' + recon.text })) : null,
     annualReferencePanel(ctx),
@@ -1496,7 +1529,7 @@ export function renderBudgetReport(root, ctx) {
     },
     details: () => budgetDrillSpec(ctx)
   });
-  root.replaceChildren(head, el('div', { class: 'kpi-grid six' }, ...cards), reportPanel);
+  root.replaceChildren(head, otherEntityBudgetNotice(ctx, 'hq-budget-report'), el('div', { class: 'kpi-grid six' }, ...cards), reportPanel);
 }
 
 // ---------- 3. Transaction Explorer ----------
