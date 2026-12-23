@@ -78,11 +78,13 @@ test('PO commitments: unbilled amounts, exact where determinable and bounded whe
   assert.deepEqual([by.P1.low, by.P1.high, by.P1.exact, by.P1.basis], [600, 600, true, 'whole PO in scope']);
   assert.deepEqual([by.P2.low, by.P2.high, by.P2.basis], [300, 300, 'nothing billed yet']);
   assert.deepEqual([by.P3.low, by.P3.high, by.P3.exact, by.P3.basis], [100, 500, false, 'bounded']);
-  assert.deepEqual([by.P6.low, by.P6.basis], [null, 'unavailable']);
+  // unreadable after retries: bounded between 0 (all billed) and its open in-scope line CAD (nothing billed), with the error
+  assert.deepEqual([by.P6.low, by.P6.high, by.P6.basis, by.P6.unreadable, by.P6.readError], [0, 60, 'unreadable', true, 'HTTP_502']);
   assert.deepEqual([by.P7.low, by.P7.high, by.P7.closedLines], [70, 100, 1]);
   assert.deepEqual(c.pendingApproval.map(g => g.id), ['P4'], 'unapproved POs are not commitments');
   assert.deepEqual(c.settled.map(g => g.id), ['P5']);
-  assert.deepEqual([c.exact, c.low, c.high, c.exactCount, c.boundedCount, c.unresolved], [900, 1070, 1500, 2, 2, 1]);
+  assert.deepEqual([c.exact, c.low, c.high, c.exactCount, c.boundedCount, c.unresolved], [900, 1070, 1560, 2, 3, 0]);
+  assert.deepEqual([c.unreadableCount, c.unreadable.map(u => u.id), c.range], [1, ['P6'], 490]);
 });
 
 test('unresolved purchase orders are never shown as zero: loading, unavailable, partial, zero and complete are distinct', () => {
@@ -94,18 +96,27 @@ test('unresolved purchase orders are never shown as zero: loading, unavailable, 
   const ls = commitmentStatus(loading);
   assert.equal(ls.state, 'loading');
   assert.equal(commitmentValue(loading, ls).loading, true);
-  // 2. every balance unreadable: unavailable (N/A), never 0
-  const failed = poCommitments(rows, { documents: new Map(rows.map(r => [r.transactionId, { error: 'HTTP_502' }])) });
+  // 2. every document unreadable after retries: each PO bounded by its open lines (0 … line CAD); Partial, with the
+  //    errors named, and the upper bound is the figure (as in Total Forecast), never a silent 0
+  const failed = poCommitments(rows, { documents: new Map(rows.map(r => [r.transactionId, { error: 'HTTP_502', attempts: 4 }])) });
   const fs = commitmentStatus(failed);
-  assert.equal(fs.state, 'unavailable');
-  assert.ok(isNA(commitmentValue(failed, fs)));
-  assert.equal(failed.low, null);
-  // 3. some read: partial, counting only what was read
+  assert.equal(fs.state, 'partial');
+  assert.match(fs.text, /3 PO documents could not be read \(HTTP_502 after 4 attempts\)/);
+  assert.deepEqual([failed.low, failed.high, failed.unreadableCount, commitmentValue(failed, fs)], [0, 600, 3, 600]);
+  assert.deepEqual(commitmentDisplay(failed, String, fs), { text: '0 – 600', value: 600, low: 0, high: 600, status: fs, drawable: true });
+  // 2b. unreadable and no CAD equivalent on the open lines either: nothing can be bounded → Error (N/A), never 0
+  const noCad = rows.map(r => ({ ...r, cadAmount: null, baseCurrency: 'USD' }));
+  const broken = poCommitments(noCad, { documents: new Map(rows.map(r => [r.transactionId, { error: 'HTTP_502' }])) });
+  const bs = commitmentStatus(broken);
+  assert.equal(bs.state, 'error');
+  assert.ok(isNA(commitmentValue(broken, bs)));
+  assert.equal(broken.low, null);
+  // 3. some still loading: partial, counting only what was read or bounded
   const partial = poCommitments(rows, { documents: new Map([full('Q1'), ['Q2', { error: 'HTTP_502' }]]) });
   const ps = commitmentStatus(partial);
   assert.equal(ps.state, 'partial');
-  assert.match(ps.text, /1 of 3 open POs read; 1 loading, 1 unreadable/);
-  assert.equal(commitmentValue(partial, ps), 100);
+  assert.match(ps.text, /2 of 3 open POs counted; 1 still loading/);
+  assert.equal(commitmentValue(partial, ps), 300, 'Q1 exact 100 + Q2 bounded up to 200; Q3 not in the figure');
   // 4. all read: complete; and genuinely nothing unbilled is a verified zero
   const done = poCommitments(rows, { documents: new Map([full('Q1'), full('Q2'), full('Q3')]) });
   assert.deepEqual([commitmentStatus(done).state, commitmentValue(done)], ['complete', 600]);

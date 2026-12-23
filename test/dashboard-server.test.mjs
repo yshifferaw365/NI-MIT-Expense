@@ -109,7 +109,7 @@ test('rejects invalid dates, ranges, page sizes and cursors before calling middl
   const calls = [];
   await withServer(ok(calls), async base => {
     for (const query of ['fromDate=2026-02-30', 'toDate=26-11-01', 'fromDate=2026-12-01&toDate=2026-11-01',
-      'limit=1000', 'limit=7', 'cursor=' + encodeURIComponent('a b'), 'cursor=' + 'x'.repeat(600)]) {
+      'limit=2000', 'limit=7', 'cursor=' + encodeURIComponent('a b'), 'cursor=' + 'x'.repeat(600)]) {
       const response = await fetch(base + '/api/lines?' + query, { headers: { Authorization: `Bearer ${TOKEN}` } });
       assert.equal(response.status, 400, query);
     }
@@ -121,10 +121,11 @@ test('parseLinesQuery defaults to 100 lines and ignores unknown parameters', () 
   assert.deepEqual(parseLinesQuery(new URLSearchParams('foo=bar')), { params: { limit: 100 } });
 });
 
-test('parseLinesQuery accepts the larger 250 and 500 line pages used by the IT dashboard', () => {
+test('parseLinesQuery accepts the 250, 500 and 1,000 line pages used by the IT dashboard (the middleware maximum)', () => {
+  assert.deepEqual(parseLinesQuery(new URLSearchParams('limit=1000')), { params: { limit: 1000 } });
   assert.deepEqual(parseLinesQuery(new URLSearchParams('limit=500')), { params: { limit: 500 } });
   assert.deepEqual(parseLinesQuery(new URLSearchParams('limit=250')), { params: { limit: 250 } });
-  assert.ok(parseLinesQuery(new URLSearchParams('limit=1000')).error);
+  assert.ok(parseLinesQuery(new URLSearchParams('limit=2000')).error);
 });
 
 test('rejects an unexpected recordType value before calling middleware', async () => {
@@ -341,6 +342,21 @@ test('vendor lookup forwards only validated transaction ids and returns whitelis
   assert.equal(forwarded.searchParams.get('limit'), '100');
 });
 
+test('source availability is checked once per 10 minutes; refresh=1 checks again', async () => {
+  let calls = 0;
+  const forbidden = async () => { calls += 1; return new Response('{}', { status: 403 }); };
+  await withServer(forbidden, async base => {
+    await (await fetch(base + '/api/sources', auth)).json();
+    const first = calls;
+    assert.ok(first >= 1);
+    const again = await (await fetch(base + '/api/sources', auth)).json();
+    assert.equal(calls, first, 'the second visit within 10 minutes reuses the check');
+    assert.equal(again.budget.httpStatus, 403);
+    await (await fetch(base + '/api/sources?refresh=1', auth)).json();
+    assert.equal(calls, first * 2, 'refresh asks the middleware again');
+  });
+});
+
 test('budget source check reports authorization status without returning data', async () => {
   const forbidden = async () => new Response(JSON.stringify({ message: 'secret detail' }), { status: 403 });
   await withServer(forbidden, async base => {
@@ -484,8 +500,9 @@ test('settlement documents: transient 502s are retried with backoff, permanent e
     assert.equal(byId.get('21').amountPaid, 40);
     assert.equal(byId.get('22').error, 'HTTP_504', 'reported after the retries are spent');
     assert.equal(byId.get('23').error, 'HTTP_404');
+    assert.deepEqual([byId.get('22').attempts, byId.get('23').attempts], [4, 1], 'attempts are reported with a lasting error');
   });
   assert.equal(calls.get('21'), 2);
-  assert.equal(calls.get('22'), 3, 'one request plus two retries');
+  assert.equal(calls.get('22'), 4, 'one request plus three retries');
   assert.equal(calls.get('23'), 1, 'a permanent error is not retried');
 });

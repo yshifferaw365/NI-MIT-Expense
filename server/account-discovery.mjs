@@ -11,7 +11,7 @@
 import { LINES_PATH, MiddlewareError, middlewareGet } from '../lib/middleware-client.mjs';
 
 export const MONTH_PATTERN = /^(\d{4})-(0[1-9]|1[0-2])$/;
-const PAGE = 500;
+const PAGE = 1000; // the middleware's maximum page: half the requests of 500-line pages
 const WINDOWS_PER_MONTH = 2; // date windows read in parallel within one month (the middleware answers 502 under heavier load)
 const MAX_PAGES_PER_WINDOW = 120; // 60,000 lines; beyond that a month is reported incomplete, never guessed
 const CURSOR_PATTERN = /^[A-Za-z0-9+/_=-]{1,512}$/;
