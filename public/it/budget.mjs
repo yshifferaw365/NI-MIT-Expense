@@ -184,6 +184,25 @@ export function otherEntityBudgetReference(source, { accounts = [], range, filte
   };
 }
 
+/**
+ * Display-only presentation of an authorized HQ-held IT budget. The caller's local
+ * budget and available balance are never modified; these fields label the central
+ * source and instruct details to open the all-subsidiary NetSuite budget report.
+ */
+export function hqHeldBudgetKpi(original, reference) {
+  if (!reference || typeof reference.amount !== 'number' || !reference.holder || !reference.selectedEntity) return original;
+  return {
+    ...original,
+    value: reference.amount,
+    label: 'Budget (HQ-held)',
+    basis: { tag: 'Full-year HQ budget', text: reference.holder + ' · reference, not an allocation to ' + reference.selectedEntity },
+    note: 'NetSuite records the approved IT budget under ' + reference.holder + '. The dashboard cannot confirm a separate ' + reference.selectedEntity + ' allocation. Budget Available for ' + reference.selectedEntity + ' stays N/A.',
+    status: { state: 'complete', tone: 'info', label: 'HQ source', text: 'Approved annual budget fully read and reconciled at ' + reference.holder + '. Reference only: not a verified ' + reference.selectedEntity + ' allocation.' },
+    formula: 'HQ budget reference = sum of verified NetSuite annual budget lines on the selected IT Natural Accounts, held by ' + reference.holder + '. Not the selected entity’s allocated budget; it cannot calculate its available balance.',
+    reference: true
+  };
+}
+
 /** Sum of the budgets of some accounts: a number only when each is a number. */
 export function budgetOfAccounts(result, ids) {
   let total = 0;

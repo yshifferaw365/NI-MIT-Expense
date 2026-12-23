@@ -14,7 +14,7 @@ import {
 } from './charts.mjs';
 import { anomalyEvidence, diagnoseMissingCad, duplicateEvidence, missingCadCause, missingCadEvidence, pendingEvidence } from './evidence.mjs';
 import { PAYMENT_STATUS, SCHEDULED_NA, budgetPosition, commitmentDisplay, commitmentStatus, paymentKpis, poCommitments } from './payments.mjs';
-import { BUDGET_CONFIGURATION, SEGMENT_LABELS, budgetOfAccounts, budgetProgressText, budgetReport, otherEntityBudgetReference } from './budget.mjs';
+import { BUDGET_CONFIGURATION, SEGMENT_LABELS, budgetOfAccounts, budgetProgressText, budgetReport, otherEntityBudgetReference, hqHeldBudgetKpi } from './budget.mjs';
 import { cad, chip, dataTable, dateTime, downloadCsv, el, icon, kpiCard, meter, money, naBlock, num, panel, pct, signedPct } from './ui.mjs';
 
 const C = v => cad(v, true);
@@ -446,8 +446,9 @@ function primaryKpis(ctx) {
     if (id === 'budget' && isNA(out.value) && !out.value.loading) {
       const other = otherEntityBudgetForView(ctx);
       if (other) {
-        out.secondary = { label: 'Other-entity annual budget (' + other.holder + ', reference only)', value: other.amount };
-        out.note = 'The budget is held under ' + other.holder + ', not allocated to ' + other.selectedEntity + '. Budget Available for this entity remains N/A.';
+        // The source budget is verified, but it is NOT a subsidiary budget. Make the
+        // HQ-held annual amount readable without changing the entity-filtered financial model.
+        Object.assign(out, hqHeldBudgetKpi(out, other));
       }
     }
     return out;
@@ -943,7 +944,10 @@ export function annualReferencePanel(ctx) {
 export function renderOverview(root, ctx) {
   const v = ctx.view;
   const sparkValues = v.series.filter(p => !p.future).map(p => p.cad);
-  const cards = primaryKpis(ctx).map(k => kpiCard(k, { spark: k.id === 'actual' ? sparkline(sparkValues) : null, onDetails: () => ctx.openReport(primarySpec(ctx, k)) }));
+  const cards = primaryKpis(ctx).map(k => kpiCard(k, { spark: k.id === 'actual' ? sparkline(sparkValues) : null,
+    // A centrally held reference must open its own NetSuite source, not a filtered
+    // NI Canada budget drill-down that has no approved local budget lines.
+    onDetails: () => k.reference ? ctx.showBudgetHoldingEntity() : ctx.openReport(primarySpec(ctx, k)) }));
   const recon = forecastReconciliation(v);
   root.replaceChildren(
     el('div', { class: 'kpi-grid six' }, ...cards),
