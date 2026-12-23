@@ -5,7 +5,7 @@
 import { DATA_START, IT_MAPPING } from './mapping.mjs';
 import {
   BUDGET_NA, FORECAST_NA, NA_LABEL, STAGES, buildItView, itCad, fiscalYearOf, fyLabel, isItActual, isNA, itAccount,
-  itAccountNumbers, loadPlan, periodOptions, stageOf, vendorOf, formatDate
+  itAccountNumbers, itAccounts, currentMapping, loadPlan, periodOptions, stageOf, vendorOf, formatDate
 } from './model.mjs';
 import { RENDERERS, planningTotal } from './views.mjs';
 import { applyPayments, documentsNeeded, paymentPosition } from './payments.mjs';
@@ -21,11 +21,20 @@ const MAX_LINES = 150_000;        // per load (both fiscal years); “Load more�
 const PAGE_SIZE = '500';          // lines per request: the middleware answers 500-line pages as fast as 100-line ones
 const RETRIES = 3;                // for 502/503/504 and network errors
 const ACCOUNTS = itAccountNumbers().join(',');
-const TABS = ['overview', 'budget', 'transactions', 'analytics', 'trends', 'alerts', 'health'];
-const TAB_LABEL = { overview: 'Executive Overview', budget: 'Budget Monitoring', transactions: 'Transaction Explorer', analytics: 'Spending Analytics', trends: 'Trends & Forecast', alerts: 'Alerts & Exceptions', health: 'Data Health' };
+// Five sidebar sections; each holds one or more views (URL hash = view, so earlier links and saved views still open).
+const SECTIONS = [
+  { id: 'overview', views: [['overview', 'Executive Overview']] },
+  { id: 'budget', views: [['budget', 'Budget & Payments'], ['trends', 'Trends & Forecast']] },
+  { id: 'transactions', views: [['transactions', 'Transaction Explorer']] },
+  { id: 'vendors', views: [['vendors', 'Vendor Analysis'], ['analytics', 'Spend Analysis']] },
+  { id: 'health', views: [['health', 'Data Health'], ['alerts', 'Alerts & Exceptions']] }
+];
+const TABS = SECTIONS.flatMap(sec => sec.views.map(([id]) => id));
+const TAB_LABEL = Object.fromEntries(SECTIONS.flatMap(sec => sec.views));
+const sectionOf = tab => SECTIONS.find(sec => sec.views.some(([id]) => id === tab));
 const VIEWS_KEY = 'ni-mit-it-saved-views'; // filters and tab only, never records
 
-const blankFilters = () => ({ subsidiary: '', category: '', account: '', project: '', region: '', source: '', search: '' });
+const blankFilters = () => ({ subsidiary: '', currency: '', category: '', account: '', project: '', region: '', source: '', search: '' });
 const state = {
   token: '', connected: false, meta: null, sources: {},
   fy: CURRENT_FY, period: 'ytd', filters: blankFilters(), tab: 'overview',
@@ -336,9 +345,9 @@ const ctx = {
   fetchDocument: async id => { await loadDocuments([id]); return state.documents.get(String(id)) ?? null; },
   /** Shared context for drill dimensions: headers, transaction index (all loaded lines), planning workbook. */
   drillContext: () => {
-    const sig = `${state.rows.length}|${state.priorRows.length}|${state.vendors.size}|${state.workbook?.reference?.importedAt ?? ''}`;
+    const sig = `${state.rows.length}|${state.priorRows.length}|${state.vendors.size}|${state.workbook?.reference?.importedAt ?? ''}|${currentMapping(IT_MAPPING).accounts.filter(a => a.named).length}`;
     if (drillCache?.sig !== sig) {
-      drillCache = { sig, headers: state.vendors, index: indexTransactions([...state.rows, ...state.priorRows]), reference: state.workbook?.reference ?? null, mapping: IT_MAPPING, productCache: new WeakMap() };
+      drillCache = { sig, headers: state.vendors, index: indexTransactions([...state.rows, ...state.priorRows]), reference: state.workbook?.reference ?? null, mapping: currentMapping(IT_MAPPING), productCache: new WeakMap() };
     }
     return drillCache;
   },
@@ -410,8 +419,11 @@ function populateOptions() {
   $('f-fy').value = String(state.fy);
   fillFixed($('f-period'), periodOptions(state.fy), state.period);
   fillSelect($('f-subsidiary'), distinct(rows, r => r.subsidiary ?? 'Unassigned').map(v => [v, v]), state.filters.subsidiary, 'All subsidiaries');
-  fillSelect($('f-category'), IT_MAPPING.accounts.map(a => [a.category, a.category]), state.filters.category, 'All IT categories');
-  fillSelect($('f-account'), IT_MAPPING.accounts.map(a => [a.number, `${a.number} · ${a.category}`]), state.filters.account, 'All IT GL accounts');
+  // Natural accounts and their categories as NetSuite names them (resolved from the loaded lines).
+  const accounts = itAccounts(IT_MAPPING);
+  fillSelect($('f-currency'), distinct(rows, r => r.baseCurrency ?? '—').filter(v => v !== '—').map(v => [v, `${v} ledgers`]), state.filters.currency, 'All ledger currencies');
+  fillSelect($('f-category'), [...new Set(accounts.map(a => a.category))].map(c => [c, c]), state.filters.category, 'All account groups');
+  fillSelect($('f-account'), accounts.map(a => [a.number, a.label]), state.filters.account, 'All IT natural accounts');
   fillSelect($('f-project'), distinct(rows, r => r.project ?? '(none)').map(v => [v, v === '(none)' ? 'No project' : v]), state.filters.project, 'All projects');
   fillSelect($('f-region'), distinct(rows, r => r.region ?? '(none)').map(v => [v, v === '(none)' ? 'No region' : v]), state.filters.region, 'All regions');
   fillSelect($('f-source'), distinct(rows, r => r.recordType ?? 'other').map(v => [v, v]), state.filters.source, 'All source documents');
@@ -433,16 +445,17 @@ const fillFy = () => fillFixed($('f-fy'), [CURRENT_FY, CURRENT_FY - 1].map(fy =>
 function bindFilters() {
   $('f-fy').addEventListener('change', () => { state.fy = Number($('f-fy').value); state.period = 'ytd'; void load({ resume: false }); render(); });
   $('f-period').addEventListener('change', () => { state.period = $('f-period').value; state.explorer.page = 0; render(); });
-  for (const key of ['subsidiary', 'category', 'account', 'project', 'region', 'source']) {
+  for (const key of ['subsidiary', 'currency', 'category', 'account', 'project', 'region', 'source']) {
     $('f-' + key).addEventListener('change', () => { state.filters[key] = $('f-' + key).value; state.explorer.page = 0; render(); });
   }
   let timer = null;
   $('f-search').addEventListener('input', () => { clearTimeout(timer); timer = setTimeout(() => { state.filters.search = $('f-search').value; state.explorer.page = 0; render({ keepFocus: 'f-search' }); }, 250); });
   $('f-reset').addEventListener('click', () => { state.filters = blankFilters(); state.period = 'ytd'; state.explorer.lineKeys = null; render(); });
   $('filters-toggle').addEventListener('click', () => {
-    const open = $('filters').classList.toggle('open');
+    const open = $('filters-more').hidden;
+    $('filters-more').hidden = !open;
     $('filters-toggle').setAttribute('aria-expanded', String(open));
-    $('filters-toggle').textContent = open ? 'Hide filters' : 'Show filters';
+    $('filters-toggle').firstChild.textContent = open ? 'Fewer filters ' : 'More filters ';
   });
 }
 
@@ -450,11 +463,13 @@ function bindFilters() {
 function setTabFromHash() {
   const tab = location.hash.slice(1);
   state.tab = TABS.includes(tab) ? tab : 'overview';
-  for (const t of TABS) {
-    $('tab-' + t).hidden = t !== state.tab;
-    const link = document.querySelector(`[data-tab="${t}"]`);
-    if (t === state.tab) link.setAttribute('aria-current', 'page'); else link.removeAttribute('aria-current');
+  for (const t of TABS) $('tab-' + t).hidden = t !== state.tab;
+  const current = sectionOf(state.tab);
+  for (const link of document.querySelectorAll('.side-nav [data-section]')) {
+    if (link.dataset.section === current.id) link.setAttribute('aria-current', 'page'); else link.removeAttribute('aria-current');
   }
+  // Views of the section, as tabs under the header (hidden when the section has one view).
+  $('subnav').replaceChildren(...(current.views.length > 1 ? current.views.map(([id, label]) => el('a', { href: '#' + id, 'data-tab': id, 'aria-current': id === state.tab ? 'page' : null, text: label })) : []));
   if (state.tab !== 'transactions') state.explorer.lineKeys = null;
   render();
   $('main').focus({ preventScroll: true });
@@ -462,7 +477,7 @@ function setTabFromHash() {
 
 // ---------- exports ----------
 const LEDGER_HEADERS = ['Txn ID', 'Internal ID', 'Line key', 'Txn date', 'Posting period', 'Record type', 'Status', 'Stage', 'Vendor', 'Vendor source', 'Description',
-  'IT category', 'GL account', 'GL account name', 'Cost centre', 'Project', 'Subsidiary', 'Region', 'Base currency', 'Amount (base)', 'CAD equivalent', 'Included in actuals'];
+  'Natural account group', 'GL account', 'GL account name', 'Cost centre', 'Project', 'Subsidiary', 'Region', 'Base currency', 'Amount (base)', 'CAD equivalent', 'Included in actuals'];
 function ledgerCsvRow(r) {
   const v = vendorOf(r, state.vendors);
   return [r.tranId, r.transactionId, r.lineKey, r.tranDate, r.postingPeriod, r.recordType, r.status, STAGES[stageOf(r)], v.name ?? '', v.name ? v.source : '', r.memo,
@@ -573,7 +588,7 @@ addEventListener('keydown', event => {
 });
 addEventListener('click', event => { if (!event.target.closest('.menu-wrap')) closeMenus(); });
 addEventListener('hashchange', setTabFromHash);
-document.querySelector('.tabs').addEventListener('click', event => {
+document.querySelector('.shell').addEventListener('click', event => {
   const link = event.target.closest('[data-tab]');
   if (link && !state.connected) { event.preventDefault(); setStatus('Connect first to open the modules.', true); }
 });

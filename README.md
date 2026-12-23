@@ -108,14 +108,40 @@ A read-only executive view of live vendor-bill lines. Every figure is a sum or c
 
 A read-only IT view on the same server and token, at `/it`. The Corporate Finance Explorer at `/` is unchanged and links to it.
 
-- **Modules** (one tab each, with global filters for fiscal year, period, subsidiary, IT category, GL account, project, region, source document and search):
-  - **Executive Overview:** Executive Summary, Management Attention, seven KPI cards, Budget vs Actual by month, spend by IT category, top 10 vendors (Pareto), cumulative burn, heatmap, alerts, latest transactions, plus forecast, utilization and data-health side panels.
-  - **Budget Monitoring:** the *IT Budget & Payment Monitoring* section (below), one line per IT account, the commitments waterfall, the account × month heatmap, open IT purchase orders with their outstanding commitment, and the budget records found in the transaction feed.
-  - **Transaction Explorer:** searchable, sortable and paged ledger. Each line opens the full transaction report, and *Analyse selection* breaks the current selection down.
-  - **Spending Analytics:** category treemap, vendors, vendor concentration year over year, spend by software / service (only where evidenced), and spend by project, subsidiary, region (with map), source document and currency.
-  - **Trends & Forecast:** monthly versus prior year, a period drill-down (year → quarter → month → category → transactions), a run-rate projection labelled as arithmetic, cumulative spend, seasonality and anomaly markers.
-  - **Alerts & Exceptions:** severity filter, *Analyse* for each alert, and the rule catalogue with triggered, clear or unavailable status and a recommended action.
-  - **Data Health:** mapping coverage, field population, source availability, reconciliation against the middleware's reported totals, ledger integrity and freshness.
+Screenshots in `docs/screenshots/it-natural-account/` were taken against a synthetic test stub (invented vendors and amounts), never NI financial data.
+
+- **Layout.** A charcoal sidebar with five sections, a white top bar (period, last refresh, saved views, export, fullscreen, refresh) and one row of filters: fiscal year, period, entity (subsidiary), currency (ledger base currency) and last refresh. *More filters* adds natural account group, natural account, project, region, source document and search. Sections with more than one view show sub-tabs.
+  - **Executive Overview:**
+    - four KPIs only: *Approved IT Budget*, *Actual IT Expenditure*, *Remaining Budget* (budget − actual) and *Budget Utilization %* (actual ÷ budget × 100). Each opens a report with its source, formula, period and the contributing natural accounts. Without an approved budget, budget, remaining and utilization read *N/A — Data Required*, never zero;
+    - *Budget vs Actual by Natural Account Group*: horizontal grouped bars sorted by actual, top 8 with *Show all*, variance, utilization and the period. Budget bars stay a dashed *N/A* placeholder while no approved budget is readable. Drill: group → natural account → vendor / product → transaction → GL lines;
+    - a compact *Management Attention / Data Health* list (budget unavailable, over-budget accounts when determinable, natural-account id mismatches, unusual movements, missing CAD equivalents, reconciliation and loading issues). Every item opens its evidence report;
+    - *Monthly Budget vs Actual Trend* (actual against the prior year; no budget phasing is invented), *Cumulative Burn vs Planned* (planned only from approved monthly budgets, so N/A for now; prior-year comparison), the *Spending Intensity* heatmap (group × fiscal month; a cell opens its accounts and transactions) and the *Top 10 Vendors* Pareto (cumulative %, 80% line, journals without a vendor kept separate, concentration and total);
+    - the *Natural Account Category Summary*: group, account count, budget, actual, remaining, utilization %, variance, status and *View details*, with sorting, search, a status filter, CSV export and a total row. It follows every filter.
+  - **Budget vs. Actual:** *Budget & Payments* (the *IT Budget & Payment Monitoring* section below, one line per natural account, the commitments waterfall, the account × month heatmap, open IT purchase orders and the budget records found in the transaction feed) and *Trends & Forecast* (monthly versus prior year, a period drill-down, a run-rate projection labelled as arithmetic, cumulative spend, seasonality and anomaly markers).
+  - **Transactions:** searchable, sortable and paged ledger. Each line opens the full transaction report, and *Analyse selection* breaks the current selection down.
+  - **Vendors:** *Vendor Analysis* (Pareto, vendor summary, top vendors and concentration year over year) and *Spend Analysis* (group treemap, spend by software / service where evidenced, natural account × month, and spend by project, subsidiary, region, source document and currency).
+  - **Data Health:** *Data Health* (natural-account field availability, approved-id check, mapping coverage, field population, source availability, reconciliation against the middleware's reported totals, ledger integrity and freshness) and *Alerts & Exceptions* (severity filter, *Analyse* for each alert, the rule catalogue).
+- **Natural account model** (`public/it/accounts.mjs`, `public/it/mapping.mjs`, unit-tested with synthetic fixtures):
+  - The approved mapping holds only stable NetSuite identifiers: account number and internal id. It holds no names, categories or groups.
+  - Names, parents and groups come from NetSuite at run time, from the hierarchy path each GL line carries. The *natural account group* is the level directly below *Expense : Information Technology*, so a deeper hierarchy groups itself without a code change.
+  - Each account's internal id is checked against the line data. A mismatch is a critical alert, and the account's spend is still reported.
+  - Group totals are checked to add back to posted IT actuals; a difference is a critical alert. CAD ledger-sign corrections apply before grouping.
+  - Vendor names never classify IT spend.
+- **Natural account fields** (also shown under Data Health):
+
+  | Field | Status |
+  |---|---|
+  | Internal id, account number, account type | Available on every GL line |
+  | Account name, parent account | Derived from the NetSuite hierarchy path on each line |
+  | Natural account group | Derived from the hierarchy (level below the IT parent); no Group field is exposed |
+  | Subsidiary, project, region, currency, source document | Available on every GL line |
+  | Posted actuals by natural account | Available (posted, non-voided GL lines) |
+  | Cost centre, expense category | Exposed but empty on every line |
+  | Natural Account report or endpoint, Group field | **Missing:** every probed accounts / chart-of-accounts / reports path returns 404 |
+  | Approved budget by natural account, fiscal year and period | **Missing:** `GET /api/v1/budget` and `/api/v1/budget/lines` return 403 (scope `budget:read` not granted) |
+  | Monthly budget phasing | **Missing:** same 403 |
+
+  To complete the budget side, the middleware owner would grant this key read-only `budget:read`, or Finance would name another approved read-only budget source. If Finance keeps natural-account groups outside the NetSuite hierarchy, a read-only endpoint that returns the Group field by internal id would be needed. The dashboard does not widen its own access.
 - **Panel controls are functional:**
   - Chart, Table, Trend and Map switch the view. An unsupported view is disabled and says why when selected.
   - Export downloads the panel's table as CSV, with spreadsheet-formula protection. Fullscreen enlarges the panel.
@@ -184,7 +210,7 @@ A read-only IT view on the same server and token, at `/it`. The Corporate Financ
   - paid, unpaid and in-process shares are applied per bill line;
   - commitments are recomputed per group;
   - selecting a row narrows every table in the report.
-- **Planning workbook (session only).** Budget Monitoring can import the IT budget review workbook (`.xlsx`) as a dated planning reference:
+- **Planning workbook (session only).** *Budget vs. Actual › Budget & Payments* can import the IT budget review workbook (`.xlsx`) as a dated planning reference:
   - The file is parsed in the browser (`public/it/workbook.mjs`, no dependencies). It is never uploaded to the server, stored in the browser or committed. Reloading the page or *Remove* discards it.
   - The `Summary` and `Line Analysis` sheets define the group → licence / activity → line structure. Column roles and the fiscal year of each figure are detected, then confirmed or corrected before use. Subtotal rows are kept apart, and the Summary totals are checked against the sum of the lines.
   - It is labelled *unverified* everywhere and is never used as the approved budget. Links from posted transactions to a planning line are suggestions only, made when the vendor matches a single line (and its GL account, where the workbook names one). Journals are never linked.
@@ -194,7 +220,7 @@ A read-only IT view on the same server and token, at `/it`. The Corporate Financ
   - A transaction report fetches every GL line of that one transaction (`/api/lines?transactionId=…`, all accounts, so offsetting lines are visible) and its header. Results are kept in the tab's memory only.
   - Settlement and commitment fields of open bills and POs: `/api/documents?transactionId=…` (above).
   - `/api/sources` checks whether the middleware budget endpoint is readable with the key and returns status only. `/api/meta` returns the environment and user labels.
-- **IT mapping** (`public/it/mapping.mjs`, versioned): GL accounts 5151–5156 under *Expense : Information Technology*. Each line's account name is re-checked against that parent at run time, and mismatches raise a critical alert. Vendor names never identify IT spend. The mapping awaits Finance sign-off.
+- **IT mapping** (`public/it/mapping.mjs`, versioned): natural accounts 5151–5156 (by number and internal id) under *Expense : Information Technology*. Each line's account is re-checked against that parent and its internal id at run time, and mismatches raise a critical alert. Vendor names never identify IT spend. The mapping awaits Finance sign-off.
 - **Calculation rules** (`public/it/model.mjs`, unit-tested with synthetic fixtures):
   - *Actual expenditure* is posted, non-voided GL lines on the mapped IT expense accounts, across all source documents. Purchase orders, unapproved documents and budget records do not post, so nothing is counted twice.
   - *CAD equivalent* takes its magnitude from the middleware's `cadAmount` and its sign from the ledger `amount` (debit − credit, checked server-side). CAD-base lines use `amount` itself. The middleware's `cadAmount` is unsigned on journal-entry credit lines. Data Health lists every line where the sign came from the ledger, and lines without a CAD equivalent are reported, never converted.

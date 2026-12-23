@@ -165,7 +165,7 @@ const STATIC_FILES = {
   // NI-MIT IT Budget & Transaction Dashboard
   '/it': { file: new URL('../public/it/index.html', import.meta.url), type: 'text/html; charset=utf-8' },
   '/it/': { file: new URL('../public/it/index.html', import.meta.url), type: 'text/html; charset=utf-8' },
-  ...Object.fromEntries(['app', 'model', 'mapping', 'charts', 'ui', 'views', 'drill', 'workbook', 'report', 'payments', 'evidence'].map(name => [
+  ...Object.fromEntries(['app', 'model', 'mapping', 'charts', 'ui', 'views', 'drill', 'workbook', 'report', 'payments', 'evidence', 'accounts'].map(name => [
     `/it/${name}.mjs`, { file: new URL(`../public/it/${name}.mjs`, import.meta.url), type: 'text/javascript; charset=utf-8' }
   ]))
 };
@@ -185,6 +185,7 @@ export function toDashboardRow(line) {
     recordType: line.recordType ?? null,
     status: line.status?.name ?? null,
     subsidiary: line.subsidiary?.name ?? null,
+    accountId: line.account?.id ?? null,     // NetSuite internal id: checked against the approved natural-account ids
     accountNumber: line.account?.number ?? null,
     accountName: line.account?.name ?? null,
     accountType: line.account?.type ?? null,
