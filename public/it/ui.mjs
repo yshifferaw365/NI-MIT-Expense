@@ -231,7 +231,9 @@ export function kpiCard(kpi, { spark, onDetails, detailsLabel = 'View details â†
   const formula = el('p', { class: 'kpi-formula-text', hidden: true, text: kpi.formula ?? '' });
   const how = el('button', { type: 'button', class: 'kpi-formula', 'aria-expanded': 'false', title: kpi.formula ?? '', text: 'How calculated' });
   how.addEventListener('click', () => { const open = formula.hidden; formula.hidden = !open; how.setAttribute('aria-expanded', String(open)); });
-  return el('article', { class: 'card kpi' + (isNA(kpi.value) && !loading ? ' is-na' : '') + (loading ? ' is-loading' : '') + (kpi.partial ? ' is-partial' : '') + (over ? ' is-over' : '') + (st ? ' state-' + st.state : ''), 'data-kpi': kpi.id ?? null, 'data-over': over ? 'true' : null, 'aria-busy': loading ? 'true' : null },
+  return el('article', { class: 'card kpi' + (isNA(kpi.value) && !loading ? ' is-na' : '') + (loading ? ' is-loading' : '') + (kpi.partial ? ' is-partial' : '') + (over ? ' is-over' : '') + (kpi.consolidated ? ' is-consolidated' : '') + (st ? ' state-' + st.state : ''), 'data-kpi': kpi.id ?? null, 'data-over': over ? 'true' : null,
+    // HQ / Consolidated: the figure is the consolidated balance (all subsidiaries), never the filtered entity's own.
+    'data-scope': kpi.consolidated ? 'consolidated' : null, 'aria-busy': loading ? 'true' : null },
     el('div', { class: 'kpi-head' }, el('span', { class: 'kpi-icon' }, icon(kpi.icon, 18)), el('span', { class: 'kpi-label', text: kpi.label })),
     // The reporting basis of the figure (e.g. full-year budget vs year-to-date actuals), so different bases are never read as one.
     kpi.basis ? el('div', { class: 'kpi-basis', title: kpi.basis.title ?? kpi.basis.text }, el('b', { text: kpi.basis.tag + ' Â· ' }), el('span', { text: kpi.basis.text })) : null,

@@ -1012,10 +1012,18 @@ function fullYearView(filters = state.filters) {
  * covers). Shown beside the entity's N/A, labelled as the consolidated comparison; never as the entity's own figure.
  */
 function consolidatedOf(full) {
-  if (!state.filters.subsidiary || !['not-applicable', 'finance-blocked'].includes(full?.budget?.entity?.state)) return null;
-  const all = fullYearView({ ...state.filters, subsidiary: '' });
+  // Not allocated to the entity (not-applicable, finance-blocked), or the entity is the only holder with no IT postings
+  // or open POs of its own (own + holderOnly): its own Budget Available is N/A, the consolidated one is not.
+  const m = full?.budget?.entity, holderOnly = m?.state === 'own' && m.holderOnly === true;
+  if (!state.filters.subsidiary || !(['not-applicable', 'finance-blocked'].includes(m?.state) || holderOnly)) return null;
+  const filters = { ...state.filters, subsidiary: '' };
+  const all = fullYearView(filters);
   const pos = all.payments.position;
-  return typeof pos.budget === 'number' ? { budget: pos.budget, available: pos.available, availablePct: pos.availablePct, totalForecast: pos.totalForecast, label: all.budget?.entity?.label ?? null, entities: all.budget?.entity?.entities ?? null } : null;
+  // view, payments and filters: the consolidated scope itself, for the HQ / Consolidated columns of the Natural Account
+  // Financial Summary and the Budget Report (views.mjs), on the same fiscal year, natural accounts and filters.
+  return typeof pos.budget === 'number' ? { budget: pos.budget, available: pos.available, availablePct: pos.availablePct, remaining: pos.remaining, totalForecast: pos.totalForecast,
+    label: all.budget?.entity?.label ?? null, entities: all.budget?.entity?.entities ?? null, holders: all.budget?.entity?.holders ?? null,
+    entity: state.filters.subsidiary, holderOnly, view: all, payments: all.payments, filters } : null;
 }
 /**
  * The budget basis of the view. The period's own budget when NetSuite states one for it exactly (the full fiscal year, or

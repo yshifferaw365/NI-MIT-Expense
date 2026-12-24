@@ -6,7 +6,7 @@
 // its line id), for exactly one natural account; the scope total is checked against the lines it is made of. This
 // file holds no account or amount.
 import { accountPath } from './accounts.mjs';
-import { formatDate, isItActual, isNA, itAccount, itCad, loadingValue, na } from './model.mjs';
+import { dataStatus, formatDate, isItActual, isNA, itAccount, itCad, loadingValue, na } from './model.mjs';
 import { budgetPosition, commitmentStatus, poCommitments } from './payments.mjs';
 import { financeOwnership } from './ownership.mjs';
 
@@ -224,7 +224,9 @@ export function budgetEntityMapping(scoped, entity, evidence = null) {
     }
     return { lines: scoped, mapping: { ...base, state: 'separate', label: `Approved budget held at ${quoteList(holders)}, each with IT postings of its own; each line counted once.${spread()}` } };
   }
-  if (holders.includes(entity)) return { lines: scoped.filter(r => r.subsidiary === entity), mapping: { ...base, state: 'own', holder: entity, label: `Approved budget held at “${entity}” (its own budget lines).` } };
+  // holderOnly: the only holder, with no IT postings or open POs of its own (verified from complete postings): its
+  // budget is the whole budget, covering the IT spend of other entities (the HQ / Consolidated figures, views.mjs).
+  if (holders.includes(entity)) return { lines: scoped.filter(r => r.subsidiary === entity), mapping: { ...base, state: 'own', holder: entity, holderOnly: holders.length === 1 && Boolean(ev?.complete) && !posts(entity), label: `Approved budget held at “${entity}” (its own budget lines).` } };
   const needs = `Finance or the NetSuite administrator records the department (or location) of each IT budget line, returned read-only by the middleware on /api/v1/budget/lines, or records the IT budget of “${entity}” at “${entity}”. Meanwhile choose All subsidiaries to compare the whole budget with every entity it covers (counted once).`;
   if (!ev) {
     return { problem: na(`The approved budget lines of this period are held at ${quoteList(holders)}, not at “${entity}”, and the IT postings needed to verify which of them belong to “${entity}” are not available. This is not a zero budget.`, needs), mapping: { ...base, state: 'unverified', label: null } };
@@ -508,6 +510,96 @@ export function hqHeldAvailabilityPrompt(kpi, reference) {
       + '; those balances are NOT ' + local + ' available budget.',
     hqBalanceLink: true,
     detailsLabel: 'View consolidated balances →'
+  };
+}
+
+/** The card labels of the HQ / Consolidated figures (consolidatedBudgetKpi). */
+export const CONSOLIDATED_LABEL = Object.freeze({ budget: 'Budget (HQ / Consolidated)', available: 'Budget Available (HQ / Consolidated)', availablePct: 'Budget Available % (HQ / Consolidated)' });
+const CONSOLIDATED_BASIS = Object.freeze({
+  budget: 'full-year approved budget · all subsidiaries, counted once',
+  available: 'full-year budget − Total Forecast of all subsidiaries',
+  availablePct: 'Budget Available ÷ full-year budget · all subsidiaries'
+});
+const quoted = list => list.map(x => `“${x}”`).join(', ');
+/**
+ * Why the HQ / Consolidated figures stand in for the selected entity's own, in the words every view uses. Two cases:
+ * no allocation (the budget is held at another entity and NetSuite states no allocation to this one), and the holding
+ * entity itself when it has no IT postings or open POs of its own (holderOnly: its budget is the whole budget, covering
+ * the IT spend of the other entities, so its own Total Forecast and Budget Available are N/A).
+ */
+export function consolidatedWording({ entity = '', holderOnly = false } = {}) {
+  return holderOnly
+    ? { why: `“${entity}” holds the approved IT budget but has no IT postings or open purchase orders of its own`,
+      ownNa: 'its own Total Forecast, Budget Available and Budget Available %',
+      notOwn: `the budget held at “${entity}” against the spend of every entity it covers`,
+      tile: `all subsidiaries, budget held at “${entity}”` }
+    : { why: `“${entity}” has no separately approved IT budget allocation`,
+      ownNa: 'its own Budget, Budget Available and Budget Available %',
+      notOwn: `not “${entity}”’s allocation`,
+      tile: `all subsidiaries, not “${entity}”’s` };
+}
+/**
+ * The HQ / Consolidated figure as a card's main value, where the selected entity's own budget allocation is unavailable
+ * (the approved budget is held centrally, and NetSuite states no allocation of it to the entity) and the consolidated
+ * figure is calculated: the whole approved budget against the Total Forecast of every entity it covers, the budget and
+ * the expenditure on the same scope (All subsidiaries, the budget counted once).
+ *
+ * kpi: the card, whose value is the entity's N/A. id: budget | available | availablePct.
+ * consolidated: { budget, available, availablePct, totalForecast, holders, label } of All subsidiaries for the same
+ * fiscal year, natural accounts and filters (app.mjs consolidatedOf). entity: the selected entity. status: the data state
+ * of the consolidated figure (its paymentKpis status), when known.
+ *
+ * The card is labelled HQ / Consolidated (label, basis tag, source chip, note and formula), the entity's own allocation
+ * stays N/A beside it with its reason, and nothing is allocated, estimated or attributed to the entity. A negative
+ * consolidated Budget Available (or %) keeps the red value and the Over Budget indicator, stated against the
+ * consolidated forecast. The card is returned unchanged when its own value is a number or loading, or when the
+ * consolidated figure is not available (an N/A stays the reason, never a zero).
+ */
+export function consolidatedBudgetKpi(kpi, { id, consolidated: cons, entity, status = null } = {}) {
+  if (!kpi || !cons || !entity || !CONSOLIDATED_LABEL[id]) return kpi;
+  if (typeof kpi.value === 'number' || !isNA(kpi.value) || kpi.value.loading) return kpi;
+  const value = cons[id];
+  if (typeof value !== 'number' && !value?.loading) return kpi;
+  if (typeof cons.budget !== 'number') return kpi;
+  const holders = Array.isArray(cons.holders) ? cons.holders.filter(Boolean) : [];
+  const held = holders.length === 1 ? `held at “${holders[0]}”` : holders.length ? `held at ${quoted(holders)}` : 'held centrally';
+  const forecast = typeof cons.totalForecast === 'number' ? 'Total Forecast of all subsidiaries' : 'Total Forecast of all subsidiaries (still loading)';
+  const local = kpi.value;
+  const holder = Boolean(cons.holderOnly);
+  const over = id !== 'budget' && typeof value === 'number' && value < 0;
+  const note = holder
+    ? `The budget held at “${entity}” against the ${forecast}: “${entity}” has no IT postings or open purchase orders of its own, so its own balance is N/A.`
+    : id === 'budget'
+      ? `The whole budget, for every entity it covers (counted once). Not an allocation to “${entity}”: NetSuite states none.`
+      : `HQ budget against the ${forecast}. Not “${entity}”’s available budget: “${entity}” has no separately approved IT allocation.`;
+  const formula = id === 'budget'
+    ? `HQ / Consolidated Budget = Σ verified NetSuite budget lines on the natural accounts in scope, ${held}, for All subsidiaries (each line once). It is not allocated to “${entity}”.`
+    : id === 'available'
+      ? `HQ / Consolidated Budget Available = full-year approved budget (${held}) − Total Forecast of all subsidiaries (posted actuals + open purchase orders of every entity). The budget and the forecast cover the same scope. “${entity}”’s own Actuals, Hard Commitments and Total Forecast cards are its own; ${holder ? `its own Budget Available is N/A, because it has no IT postings or open purchase orders of its own.` : 'its own Budget Available is N/A until an approved allocation exists.'}`
+      : `HQ / Consolidated Budget Available % = HQ / Consolidated Budget Available ÷ full-year approved budget (${held}) × 100, all subsidiaries. ${holder ? `Not “${entity}”’s own percentage: it has no IT postings of its own.` : `Not a “${entity}” percentage.`}`;
+  const st = status && status.state && status.state !== 'unavailable'
+    ? { ...status, text: `HQ / Consolidated (all subsidiaries): ${status.text ?? ''}`.trim() }
+    : typeof value === 'number' ? dataStatus('complete', 'HQ / Consolidated (all subsidiaries): NetSuite budget lines read completely and reconciled.')
+      : dataStatus('loading', value?.reason ?? 'Loading the consolidated figures.');
+  return {
+    ...kpi,
+    value,
+    label: CONSOLIDATED_LABEL[id],
+    basis: { tag: 'HQ / Consolidated', text: CONSOLIDATED_BASIS[id], title: `All subsidiaries, the budget counted once${cons.label ? `. ${cons.label}` : ''}` },
+    source: { kind: 'consolidated', tone: 'info', label: 'HQ / Consolidated', text: holder ? `${held} · covers all subsidiaries` : `${held} · not a “${entity}” allocation`, title: cons.label ?? '' },
+    secondary: holder
+      ? { label: `Own postings only (${entity})`, text: 'N/A — none of its own', title: [local.reason, local.needs].filter(Boolean).join(' ') }
+      : { label: `Local allocation (${entity})`, text: 'N/A — Data Required', title: [local.reason, local.needs].filter(Boolean).join(' ') },
+    status: st,
+    note,
+    formula,
+    over,
+    overText: over ? 'Consolidated Total Forecast exceeds the full-year HQ budget' : undefined,
+    consolidated: true,
+    reference: false,
+    hqBalanceLink: true,
+    detailsLabel: 'View consolidated balances →',
+    localValue: local
   };
 }
 
