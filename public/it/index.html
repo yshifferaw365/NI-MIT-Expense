@@ -270,6 +270,7 @@ main{padding:6px 20px 32px;outline:none}
 @media(prefers-reduced-motion:reduce){.skeleton-text{animation:none}}
 .kpi-status{display:flex;flex-wrap:wrap;align-items:center;gap:3px 6px;font-size:11px;color:var(--muted);line-height:1.35}
 .kpi-status .chip{font-size:10.5px;padding:0 7px;background:#fff}
+.kpi-source{font-size:11.5px;color:var(--muted);margin-top:2px;overflow-wrap:anywhere}.kpi-source .chip{font-size:10.5px;padding:0 7px}
 .kpi-status-text{display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}
 .kpi-foot{margin-top:auto;display:flex;justify-content:space-between;align-items:center;gap:2px 8px;flex-wrap:wrap;border-top:1px solid color-mix(in srgb,var(--kpi-accent,#ccc) 18%,#fff);padding-top:7px}
 .kpi-foot>*{white-space:nowrap}
@@ -679,6 +680,7 @@ td .link-btn{white-space:nowrap}
     <div class="nav-group" role="group" aria-labelledby="nav-g3">
       <p class="nav-group-label" id="nav-g3">Administration</p>
       <a href="#health" data-route="health" title="Data Health & Reconciliation"><svg class="icon" viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 12h4l3-7 4 14 3-7h4"/></svg><span class="nav-label">Data Health &amp; Reconciliation</span><span class="count" id="alert-count" hidden></span></a>
+      <a href="#finconfig" data-route="finconfig" title="Financial Configuration"><svg class="icon" viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3l8 3v6c0 4.5-3.4 8.3-8 9-4.6-.7-8-4.5-8-9V6zM9 12l2 2 4-4"/></svg><span class="nav-label">Financial Configuration</span></a>
     </div>
   </nav>
 </aside>
@@ -803,6 +805,7 @@ td .link-btn{white-space:nowrap}
   <section class="tab" id="tab-alerts" aria-label="Alerts and Exceptions" hidden></section>
   <section class="tab" id="tab-health" aria-label="Data Health" hidden></section>
   <section class="tab" id="tab-reports" aria-label="Reports and Export" hidden></section>
+  <section class="tab" id="tab-finconfig" aria-label="Financial Configuration" hidden></section>
 </main>
 
 </div>

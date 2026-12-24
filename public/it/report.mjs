@@ -837,6 +837,14 @@ function drawBudget(body) {
     return o.status === 'owner' ? `${o.owner} (${by})` : o.status === 'shared' ? `Shared: ${[...o.entities].slice(0, 3).join(', ')}${o.entities.size > 3 ? ` +${o.entities.size - 3}` : ''} (${by})`
       : o.status === 'unposted' ? `Not attributable: no IT postings (${by})` : 'Not attributable: no department, cost centre, location or project';
   };
+  // Finance-confirmed ownership (Administration → Financial Configuration): an allocated or retained line says so.
+  const finance = result?.entity?.source === 'finance' && result.entity.state === 'finance';
+  const ownershipText = r => {
+    const o = r.ownership;
+    if (!o) return r.subsidiary && result?.entity?.state === 'finance' ? 'NetSuite budget line as held' : '—';
+    const ids = o.rules.map(m => `${m.id} (${m.basis === 'share' ? `${m.value} %` : `CAD ${Number(m.value).toLocaleString('en-CA', { minimumFractionDigits: 2 })}`}${m.target && !o.retained ? '' : ` to “${m.target}”`})`).join(', ');
+    return o.retained ? `Retained at “${o.heldAt}” after ${ids || 'no allocation'} · of line ${fmt(o.lineCad)}` : `Finance-confirmed: ${ids} of the line held at “${o.heldAt}” (${fmt(o.lineCad)})`;
+  };
   const outside = outsideFyText(src.payments?.commitments, { long: true });
   const over = valueOf(x.available) !== null && valueOf(x.available) < 0;
   body.append(el('header', { class: 'report-head' },
@@ -844,6 +852,9 @@ function drawBudget(body) {
     el('h2', { id: 'report-title', text: levelName }),
     el('p', { class: 'report-scope', text: basisText + (activeFilters().length ? ' · ' + activeFilters().join(' · ') : '') }),
     el('p', {}, chip(STATES[st].tone, STATES[st].label), el('span', { class: 'muted', text: ` ${isNA(x.budget) ? x.budget.reason : st === 'complete' ? 'Budget, actuals and commitments read completely; the figures below reconcile with their source.' : st === 'partial' ? (x.commitmentStatus?.text ?? ledger?.text ?? '') : ''}` })),
+    result?.entity?.source === 'finance' || ['attributed', 'applied'].includes(result?.entity?.state)
+      ? el('p', { class: 'caption', id: 'budget-drill-ownership' }, chip(finance ? 'info' : 'na', finance ? 'Finance-confirmed' : result.entity.state === 'finance-blocked' ? 'Finance-confirmed mapping not applied' : 'NetSuite-derived'),
+        el('span', { text: finance ? ' Budget ownership from approved mappings (Administration → Financial Configuration); they take precedence over the NetSuite-derived mapping for the lines they cover.' : ' Budget ownership derived from the NetSuite budget lines and the in-scope IT postings.' })) : null,
     source ? el('p', { class: 'caption budget-source', id: 'budget-drill-source', text: source }) : null,
     attribution?.text ? el('p', { class: 'caption budget-source', id: 'budget-drill-attribution', text: attribution.text }) : null,
     over ? el('p', { class: 'caption', id: 'budget-drill-over' }, overBudgetChip(), el('span', { text: ` Total Forecast ${budText(x.totalForecast)} exceeds the ${annual ? 'full-year ' : ''}approved budget ${budText(x.budget)} by ${fmt(-valueOf(x.available))}.` })) : null));
@@ -882,9 +893,10 @@ function drawBudget(body) {
     el('div', { class: 'report-controls' },
       el('button', { type: 'button', class: 'btn ghost small', id: 'budget-gl-lines', text: 'Posted GL lines on this account →', onclick: () => ctx.openReport({ title: `Actuals · ${account.label}`, rows: src.actualRows, path: ['vendor', 'product', 'transaction'], start: [glAccountCrumb(src, account)], measure: 'Actual expenditure (posted GL)', scope: basisText, compare: null, formula: 'Σ CAD equivalent (ledger sign) of posted GL lines on the natural account.' }) }),
       el('button', { type: 'button', class: 'btn ghost small', text: 'Open purchase orders →', onclick: () => ctx.openReport({ kind: 'payments', title: 'Hard Commitments', focus: 'commitments' }) }))));
-    const own = attribution?.owners ? ['Entity by dimension'] : [];
+    const own = [...(attribution?.owners ? ['Entity by dimension'] : []), ...(lines.some(r => r.ownership) ? ['Budget ownership'] : [])];
+    const ownCell = (h, r) => (h === 'Budget ownership' ? ownershipText(r) : ownerText(r));
     const headers = ['Line id', 'NetSuite budget', 'Version', 'Period', 'Entity', 'Currency', ...segs.map(k => SEGMENT_NAMES[k]), ...own, 'Amount', 'CAD'];
-    const rowsAll = lines.map(r => [r.lineId ?? '—', r.budgetName ?? r.budgetId ?? '—', r.version ?? '—', `${formatDate(r.from)} – ${formatDate(r.to)}`, r.subsidiary ?? '—', r.currency ?? '—', ...segs.map(k => r.segments?.[k] ?? '—'), ...own.map(() => ownerText(r)),
+    const rowsAll = lines.map(r => [r.lineId ?? '—', r.budgetName ?? r.budgetId ?? '—', r.version ?? '—', `${formatDate(r.from)} – ${formatDate(r.to)}`, r.subsidiary ?? '—', r.currency ?? '—', ...segs.map(k => r.segments?.[k] ?? '—'), ...own.map(h => ownCell(h, r)),
       { text: money(r.amount, r.currency ?? 'CAD'), value: r.amount }, { text: fmt(r.cad), value: r.cad, cls: r.cad < 0 ? 'negative' : '' }]);
     R.exportTables.push({ name: 'Budget lines', primary: true, headers, rows: rowsAll });
     const pages = Math.max(1, Math.ceil(rowsAll.length / PAGE));
@@ -908,7 +920,8 @@ function drawBudget(body) {
   body.append(section('How the budget is read', list([
     'Source: GET /api/v1/budget (the NetSuite budget records) and /api/v1/budget/lines?budgetId= through this server, read-only (scope budget:read). Only a complete read whose lines reconcile to the record’s line count and total is used.',
     'Lines are matched to the scope by natural account internal id (or number), period, entity, currency and budget version. Several versions are never combined.',
-    `Budget-to-entity mapping, verified from the data: ${source ?? (isNA(x.budget) ? x.budget.reason : 'no budget line names an entity.')} With All subsidiaries the budget is counted once, at the entity that holds it. With one entity filtered, a budget line held at another entity is that entity’s when its NetSuite dimensions (department, cost centre, location, project) are verified as its own: every IT posting and open PO line of the fiscal year with those values is at that entity, and no other budget line could be its (the whole budget also applies when the entity carries every in-scope IT posting and open PO and the holder none). A line is never split or allocated.${attribution?.text ? ' ' + attribution.text : ''}`,
+    `Budget-to-entity mapping, verified from the data: ${source ?? (isNA(x.budget) ? x.budget.reason : 'no budget line names an entity.')} With All subsidiaries the budget is counted once, at the entity that holds it. With one entity filtered, a budget line held at another entity is that entity’s when its NetSuite dimensions (department, cost centre, location, project) are verified as its own: every IT posting and open PO line of the fiscal year with those values is at that entity, and no other budget line could be its (the whole budget also applies when the entity carries every in-scope IT posting and open PO and the holder none). A line is never split or allocated by the dashboard.${attribution?.text ? ' ' + attribution.text : ''}`,
+    `Finance-confirmed mappings (Administration → Financial Configuration): ${finance ? 'applied here. ' : ''}an approved mapping states the share or amount of the budget held at one entity, by fiscal year and natural account, that belongs to another entity; it is applied only once approved by a Finance approver other than its author, takes precedence over the NetSuite-derived mapping for the lines it covers, and each line is carried by the approved factor so the allocations and the amount retained at the holder add up to the consolidated NetSuite budget. Allocations that exceed the budget or match no budget line are not applied.`,
     src.payments?.commitments?.fyRestricted
       ? `Hard Commitments are the open purchase orders dated in ${fyLabel(v.fy)}.${outside ? ' ' + outside + '.' : ' Every open PO in scope is dated in it.'}`
       : `Hard Commitments are every approved, open purchase order in scope (the commitments policy in force).${outside ? ' ' + outside + '.' : ` Every open PO in scope is dated in ${fyLabel(v.fy)}.`}`,
