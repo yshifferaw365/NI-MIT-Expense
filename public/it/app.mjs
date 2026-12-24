@@ -1013,9 +1013,14 @@ function fullYearView(filters = state.filters) {
  */
 function consolidatedOf(full) {
   if (!state.filters.subsidiary || !['not-applicable', 'finance-blocked'].includes(full?.budget?.entity?.state)) return null;
-  const all = fullYearView({ ...state.filters, subsidiary: '' });
+  const filters = { ...state.filters, subsidiary: '' };
+  const all = fullYearView(filters);
   const pos = all.payments.position;
-  return typeof pos.budget === 'number' ? { budget: pos.budget, available: pos.available, availablePct: pos.availablePct, totalForecast: pos.totalForecast, label: all.budget?.entity?.label ?? null, entities: all.budget?.entity?.entities ?? null } : null;
+  // view, payments and filters: the consolidated scope itself, for the HQ / Consolidated columns of the Natural Account
+  // Financial Summary and the Budget Report (views.mjs), on the same fiscal year, natural accounts and filters.
+  return typeof pos.budget === 'number' ? { budget: pos.budget, available: pos.available, availablePct: pos.availablePct, remaining: pos.remaining, totalForecast: pos.totalForecast,
+    label: all.budget?.entity?.label ?? null, entities: all.budget?.entity?.entities ?? null, holders: all.budget?.entity?.holders ?? null,
+    entity: state.filters.subsidiary, view: all, payments: all.payments, filters } : null;
 }
 /**
  * The budget basis of the view. The period's own budget when NetSuite states one for it exactly (the full fiscal year, or

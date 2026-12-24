@@ -282,6 +282,13 @@ main{padding:6px 20px 32px;outline:none}
 .kpi-status{display:flex;flex-wrap:wrap;align-items:center;gap:3px 6px;font-size:11px;color:var(--muted);line-height:1.35}
 .kpi-status .chip{font-size:10.5px;padding:0 7px;background:#fff}
 .kpi-source{font-size:11.5px;color:var(--muted);margin-top:2px;overflow-wrap:anywhere}.kpi-source .chip{font-size:10.5px;padding:0 7px}
+/* HQ / Consolidated figure on an entity filter: a dashed accent and the label say it is the consolidated balance, not the entity's. */
+.kpi.is-consolidated{border-top-style:dashed}
+.kpi.is-consolidated .kpi-secondary{font-weight:600;color:#3d4b57}
+.cons-cell .cons-tag,.cons-tag{display:inline-block;margin-left:4px;padding:0 5px;border-radius:999px;font-size:10px;font-weight:700;letter-spacing:.02em;color:var(--info);background:#eff6ff;border:1px solid #c5dcf7;vertical-align:1px;white-space:nowrap}
+td.cons-cell:not(:first-child){box-shadow:inset 0 0 0 999px rgba(37,125,224,.07)}
+.strip-item.cons-cell{background-color:rgba(37,125,224,.06)}
+.cons-note{margin:0 0 8px;padding:8px 10px;border-left:3px solid var(--info);background:#f5f9ff;font-size:12.5px;color:var(--ink);line-height:1.5}
 .kpi-status-text{display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}
 .kpi-foot{margin-top:auto;display:flex;justify-content:space-between;align-items:center;gap:2px 8px;flex-wrap:wrap;border-top:1px solid color-mix(in srgb,var(--kpi-accent,#ccc) 18%,#fff);padding-top:7px}
 .kpi-foot>*{white-space:nowrap}
