@@ -123,17 +123,25 @@ export function pendingInvoices(notPostedRows, { headers = new Map(), today, ven
  * CAD uses the PO's own line CAD equivalents (Σ CAD ÷ Σ base amount of the in-scope lines).
  * Hard commitments and the total forecast both use the upper bound (the most that can still be billed); the lower bound
  * is reported beside it, so Actuals + Hard Commitments = Total Forecast holds at either bound.
- * fy: the selected fiscal year. A commitment belongs to the fiscal year its purchase order is dated in (NetSuite's
- * transaction date): open POs dated before the fiscal year (carried forward) or after it are validated out of that
- * year's commitments, with the same amounts and bounds, and listed separately (outsideFy) so nothing is dropped
- * silently. Without fy (tests of the bounding rules) every open PO counts, as before.
+ * fy: the selected fiscal year. Open POs dated before it (carried forward) or after it, by NetSuite's transaction date,
+ * are identified (outsideFy) with their amounts and bounds. restrictToFy (COMMITMENTS_FY_RESTRICTION) decides whether
+ * they count: under the policy in force they do (every open PO, as before); under the proposed restriction, pending
+ * Finance confirmation, they are validated out of the year's commitments and listed separately, never dropped silently.
  */
+/**
+ * Commitments policy. false (the policy in force): every approved, open IT purchase order counts in Hard Commitments
+ * and Total Forecast, whatever fiscal year it is dated in; those dated outside the selected fiscal year are only
+ * identified for review. true (proposed; only once Finance confirms it): they are excluded from that year's figures.
+ */
+export const COMMITMENTS_FY_RESTRICTION = false;
+const commitmentsPolicyText = (restricted = COMMITMENTS_FY_RESTRICTION) => (restricted ? ' dated within the selected fiscal year (open POs dated outside it are listed separately and not counted)' : '');
+const commitmentsPolicyNote = (restricted = COMMITMENTS_FY_RESTRICTION) => (restricted ? '' : ' Every open PO counts, whatever fiscal year it is dated in (the commitments policy in force); those dated outside the selected fiscal year are identified for review, as limiting commitments to the PO’s fiscal year awaits Finance confirmation.');
 export function commitmentWindow(fy, startMonth = FISCAL.startMonth) {
   return fy === null || fy === undefined ? null : { fy, ...fiscalRange(fy, startMonth), label: fyLabel(fy, startMonth) };
 }
 const outsideOf = (g, window) => (!window ? null : !g.tranDate ? 'undated' : g.tranDate < window.from ? 'before' : g.tranDate > window.to ? 'after' : null);
 /** Totals of the open POs validated out of the fiscal year (carried forward, dated after it, or undated). */
-function outsideSummary(list, window) {
+function outsideSummary(list, window, restricted) {
   const part = key => {
     const groups = list.filter(g => g.outsideFy === key);
     const resolved = groups.filter(g => g.low !== null);
@@ -141,9 +149,9 @@ function outsideSummary(list, window) {
       low: resolved.length ? round2(sum(resolved, g => g.low)) : null, high: resolved.length ? round2(sum(resolved, g => g.high)) : null,
       oldest: groups.length ? groups.map(g => g.tranDate).filter(Boolean).sort()[0] ?? null : null };
   };
-  return { window, count: list.length, before: part('before'), after: part('after'), undated: part('undated') };
+  return { window, restricted: Boolean(restricted), count: list.length, before: part('before'), after: part('after'), undated: part('undated') };
 }
-export function poCommitments(poRows, { documents = new Map(), filters = {}, vendors = new Map(), mapping = IT_MAPPING, fy = null } = {}) {
+export function poCommitments(poRows, { documents = new Map(), filters = {}, vendors = new Map(), mapping = IT_MAPPING, fy = null, restrictToFy = COMMITMENTS_FY_RESTRICTION } = {}) {
   const window = commitmentWindow(fy);
   const scoped = applyFilters(poRows, filters, vendors, mapping).filter(r => r.recordType === 'purchaseorder' && itAccount(r, mapping));
   const groups = new Map();
@@ -206,12 +214,16 @@ export function poCommitments(poRows, { documents = new Map(), filters = {}, ven
     if (g.closedLines) g.note += ` ${g.closedLines} closed in-scope line${g.closedLines === 1 ? '' : 's'} excluded.`;
     outstanding.push(g);
   }
-  // Fiscal-year validation: an open PO dated outside the selected fiscal year is not that year's commitment.
+  // Open POs dated outside the selected fiscal year: identified for review; removed from the year's commitments only
+  // under the proposed fiscal-year restriction (restrictToFy), which awaits Finance confirmation.
   const outside = [];
   for (const list of [outstanding, pendingApproval]) {
     for (let i = list.length - 1; i >= 0; i -= 1) {
       const why = outsideOf(list[i], window);
-      if (why) { list[i].outsideFy = why; if (list === outstanding) outside.push(list[i]); list.splice(i, 1); }
+      if (!why) continue;
+      list[i].outsideFy = why;
+      if (list === outstanding) outside.push(list[i]);
+      if (restrictToFy) list.splice(i, 1);
     }
   }
   const resolved = outstanding.filter(g => g.low !== null);
@@ -222,7 +234,7 @@ export function poCommitments(poRows, { documents = new Map(), filters = {}, ven
   const none = outstanding.length > 0 && !resolved.length;
   return {
     outstanding: outstanding.sort(cmpDate), pendingApproval: pendingApproval.sort(cmpDate), settled: settled.sort(cmpDate),
-    window, outsideFy: outsideSummary(outside.sort(cmpDate), window),
+    window, fyRestricted: Boolean(window && restrictToFy), outsideFy: outsideSummary(outside.sort(cmpDate), window, Boolean(window && restrictToFy)),
     total: outstanding.length, resolvedCount: resolved.length,
     exact: none ? null : round2(sum(exactList, g => g.low)), low: none ? null : round2(sum(resolved, g => g.low)), high: none ? null : round2(sum(resolved, g => g.high)),
     exactCount: exactList.length, boundedCount: bounded.length, unresolved: unresolved.length,
@@ -462,8 +474,9 @@ export function commitmentKpiText(c) {
   return parts.join(' · ');
 }
 /**
- * The open POs validated out of the selected fiscal year, as one line: how many, dated when, and up to how much is
- * still unbilled on them. Null when every open PO is dated inside the fiscal year (or no fiscal year was given).
+ * The open POs dated outside the selected fiscal year, as one line: how many, dated when, up to how much is still
+ * unbilled on them, and whether they count (policy in force) or not (proposed restriction). Null when every open PO is
+ * dated inside the fiscal year (or no fiscal year was given).
  */
 export function outsideFyText(c, { long = false } = {}) {
   const o = c?.outsideFy;
@@ -474,7 +487,9 @@ export function outsideFyText(c, { long = false } = {}) {
     o.after.count ? `${o.after.count} dated after ${formatDate(o.window.to)} (${amount(o.after)})` : null,
     o.undated.count ? `${o.undated.count} without a transaction date (${amount(o.undated)})` : null
   ].filter(Boolean);
-  return `${parts.join('; ')}: validated out of ${o.window.label}, not in its Hard Commitments or Total Forecast${long ? ' (listed in the commitments report)' : ''}`;
+  return o.restricted
+    ? `${parts.join('; ')}: validated out of ${o.window.label}, not in its Hard Commitments or Total Forecast${long ? ' (listed in the commitments report)' : ''}`
+    : `${parts.join('; ')}: counted in Hard Commitments and Total Forecast under the current commitments policy; limiting them to POs dated in ${o.window.label} is proposed, pending Finance confirmation${long ? ' (listed in the commitments report)' : ''}`;
 }
 /**
  * Brings the payment position into the existing view: the Overview commitments KPI uses the unbilled-PO model,
@@ -487,7 +502,7 @@ export function applyPayments(view, payments) {
     ...k, label: 'Outstanding PO Commitments', value: commitmentValue(c, payments.commitmentStatus), status: payments.commitmentStatus,
     secondary: c.range ? { label: 'Lower bound', value: c.low } : null,
     note: commitmentKpiText(c), partial: payments.commitmentStatus.state === 'partial',
-    formula: 'Σ unbilled amount (NetSuite amountunbilled) of approved, open IT purchase orders dated within the selected fiscal year (open POs dated outside it are listed separately and not counted), IT share in CAD at the PO’s own CAD rate. Billed amounts are posted actuals, so nothing is counted twice. Where the IT share can only be bounded (a PO mixing IT and other lines that is partly billed, or a PO whose document the middleware would not return), the upper bound is shown, the same figure Total Forecast adds to actuals, and the lower bound beneath it.'
+    formula: `Σ unbilled amount (NetSuite amountunbilled) of approved, open IT purchase orders${commitmentsPolicyText()}, IT share in CAD at the PO’s own CAD rate. Billed amounts are posted actuals, so nothing is counted twice. Where the IT share can only be bounded (a PO mixing IT and other lines that is partly billed, or a PO whose document the middleware would not return), the upper bound is shown, the same figure Total Forecast adds to actuals, and the lower bound beneath it.${commitmentsPolicyNote()}`
   });
   const alerts = view.alerts.filter(a => a.rule !== 'partialPo');
   const keysOf = list => list.flatMap(i => i.rows.map(r => r.lineKey));
@@ -552,7 +567,7 @@ export function paymentKpis(p) {
       formula: 'Σ IT amount × (amount paid by not-yet-posted payments ÷ bill total), capped at the unpaid balance. A subset of unpaid posted invoices, never an additional deduction.' },
     { id: 'commitments', label: 'Outstanding PO Commitments', icon: 'commit', value: commitmentValue(c, cs), status: cs, partial: cs.state === 'partial',
       secondary: c.range ? { label: 'Lower bound', value: c.low } : null, note: commitmentKpiText(c),
-      formula: 'Σ unbilled amount (NetSuite amountunbilled) of approved, open IT purchase orders dated within the selected fiscal year (open POs dated outside it are listed separately and not counted), IT share in CAD at the PO’s own CAD rate. Billed amounts are posted actuals, so nothing is counted twice. Where the IT share can only be bounded (a PO mixing IT and other lines that is partly billed, or a PO whose document the middleware would not return), the upper bound is shown, the same figure Total Forecast adds to actuals, and the lower bound beneath it.' },
+      formula: `Σ unbilled amount (NetSuite amountunbilled) of approved, open IT purchase orders${commitmentsPolicyText()}, IT share in CAD at the PO’s own CAD rate. Billed amounts are posted actuals, so nothing is counted twice. Where the IT share can only be bounded (a PO mixing IT and other lines that is partly billed, or a PO whose document the middleware would not return), the upper bound is shown, the same figure Total Forecast adds to actuals, and the lower bound beneath it.${commitmentsPolicyNote()}` },
     { id: 'totalForecast', label: 'Total Forecast', icon: 'trend', value: isNA(pos.totalForecast) && cs.state === 'loading' ? loadingValue('Hard commitments are loading.') : pos.totalForecast,
       status: isNA(pos.totalForecast) ? (cs.state === 'loading' || cs.state === 'error' ? cs : dataStatus('unavailable', pos.totalForecast.reason))
         : (p.ledger.state === 'complete' || p.ledger.state === 'zero') && (cs.state === 'complete' || cs.state === 'zero') ? dataStatus('complete', c.range ? 'Actuals + hard commitments at their upper bound (lower bound beneath).' : 'Actuals + hard commitments.')

@@ -779,8 +779,8 @@ function offsetText(a) {
 }
 
 // ---------- NetSuite budget lines (kind 'budget') ----------
-const BUDGET_SEGMENT_KEYS = ['project', 'restriction', 'region', 'costCentre', 'expenseCategory', 'fundCode', 'areaOfWork', 'activityCode', 'budgetLine'];
-const SEGMENT_NAMES = { project: 'Project', restriction: 'Restriction', region: 'Region', costCentre: 'Cost centre', expenseCategory: 'Expense category', fundCode: 'Fund code', areaOfWork: 'Area of work', activityCode: 'Activity code', budgetLine: 'Budget line' };
+const BUDGET_SEGMENT_KEYS = ['department', 'location', 'project', 'restriction', 'region', 'costCentre', 'expenseCategory', 'fundCode', 'areaOfWork', 'activityCode', 'budgetLine'];
+const SEGMENT_NAMES = { department: 'Department', location: 'Location', project: 'Project', restriction: 'Restriction', region: 'Region', costCentre: 'Cost centre', expenseCategory: 'Expense category', fundCode: 'Fund code', areaOfWork: 'Area of work', activityCode: 'Activity code', budgetLine: 'Budget line' };
 const valueOf = x => (typeof x === 'number' ? x : null);
 const budText = x => (typeof x === 'number' ? fmt(x) : x?.loading ? 'Loading…' : NA_LABEL);
 const pctText = x => (typeof x === 'number' ? pct(x, 1) : x?.loading ? 'Loading…' : NA_LABEL);
@@ -828,6 +828,15 @@ function drawBudget(body) {
   const cm = commitShown(x);
   const result = annual ? a?.result : v.budget;
   const source = result?.entity?.label ?? null;
+  // How each budget line attributes to an entity by its NetSuite dimensions (budget.mjs budgetAttribution).
+  const attribution = result?.entity?.attribution ?? null;
+  const ownerText = r => {
+    const o = attribution?.owners?.get(r);
+    if (!o) return '—';
+    const by = o.via.map(x => `${x.dim === 'costCentre' ? 'cost centre' : x.dim} “${x.value}”`).join(', ');
+    return o.status === 'owner' ? `${o.owner} (${by})` : o.status === 'shared' ? `Shared: ${[...o.entities].slice(0, 3).join(', ')}${o.entities.size > 3 ? ` +${o.entities.size - 3}` : ''} (${by})`
+      : o.status === 'unposted' ? `Not attributable: no IT postings (${by})` : 'Not attributable: no department, cost centre, location or project';
+  };
   const outside = outsideFyText(src.payments?.commitments, { long: true });
   const over = valueOf(x.available) !== null && valueOf(x.available) < 0;
   body.append(el('header', { class: 'report-head' },
@@ -836,6 +845,7 @@ function drawBudget(body) {
     el('p', { class: 'report-scope', text: basisText + (activeFilters().length ? ' · ' + activeFilters().join(' · ') : '') }),
     el('p', {}, chip(STATES[st].tone, STATES[st].label), el('span', { class: 'muted', text: ` ${isNA(x.budget) ? x.budget.reason : st === 'complete' ? 'Budget, actuals and commitments read completely; the figures below reconcile with their source.' : st === 'partial' ? (x.commitmentStatus?.text ?? ledger?.text ?? '') : ''}` })),
     source ? el('p', { class: 'caption budget-source', id: 'budget-drill-source', text: source }) : null,
+    attribution?.text ? el('p', { class: 'caption budget-source', id: 'budget-drill-attribution', text: attribution.text }) : null,
     over ? el('p', { class: 'caption', id: 'budget-drill-over' }, overBudgetChip(), el('span', { text: ` Total Forecast ${budText(x.totalForecast)} exceeds the ${annual ? 'full-year ' : ''}approved budget ${budText(x.budget)} by ${fmt(-valueOf(x.available))}.` })) : null));
   body.append(strip([
     [annual ? 'Budget (full year)' : 'Budget', budText(x.budget), isNA(x.budget) ? (x.budget.loading ? 'budget lines loading' : 'no budget lines read') : `${num(x.budgetLines.length)} budget line${x.budgetLines.length === 1 ? '' : 's'}`],
@@ -872,15 +882,16 @@ function drawBudget(body) {
     el('div', { class: 'report-controls' },
       el('button', { type: 'button', class: 'btn ghost small', id: 'budget-gl-lines', text: 'Posted GL lines on this account →', onclick: () => ctx.openReport({ title: `Actuals · ${account.label}`, rows: src.actualRows, path: ['vendor', 'product', 'transaction'], start: [glAccountCrumb(src, account)], measure: 'Actual expenditure (posted GL)', scope: basisText, compare: null, formula: 'Σ CAD equivalent (ledger sign) of posted GL lines on the natural account.' }) }),
       el('button', { type: 'button', class: 'btn ghost small', text: 'Open purchase orders →', onclick: () => ctx.openReport({ kind: 'payments', title: 'Hard Commitments', focus: 'commitments' }) }))));
-    const headers = ['Line id', 'NetSuite budget', 'Version', 'Period', 'Entity', 'Currency', ...segs.map(k => SEGMENT_NAMES[k]), 'Amount', 'CAD'];
-    const rowsAll = lines.map(r => [r.lineId ?? '—', r.budgetName ?? r.budgetId ?? '—', r.version ?? '—', `${formatDate(r.from)} – ${formatDate(r.to)}`, r.subsidiary ?? '—', r.currency ?? '—', ...segs.map(k => r.segments?.[k] ?? '—'),
+    const own = attribution?.owners ? ['Entity by dimension'] : [];
+    const headers = ['Line id', 'NetSuite budget', 'Version', 'Period', 'Entity', 'Currency', ...segs.map(k => SEGMENT_NAMES[k]), ...own, 'Amount', 'CAD'];
+    const rowsAll = lines.map(r => [r.lineId ?? '—', r.budgetName ?? r.budgetId ?? '—', r.version ?? '—', `${formatDate(r.from)} – ${formatDate(r.to)}`, r.subsidiary ?? '—', r.currency ?? '—', ...segs.map(k => r.segments?.[k] ?? '—'), ...own.map(() => ownerText(r)),
       { text: money(r.amount, r.currency ?? 'CAD'), value: r.amount }, { text: fmt(r.cad), value: r.cad, cls: r.cad < 0 ? 'negative' : '' }]);
     R.exportTables.push({ name: 'Budget lines', primary: true, headers, rows: rowsAll });
     const pages = Math.max(1, Math.ceil(rowsAll.length / PAGE));
     R.page = Math.min(R.page, pages - 1);
     const shown = rowsAll.slice(R.page * PAGE, (R.page + 1) * PAGE);
     body.append(section(`NetSuite budget lines (${num(lines.length)})`,
-      lines.length ? dataTable({ headers, numeric: [headers.length - 2, headers.length - 1], rows: [...shown, ['Total', '', '', '', '', '', ...segs.map(() => ''), '', { text: fmt(lineSum), value: lineSum }]] }) : el('p', { class: 'empty', text: 'No approved budget line on this natural account for the fiscal year (budget 0).' }),
+      lines.length ? dataTable({ headers, numeric: [headers.length - 2, headers.length - 1], rows: [...shown, ['Total', '', '', '', '', '', ...segs.map(() => ''), ...own.map(() => ''), '', { text: fmt(lineSum), value: lineSum }]] }) : el('p', { class: 'empty', text: 'No approved budget line on this natural account for the fiscal year (budget 0).' }),
       rowsAll.length > PAGE ? el('div', { class: 'pager' }, el('span', { text: `${num(R.page * PAGE + 1)}–${num(Math.min(rowsAll.length, (R.page + 1) * PAGE))} of ${num(rowsAll.length)}, largest first` }),
         el('button', { type: 'button', class: 'btn ghost small', text: '‹ Previous', disabled: R.page === 0, onclick: () => { R.page -= 1; draw(); } }),
         el('button', { type: 'button', class: 'btn ghost small', text: 'Next ›', disabled: R.page >= pages - 1, onclick: () => { R.page += 1; draw(); } })) : null,
@@ -897,8 +908,10 @@ function drawBudget(body) {
   body.append(section('How the budget is read', list([
     'Source: GET /api/v1/budget (the NetSuite budget records) and /api/v1/budget/lines?budgetId= through this server, read-only (scope budget:read). Only a complete read whose lines reconcile to the record’s line count and total is used.',
     'Lines are matched to the scope by natural account internal id (or number), period, entity, currency and budget version. Several versions are never combined.',
-    `Budget-to-entity mapping, verified from the data: ${source ?? (isNA(x.budget) ? x.budget.reason : 'no budget line names an entity.')} With All subsidiaries the budget is counted once, at the entity that holds it; it is applied to one entity only when that entity carries every in-scope IT posting and open PO of the fiscal year, and it is never split or allocated.`,
-    `Hard Commitments are the open purchase orders dated in ${fyLabel(v.fy)}.${outside ? ' ' + outside + '.' : ' Every open PO in scope is dated in it.'}`,
+    `Budget-to-entity mapping, verified from the data: ${source ?? (isNA(x.budget) ? x.budget.reason : 'no budget line names an entity.')} With All subsidiaries the budget is counted once, at the entity that holds it. With one entity filtered, a budget line held at another entity is that entity’s when its NetSuite dimensions (department, cost centre, location, project) are verified as its own: every IT posting and open PO line of the fiscal year with those values is at that entity, and no other budget line could be its (the whole budget also applies when the entity carries every in-scope IT posting and open PO and the holder none). A line is never split or allocated.${attribution?.text ? ' ' + attribution.text : ''}`,
+    src.payments?.commitments?.fyRestricted
+      ? `Hard Commitments are the open purchase orders dated in ${fyLabel(v.fy)}.${outside ? ' ' + outside + '.' : ' Every open PO in scope is dated in it.'}`
+      : `Hard Commitments are every approved, open purchase order in scope (the commitments policy in force).${outside ? ' ' + outside + '.' : ` Every open PO in scope is dated in ${fyLabel(v.fy)}.`}`,
     annual ? 'The budget is the full-year amount NetSuite holds per natural account; it is never phased, pro-rated or converted. Actuals are the posted GL lines of the fiscal year to date.' : 'The period has its own budget lines in NetSuite.',
     'A figure that cannot be stated is N/A with its reason, never zero.'
   ])));
@@ -1131,14 +1144,15 @@ function commitmentsSection(c, limit = null) {
   const rows = commitmentRows(list);
   R.exportTables.push({ name: 'PO commitments', primary: !limit, headers: COMMIT_HEADERS, rows });
   const shown = limit ? rows.slice(0, limit) : rows;
-  // Open POs dated outside the selected fiscal year: validated out of its commitments, listed here so none is hidden.
+  // Open POs dated outside the selected fiscal year: counted under the policy in force (identified here for review), or
+  // validated out of its commitments under the proposed restriction; listed here either way so none is hidden.
   const out = c.outsideFy;
   const outsideRows = out?.count ? commitmentRows([...out.before.groups, ...out.after.groups, ...out.undated.groups]) : [];
   if (outsideRows.length) R.exportTables.push({ name: 'Open POs outside the FY', headers: COMMIT_HEADERS, rows: outsideRows });
   const outsideNode = outsideRows.length ? el('details', { class: 'outside-fy', id: 'po-outside-fy' },
     el('summary', { text: `${outsideFyText(c)} — show ${num(outsideRows.length)} PO${outsideRows.length === 1 ? '' : 's'}` }),
     dataTable({ headers: COMMIT_HEADERS, numeric: [6, 7, 8, 9], rows: outsideRows, onRow: cells => openTransactionIn({ transactionId: cells.tx.id, tranId: cells.tx.tranId, recordType: 'purchaseorder' }) })) : null;
-  return section(`Outstanding PO commitments (${num(rows.length)} open POs${c.window ? ` dated in ${c.window.label}` : ''})`, outsideNode,
+  return section(`Outstanding PO commitments (${num(rows.length)} open POs${c.window && c.fyRestricted ? ` dated in ${c.window.label}` : ''})`, outsideNode,
     rows.length ? dataTable({ headers: COMMIT_HEADERS, numeric: [6, 7, 8, 9], rows: shown, onRow: cells => openTransactionIn({ transactionId: cells.tx.id, tranId: cells.tx.tranId, recordType: 'purchaseorder' }) }) : el('p', { class: 'empty', text: 'No approved, open IT purchase orders in scope.' }),
     limit && rows.length > limit ? el('button', { type: 'button', class: 'link-btn', text: `All ${rows.length} open POs →`, onclick: () => push({ pay: 'commitments', key: 'outstanding', label: 'Outstanding PO commitments' }) }) : null,
     el('p', { class: 'caption', text: 'Outstanding = the PO’s unbilled amount (NetSuite amountunbilled, base currency) for its in-scope IT lines, in CAD at the PO’s own CAD rate. Exact when every open PO line is in scope or nothing is billed yet; otherwise bounded, because billed and received quantities per line are not exposed. Receipts do not post for these POs, so partial receipts change nothing until billed.' }));

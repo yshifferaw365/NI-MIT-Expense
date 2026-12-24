@@ -233,6 +233,7 @@ export function toDashboardRow(line) {
     project: segment(line.project),
     region: segment(line.region),
     location: segment(line.location),
+    department: segment(line.department), // NetSuite department, where the middleware returns it (budget ownership by dimension)
     lastModifiedDate: typeof line.lastModifiedDate === 'string' ? line.lastModifiedDate : null,
     // Ledger integrity, computed here so raw debit/credit/glAmount never leave the server:
     // a posting line's amount equals its GL amount and its debit minus credit.

@@ -398,6 +398,7 @@ export function budgetHeld(result) {
   if (!m) return null;
   if (m.state === 'held' || m.state === 'own') return `budget held at “${m.holder}”`;
   if (m.state === 'applied') return `budget held at “${m.holder}”, applied to “${m.entity}”`;
+  if (m.state === 'attributed') return `budget held at ${m.holders.map(h => `“${h}”`).join(', ')}; ${m.attribution?.parts?.mine?.lines ?? ''} line${m.attribution?.parts?.mine?.lines === 1 ? '' : 's'} attributed to “${m.entity}” by NetSuite dimensions`;
   if (m.state === 'separate') return `budget held at ${m.holders.length} entities`;
   return null;
 }
@@ -416,7 +417,9 @@ export function cardBasis(v, id) {
   switch (id) {
     case 'budget': return annual || full ? { tag: 'Full-year budget', text: `${yearSpan(v)} · annual, not phased` } : { tag: `${v.range.label} budget`, text: spanOf(v) };
     case 'actual': return { tag, text: spanOf(v) + (full && v.range.partial ? ' (to date)' : '') };
-    case 'commitments': return { tag: 'Open POs', text: `dated in ${fyLabel(v.fy)} · unbilled at ${formatDate(v.today)}`, title: 'Approved, open purchase orders dated in the selected fiscal year; open POs dated outside it are listed separately and not counted.' };
+    case 'commitments': return v.payments?.commitments?.fyRestricted
+      ? { tag: 'Open POs', text: `dated in ${fyLabel(v.fy)} · unbilled at ${formatDate(v.today)}`, title: 'Approved, open purchase orders dated in the selected fiscal year; open POs dated outside it are listed separately and not counted.' }
+      : { tag: 'Open POs', text: `unbilled at ${formatDate(v.today)}` };
     case 'totalForecast': return { tag, text: 'actuals + open POs' };
     case 'available': return { tag: annual ? 'Annual' : tag, text: annual ? 'full-year budget − Total Forecast' : 'budget − Total Forecast' };
     case 'availablePct': return { tag: annual ? 'Annual' : tag, text: annual ? 'Budget Available ÷ full-year budget' : 'Budget Available ÷ budget' };
@@ -445,7 +448,7 @@ function primaryKpis(ctx) {
   const NOTE = {
     budget: annual ? `Full-year approved budget for the natural accounts in scope, compared with ${v.range.label.toLowerCase()} actuals (not phased)` : 'Approved budget for the natural accounts in scope',
     commitments: (v.payments?.commitments?.range ? 'Unbilled amount of approved, open purchase orders · upper bound (bounded POs), lower bound beneath' : 'Unbilled amount of approved, open purchase orders')
-      + (v.payments?.commitments?.outsideFy?.count ? ` · ${v.payments.commitments.outsideFy.count} open PO${v.payments.commitments.outsideFy.count === 1 ? '' : 's'} dated outside ${v.payments.commitments.outsideFy.window.label} listed separately, not counted` : ''),
+      + (v.payments?.commitments?.outsideFy?.count ? ` · ${v.payments.commitments.outsideFy.count} open PO${v.payments.commitments.outsideFy.count === 1 ? '' : 's'} dated outside ${v.payments.commitments.outsideFy.window.label} ${v.payments.commitments.fyRestricted ? 'listed separately, not counted' : 'included (current policy; fiscal-year restriction pending Finance confirmation)'}` : ''),
     totalForecast: v.payments?.commitments?.range ? 'Total Forecast = Actuals + Hard Commitments (both at the upper bound)' : 'Total Forecast = Actuals + Hard Commitments',
     available: annual ? 'Budget Available = full-year budget − Total Forecast' : 'Budget Available = Budget − Total Forecast',
     availablePct: annual ? 'Budget Available ÷ full-year budget × 100' : 'Budget Available ÷ Budget × 100'
@@ -907,7 +910,7 @@ function otherEntityBudgetForView(ctx) {
   if (!annual) return null;
   // The verified budget-to-entity mapping decides first: a budget confirmed as the entity's own (or applied to it in
   // full), or a mapping still being verified, is not shown as a reference to another entity's budget.
-  if (['own', 'applied', 'verifying'].includes(annual.result?.entity?.state)) return null;
+  if (['own', 'applied', 'attributed', 'verifying'].includes(annual.result?.entity?.state)) return null;
   return otherEntityBudgetReference(ctx.budgetSource?.(), {
     accounts: annual.view.mapping.accounts, range: annual.view.range,
     filters: ctx.state.filters, version: ctx.budgetVersion?.(), root: annual.view.mapping.parent
@@ -939,7 +942,7 @@ export function annualReferencePanel(ctx) {
   const items = [
     { id: 'budget', label: 'Full-year approved budget', value: kp.budget.value, basis: `${yearSpan(v)} · not phased`, open: drill },
     { id: 'actual', label: 'Actuals to date', value: kp.actual.value, basis: `posted ${actualsSpan}`, open: () => ctx.openReport(detailsSpec(ctx, { title: 'Actuals to date (annual basis)', supporting: a.view.actualRows, compare: null, scope: `${fyLabel(v.fy)} · ${actualsSpan} (fiscal year to date)`, path: GROUP_PATH, formula: 'Σ CAD equivalent (ledger sign) of posted GL lines on the natural accounts in scope, dated in the fiscal year to date.' })) },
-    { id: 'commitments', label: 'Hard Commitments', value: kp.commitments.value, basis: `open POs of ${fyLabel(v.fy)} at ${formatDate(v.today)}`, open: () => ctx.openReport(paymentSpec(ctx, 'commitments')) },
+    { id: 'commitments', label: 'Hard Commitments', value: kp.commitments.value, basis: kp.commitments && a.payments?.commitments?.fyRestricted ? `open POs of ${fyLabel(v.fy)} at ${formatDate(v.today)}` : `open POs at ${formatDate(v.today)}`, open: () => ctx.openReport(paymentSpec(ctx, 'commitments')) },
     { id: 'totalForecast', label: 'Total Forecast', value: kp.totalForecast.value, basis: 'actuals to date + open POs', open: drill },
     { id: 'remaining', label: 'Remaining annual budget', value: pos.remaining, basis: 'full-year budget − actuals to date', open: drill },
     { id: 'available', label: 'Budget Available (annual)', value: pos.available, basis: 'full-year budget − Total Forecast', open: drill },
@@ -1438,12 +1441,13 @@ export function renderBudgetReport(root, ctx) {
     ['Approved budget', budgetNames(a.result) ? `${budgetNames(a.result)} (NetSuite budget records)` : isNA(a.budget) ? `${NA_LABEL}: ${a.budget.reason}` : '—'],
     ['Budget basis', 'Full-year approved budget, as NetSuite holds it: one amount per natural account for the fiscal year. Never phased, pro-rated or converted.'],
     ['Actuals', `Posted GL lines dated ${actualsSpan} (fiscal year to date), CAD equivalent, ledger sign.`],
-    ['Hard Commitments', `Unbilled amount of approved, open purchase orders dated in ${fyLabel(v.fy)}, at ${formatDate(v.today)}.${outsideFyText(a.payments.commitments, { long: true }) ? ' ' + outsideFyText(a.payments.commitments, { long: true }) + '.' : ''}`],
+    ['Hard Commitments', `Unbilled amount of approved, open purchase orders${a.payments.commitments?.fyRestricted ? ` dated in ${fyLabel(v.fy)}` : ''}, at ${formatDate(v.today)}.${outsideFyText(a.payments.commitments, { long: true }) ? ' ' + outsideFyText(a.payments.commitments, { long: true }) + '.' : ''}`],
     ['Reporting period', `${v.range.label} · ${spanOf(v)} — ${a.sameWindow ? 'the same actuals as the annual basis.' : `its own actuals are in the “Actuals · ${v.range.label}” column; a ${v.range.label} budget would need phased budget lines (${NA_LABEL}).`}`],
     ['Budget version', versions.length > 1 ? `${versions.length} versions: choose one (never combined)` : versions[0] ?? (b?.state === 'ok' ? 'Not stated on the lines' : '—')],
     ['Budget entity', budgetSourceText(a.result) ?? (a.result?.entity?.holders?.length && ctx.state.filters.subsidiary
       ? `Budget held at ${a.result.entity.holders.map(h => `“${h}”`).join(', ')}; not applied to “${ctx.state.filters.subsidiary}” (reason above). Choose All subsidiaries to compare it on its own scope.`
       : entities.length ? `Budget held at ${entities.join(', ')}` : 'Budget entity: —')],
+    ...(a.result?.entity?.attribution?.text ? [['Budget-line attribution', a.result.entity.attribution.text]] : []),
     ['Currency and actuals', `${currencies.length ? `Budget in ${currencies.join(', ')} · ` : ''}actuals: ${ctx.state.filters.subsidiary ? `entity “${ctx.state.filters.subsidiary}”` : 'every entity in scope'}${ctx.state.filters.currency ? `, ${ctx.state.filters.currency} ledgers` : ''}`],
     ['Scope', `${num(rep.accounts.length)} natural account(s) in ${num(rep.groups.length)} group(s) under “${v.mapping.parent}”, from the NetSuite account hierarchy`],
     ['Source', b?.state === 'ok' ? `GET /api/v1/budget and /api/v1/budget/lines?budgetId= (read-only, budget:read): ${num(b.received)} of ${b.total === null ? '?' : num(b.total)} lines read${b.complete ? '' : ' — incomplete, not used'}; ${num(ck.lines)} on the scope’s natural accounts` : b?.state === 'loading' ? `Reading: ${budgetProgressText(b) ?? 'the budget records'}` : b?.error ?? 'Not read yet']

@@ -10,7 +10,7 @@ import { formatDate, isItActual, isNA, itAccount, itCad, loadingValue, na } from
 import { budgetPosition, commitmentStatus, poCommitments } from './payments.mjs';
 
 /** Labels of the NetSuite segments a budget line may carry (lib/budget-source.mjs BUDGET_SEGMENTS), for the line report. */
-export const SEGMENT_LABELS = Object.freeze({ project: 'Project', restriction: 'Restriction', region: 'Region', costCentre: 'Cost centre', expenseCategory: 'Expense category',
+export const SEGMENT_LABELS = Object.freeze({ department: 'Department', location: 'Location', project: 'Project', restriction: 'Restriction', region: 'Region', costCentre: 'Cost centre', expenseCategory: 'Expense category',
   fundCode: 'Fund code', areaOfWork: 'Area of work', activityCode: 'Activity code', budgetLine: 'Budget line' });
 export const BUDGET_CONFIGURATION = 'Configuration needed (middleware owner): add the read-only budget:read scope to the dashboard’s existing middleware API key, or issue a read-only key with transaction:read and budget:read and store it as the private MIDDLEWARE_API_KEY secret. No write scope is needed. Then confirm the budget-line fields (natural account internal id, period dates or month, subsidiary, currency or CAD amount, budget version) and press Refresh.';
 
@@ -54,10 +54,13 @@ export function budgetSourceProblem(source) {
 //  - All entities: the budget counts once, at the entity that holds it (each line once, by line id); budgets held at
 //    two entities for the same natural account are not added when one of them has no IT postings of its own (it may
 //    consolidate the other), because that could count one budget twice.
-//  - One entity filtered: its own budget lines, if it holds any. A budget held at another single entity applies to it
-//    only when it carries every in-scope IT posting and open PO line of the fiscal year (and the holding entity none):
-//    then the whole budget covers that entity alone and nothing is allocated. Otherwise the budget is N/A for it, with
-//    the entities and shares the data shows; no share of a budget is ever estimated.
+//  - One entity filtered: its own budget lines, if it holds any. Budget lines held at another entity apply to it line
+//    by line where their NetSuite dimensions (department, cost centre, location, project) are verified as its own
+//    (budgetAttribution): each such value's IT postings and open PO lines of the fiscal year are all at that entity, and
+//    no other budget line could be its. The entity need not carry all IT spend; lines attributed to other entities are
+//    theirs. A budget held at one other entity also applies in full when the entity carries every in-scope IT posting
+//    and open PO line of the year and the holding entity none. Otherwise the budget is N/A for it, with the attribution
+//    and the shares the data shows; no share of a line is ever split or estimated.
 const ENTITY_NONE = '(no entity on the line)';
 const share = (part, whole) => (whole ? `${(100 * part / whole).toFixed(1)}%` : '—');
 const quoteList = (list, max = 3) => `${list.slice(0, max).map(x => `“${x}”`).join(', ')}${list.length > max ? ` and ${list.length - max} more` : ''}`;
@@ -72,10 +75,24 @@ const plural = (n, one, many = one + 's') => `${n.toLocaleString('en-CA')} ${n =
  */
 export function budgetEntityEvidence({ rows = [], poRows = [], mapping, window, complete = false } = {}) {
   const posting = new Map(), commitments = new Map();
+  // Where each value of an ownership dimension (department, cost centre, location, project) posts IT spend: value →
+  // Map(entity → lines). Only lines naming an entity count; a value is never inferred from another field.
+  const dims = Object.fromEntries(OWNER_DIMENSIONS.map(d => [d, new Map()]));
+  const noteDims = r => {
+    if (!r.subsidiary) return;
+    for (const d of OWNER_DIMENSIONS) {
+      const v = r[d];
+      if (noValue(v)) continue;
+      const m = dims[d].get(v) ?? new Map();
+      m.set(r.subsidiary, (m.get(r.subsidiary) ?? 0) + 1);
+      dims[d].set(v, m);
+    }
+  };
   let lines = 0, cad = 0;
   const inWindow = r => Boolean(r.tranDate) && r.tranDate >= window.from && r.tranDate <= window.to;
   for (const r of rows) {
     if (!inWindow(r) || !isItActual(r, mapping)) continue;
+    noteDims(r);
     const k = r.subsidiary || ENTITY_NONE, c = Math.abs(itCad(r) ?? 0);
     const e = posting.get(k) ?? { lines: 0, cad: 0 };
     e.lines += 1; e.cad += c; posting.set(k, e);
@@ -83,11 +100,89 @@ export function budgetEntityEvidence({ rows = [], poRows = [], mapping, window, 
   }
   for (const r of poRows) {
     if (r.recordType !== 'purchaseorder' || r.isClosed === true || !inWindow(r) || !itAccount(r, mapping)) continue;
+    noteDims(r);
     const k = r.subsidiary || ENTITY_NONE;
     commitments.set(k, (commitments.get(k) ?? 0) + 1);
   }
   const entities = [...new Set([...posting.keys(), ...commitments.keys()])].sort((a, b) => (posting.get(b)?.cad ?? 0) - (posting.get(a)?.cad ?? 0) || a.localeCompare(b));
-  return { window, complete, posting, commitments, lines, cad: Math.round(cad * 100) / 100, poLines: [...commitments.values()].reduce((t, n) => t + n, 0), entities };
+  return { window, complete, posting, commitments, dims, lines, cad: Math.round(cad * 100) / 100, poLines: [...commitments.values()].reduce((t, n) => t + n, 0), entities };
+}
+
+// ---------- budget-line attribution by NetSuite dimensions ----------
+// A budget line held at a consolidating entity can still belong to one entity: NetSuite budget lines carry dimensions
+// (department, cost centre, location, project) that the GL and PO lines carry too, with the entity they post at. A line
+// is attributed to an entity when at least one of its dimension values has IT postings in the window at that entity
+// only, and every other dimension value of the line that has postings includes that entity. Restriction and region are
+// not entity dimensions and are not used. Nothing is split, shared out or estimated: a line whose values post at several
+// entities, carries no such dimension, or whose values have no IT postings stays unattributed, and is named.
+/** The dimensions that can attribute a budget line to an entity, in order: organisational units first, the project last. */
+export const OWNER_DIMENSIONS = Object.freeze(['department', 'costCentre', 'location', 'project']);
+const DIM_LABEL = { department: 'department', costCentre: 'cost centre', location: 'location', project: 'project' };
+/** NetSuite's empty segment values (“----”, “- None -”, “- No Location -”) are no value. */
+function noValue(v) { return v === null || v === undefined || !String(v).trim() || /^-+$|^-\s*(none|no\s+[a-z ]+)\s*-$/i.test(String(v).trim()); }
+
+/**
+ * Which entity one budget line belongs to, from its dimensions verified against the evidence (budgetEntityEvidence).
+ * Returns { status: owner | shared | unposted | none, owner, entities: Set | null, via: [{ dim, value, lines }] }.
+ * owner: one entity; shared: the line's values post at several entities (entities: those it could belong to);
+ * unposted: its values have no IT postings in the window; none: it carries none of the ownership dimensions.
+ */
+export function budgetLineOwner(line, evidence) {
+  const present = OWNER_DIMENSIONS.map(d => ({ dim: d, value: line?.segments?.[d] ?? null })).filter(x => !noValue(x.value));
+  if (!present.length) return { status: 'none', owner: null, entities: null, via: [] };
+  const posted = present.map(x => ({ ...x, at: evidence?.dims?.[x.dim]?.get(x.value) ?? null })).filter(x => x.at?.size);
+  if (!posted.length) return { status: 'unposted', owner: null, entities: null, via: present.map(({ dim, value }) => ({ dim, value, lines: 0 })) };
+  let possible = null;
+  for (const x of posted) { const at = new Set(x.at.keys()); possible = possible ? new Set([...possible].filter(e => at.has(e))) : at; }
+  const alone = posted.filter(x => x.at.size === 1);
+  if (possible.size === 1 && alone.length) {
+    const owner = [...possible][0];
+    return { status: 'owner', owner, entities: possible, via: alone.map(({ dim, value, at }) => ({ dim, value, lines: at.get(owner) })) };
+  }
+  const any = possible.size ? possible : new Set(posted.flatMap(x => [...x.at.keys()]));
+  return { status: 'shared', owner: null, entities: any, conflict: !possible.size, via: posted.map(({ dim, value, at }) => ({ dim, value, lines: [...at.values()].reduce((t, n) => t + n, 0) })) };
+}
+
+/**
+ * The attribution of a set of budget lines (scope accounts, period) for one entity (or none: All subsidiaries).
+ * Returns { owners: Map(line → verdict), mine, others, blocking, final, sharedOthers, amount: { … }, dimsOnLines, text }.
+ * blocking: lines that could be the entity's but cannot be attributed (no dimension, unposted, or shared with it);
+ * final: the blocking lines that no further posting can resolve (no dimension, or already shared with the entity).
+ */
+export function budgetAttribution(lines, entity, evidence) {
+  const owners = new Map(lines.map(r => [r, budgetLineOwner(r, evidence)]));
+  const pick = f => lines.filter(r => f(owners.get(r)));
+  const mine = entity ? pick(o => o.status === 'owner' && o.owner === entity) : [];
+  const others = pick(o => o.status === 'owner' && o.owner !== entity);
+  const none = pick(o => o.status === 'none'), unposted = pick(o => o.status === 'unposted');
+  const sharedMine = entity ? pick(o => o.status === 'shared' && o.entities.has(entity)) : pick(o => o.status === 'shared');
+  const sharedOthers = entity ? pick(o => o.status === 'shared' && !o.entities.has(entity)) : [];
+  const amt = list => round2(list.reduce((t, r) => t + (Number(r.cad) || 0), 0));
+  const total = amt(lines);
+  const part = list => ({ lines: list.length, cad: amt(list), share: total ? amt(list) / total : null });
+  const dimsOnLines = OWNER_DIMENSIONS.filter(d => lines.some(r => !noValue(r.segments?.[d])));
+  const via = new Map();
+  for (const r of mine) for (const v of owners.get(r).via) via.set(v.dim, (via.get(v.dim) ?? new Set()).add(v.value));
+  return {
+    owners, mine, others, none, unposted, sharedMine, sharedOthers, blocking: [...none, ...unposted, ...sharedMine], final: [...none, ...sharedMine],
+    total, parts: { mine: part(mine), others: part(others), none: part(none), unposted: part(unposted), sharedMine: part(sharedMine), sharedOthers: part(sharedOthers) },
+    dimsOnLines, via: [...via].map(([d, set]) => `${DIM_LABEL[d]} (${plural(set.size, 'value')})`)
+  };
+}
+/** One line stating how the budget lines are attributed by dimension, with shares of the budget. */
+export function attributionText(att, entity, fy) {
+  const pc = p => (p.share === null ? '—' : `${(100 * p.share).toFixed(1)}%`);
+  const seg = (p, what) => (p.lines ? `${plural(p.lines, 'line')} (${pc(p)} of the budget) ${what}` : null);
+  const missing = OWNER_DIMENSIONS.filter(d => !att.dimsOnLines.includes(d)).map(d => DIM_LABEL[d]);
+  const parts = [
+    entity ? seg(att.parts.mine, `attributed to “${entity}”`) : null,
+    seg(att.parts.others, entity ? 'attributed to other entities' : 'attributable to one entity each'),
+    seg(att.parts.sharedMine, entity ? `on a dimension value whose IT postings are shared by “${entity}” and other entities` : 'on a dimension value whose IT postings are at several entities'),
+    seg(att.parts.sharedOthers, 'shared by other entities only'),
+    seg(att.parts.unposted, `on dimension values with no IT postings in ${fy}`),
+    seg(att.parts.none, `carrying none of the ownership dimensions (${OWNER_DIMENSIONS.map(d => DIM_LABEL[d]).join(', ')})`)
+  ].filter(Boolean);
+  return `Budget-line attribution by NetSuite dimensions, each value verified against the in-scope IT postings of ${fy}: ${parts.join('; ')}.${missing.length ? ` No budget line carries a ${missing.join(', ').replace(/, ([^,]*)$/, ' or $1')} value (empty or not returned on the budget lines).` : ''}`;
 }
 
 /**
@@ -105,6 +200,8 @@ export function budgetEntityMapping(scoped, entity, evidence = null) {
   const spread = () => (ev?.entities?.length ? ` IT actuals and open POs in ${fy}${ev.complete ? '' : ' (read so far)'} are at ${plural(ev.entities.length, 'entity', 'entities')}.` : '');
   if (!holders.length) return { lines: scoped, mapping: { ...base, state: 'none', label: null } };
   if (!entity) {
+    // How the whole budget's lines attribute to entities by dimension, for the budget-line report (never changes the figure).
+    if (ev) { const all = budgetAttribution(scoped, '', ev); base.attribution = { parts: all.parts, total: all.total, dims: all.dimsOnLines, via: all.via, owners: all.owners, text: attributionText(all, '', fy) }; }
     if (holders.length === 1) {
       const h = holders[0];
       const own = ev && ev.complete && !posts(h) ? ' (no IT postings of its own: a budget-holding entity)' : '';
@@ -127,30 +224,53 @@ export function budgetEntityMapping(scoped, entity, evidence = null) {
     return { lines: scoped, mapping: { ...base, state: 'separate', label: `Approved budget held at ${quoteList(holders)}, each with IT postings of its own; each line counted once.${spread()}` } };
   }
   if (holders.includes(entity)) return { lines: scoped.filter(r => r.subsidiary === entity), mapping: { ...base, state: 'own', holder: entity, label: `Approved budget held at “${entity}” (its own budget lines).` } };
-  const needs = `Choose All subsidiaries to compare the whole budget with every entity it covers (counted once), or Finance records the budget of “${entity}” in NetSuite.`;
+  const needs = `Finance or the NetSuite administrator records the department (or location) of each IT budget line, returned read-only by the middleware on /api/v1/budget/lines, or records the IT budget of “${entity}” at “${entity}”. Meanwhile choose All subsidiaries to compare the whole budget with every entity it covers (counted once).`;
+  if (!ev) {
+    return { problem: na(`The approved budget lines of this period are held at ${quoteList(holders)}, not at “${entity}”, and the IT postings needed to verify which of them belong to “${entity}” are not available. This is not a zero budget.`, needs), mapping: { ...base, state: 'unverified', label: null } };
+  }
+  // Line by line: budget lines whose NetSuite dimensions are verified as the entity's own (budgetAttribution).
+  const att = budgetAttribution(scoped, entity, ev);
+  const attText = attributionText(att, entity, fy);
+  const summary = { parts: att.parts, total: att.total, dims: att.dimsOnLines, via: att.via, owners: att.owners, text: attText };
+  const pc = p => (p.share === null ? '—' : `${(100 * p.share).toFixed(1)}%`);
+  if (!att.blocking.length) {
+    if (!ev.complete) return { problem: loadingValue(`Verifying the dimension attribution of the budget lines for “${entity}”: IT postings of ${fy} are still loading.`), mapping: { ...base, state: 'verifying', label: null } };
+    if (att.mine.length) {
+      return {
+        lines: att.mine,
+        mapping: { ...base, state: 'attributed', holder: holders.length === 1 ? holders[0] : null, attribution: summary,
+          label: `Approved budget held at ${quoteList(holders)}: ${plural(att.mine.length, 'budget line')} of ${plural(scoped.length, 'line')} (${pc(att.parts.mine)} of the budget) attributed to “${entity}” by NetSuite ${att.via.join(', ')}. Every IT posting and open PO line of ${fy} with those values is at “${entity}”, and no other budget line could be “${entity}”’s. Each line belongs to one entity: nothing is split, estimated or counted twice.` }
+      };
+    }
+    return { problem: na(`Every approved budget line of this period is attributed by NetSuite dimensions to other entities; none to “${entity}”. ${attText} This is not a zero budget.`, needs), mapping: { ...base, state: 'not-applicable', label: null, attribution: summary } };
+  }
   if (holders.length > 1) {
-    return { problem: na(`The approved budget lines of this period are held at ${quoteList(holders)}, not at “${entity}”. The dashboard does not allocate a budget to another entity; this is not a zero budget.`, needs), mapping: { ...base, state: 'not-applicable', label: null } };
+    if (!ev.complete && !att.final.length) return { problem: loadingValue(`Verifying the dimension attribution of the budget lines for “${entity}”: IT postings of ${fy} are still loading.`), mapping: { ...base, state: 'verifying', label: null } };
+    return { problem: na(`The approved budget lines of this period are held at ${quoteList(holders)}, not at “${entity}”. ${attText} The dashboard does not allocate the unattributed lines; this is not a zero budget.`, needs), mapping: { ...base, state: 'not-applicable', label: null, attribution: summary } };
   }
   const h = holders[0];
-  if (!ev) return { problem: na(`The approved budget lines of this period are held at “${h}”, not at “${entity}”, and the IT postings needed to verify whether that budget covers “${entity}” alone are not available. This is not a zero budget.`, needs), mapping: { ...base, state: 'unverified', label: null } };
   const others = ev.entities.filter(e => e !== entity);
   const mine = ev.posting.get(entity) ?? { lines: 0, cad: 0 };
   if (others.length) {
-    const hPosts = posts(h) ? '' : `, which has no IT postings of its own in ${fy}`;
+    // Final now only when no further posting can attribute the blocking lines (no dimension, or already shared).
+    if (!ev.complete && !att.final.length) return { problem: loadingValue(`Verifying the dimension attribution of the budget lines for “${entity}”: IT postings of ${fy} are still loading.`), mapping: { ...base, state: 'verifying', label: null } };
+    const hPosts = posts(h) ? '' : `, which has no IT postings of its own in ${fy},`;
     const rest = others.filter(e => e !== h);
     return {
-      problem: na(`No budget for “${entity}” alone: “${entity}” carries ${share(mine.cad, ev.cad)} of the posted IT actuals (absolute CAD, ${plural(mine.lines, 'GL line')}) and ${plural(ev.commitments.get(entity) ?? 0, 'open PO line')} of ${plural(ev.poLines, 'open PO line')} in ${fy}${ev.complete ? '' : ' (read so far)'}; IT actuals and open POs are at ${plural(ev.entities.length, 'entity', 'entities')}, the rest at ${quoteList(rest)}. The approved IT budget is held at “${h}”${hPosts} and covers them all. NetSuite states no allocation of this budget to entities, so none is made and Budget Available is not computed for “${entity}”. This is not a zero budget.`, needs),
-      mapping: { ...base, state: 'not-applicable', label: null, share: ev.cad ? mine.cad / ev.cad : null, others }
+      problem: na(`No budget for “${entity}” alone. The approved IT budget is held at “${h}”${hPosts} and covers IT spend at ${plural(ev.entities.length, 'entity', 'entities')}: “${entity}” carries ${share(mine.cad, ev.cad)} of the posted IT actuals (absolute CAD, ${plural(mine.lines, 'GL line')}) and ${plural(ev.commitments.get(entity) ?? 0, 'open PO line')} of ${plural(ev.poLines, 'open PO line')} in ${fy}${ev.complete ? '' : ' (read so far)'}, the rest at ${quoteList(rest)}. ${attText} NetSuite states no allocation of the unattributed lines, so none is made and Budget Available is not computed for “${entity}”. This is not a zero budget.`, needs),
+      mapping: { ...base, state: 'not-applicable', label: null, share: ev.cad ? mine.cad / ev.cad : null, others, attribution: summary }
     };
   }
   if (!posts(entity)) {
     if (!ev.complete) return { problem: loadingValue(`Verifying whether the approved budget held at “${h}” covers “${entity}”: IT postings of ${fy} are still loading.`), mapping: { ...base, state: 'verifying', label: null } };
-    return { problem: na(`The approved budget lines of this period are held at “${h}”; “${entity}” has no IT postings or open POs in ${fy}, so nothing shows that this budget is for “${entity}”. This is not a zero budget.`, needs), mapping: { ...base, state: 'not-applicable', label: null } };
+    return { problem: na(`The approved budget lines of this period are held at “${h}”; “${entity}” has no IT postings or open POs in ${fy}, so nothing shows that this budget is for “${entity}”. This is not a zero budget.`, needs), mapping: { ...base, state: 'not-applicable', label: null, attribution: summary } };
   }
   if (!ev.complete) return { problem: loadingValue(`Verifying whether the approved budget held at “${h}” covers “${entity}” alone: IT postings of ${fy} are still loading (so far all at “${entity}”).`), mapping: { ...base, state: 'verifying', label: null } };
+  // Every in-scope IT posting and open PO line of the year is at the entity and the holder has none: the whole budget
+  // covers that entity (one of two sufficient conditions; the line-by-line attribution above is the other).
   return {
     lines: scoped,
-    mapping: { ...base, state: 'applied', holder: h, label: `Approved budget held at “${h}”, applied to “${entity}” in full: every in-scope IT posting (${plural(mine.lines, 'GL line')}) and open PO line (${plural(ev.commitments.get(entity) ?? 0, 'line')}) of ${fy} is at “${entity}”, and “${h}” has none, so the whole budget covers “${entity}” alone. Nothing is allocated or split.` }
+    mapping: { ...base, state: 'applied', holder: h, attribution: summary, label: `Approved budget held at “${h}”, applied to “${entity}” in full: every in-scope IT posting (${plural(mine.lines, 'GL line')}) and open PO line (${plural(ev.commitments.get(entity) ?? 0, 'line')}) of ${fy} is at “${entity}”, and “${h}” has none, so the whole budget covers “${entity}” alone. Nothing is allocated or split.` }
   };
 }
 
@@ -196,6 +316,8 @@ export function budgetFor(source, { accounts = [], range, filters = {}, version 
   if (mapped.problem) return empty(mapped.problem.loading ? 'loading' : 'unavailable', mapped.problem, { entity: mapped.mapping });
   // An entity's own budget: its lines only (scope accounts and the accounts under the scope parent alike).
   if (mapped.mapping.state === 'own') lines = lines.filter(r => r.subsidiary === filters.subsidiary);
+  // Lines attributed to the entity by their NetSuite dimensions: those lines only (other scope lines belong elsewhere).
+  if (mapped.mapping.state === 'attributed') { const keep = new Set(mapped.lines); lines = lines.filter(r => !accountOf(r) || keep.has(r)); }
   // Ledger currency: matched on the lines' own field; a budget held in another currency is not converted.
   for (const [key, field, label] of [['currency', 'currency', 'currency']]) {
     if (!filters[key]) continue;
