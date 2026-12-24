@@ -15,7 +15,8 @@ export const ROUTES = {
   trends: { tab: 'trends', label: 'Trends & Forecast', sub: 'Monthly spend vs the prior year, run-rate projection and seasonality' },
   reports: { tab: 'reports', label: 'Reports & Export', sub: 'CSV exports, printable views and the detailed KPI reports' },
   health: { tab: 'health', label: 'Data Health & Reconciliation', nav: 'health', sub: 'Sources, coverage, reconciliation, discovery and data states' },
-  alerts: { tab: 'alerts', label: 'Alerts & Exceptions', nav: 'health', sub: 'Exceptions found in the loaded records, each with its evidence' }
+  alerts: { tab: 'alerts', label: 'Alerts & Exceptions', nav: 'health', sub: 'Exceptions found in the loaded records, each with its evidence' },
+  finconfig: { tab: 'finconfig', label: 'Financial Configuration', sub: 'Optional pilot, disabled by default · Finance-confirmed budget ownership: which approved budget held at one entity belongs to another, by fiscal year and natural account, with two-person approval, reconciliation and change history' }
 };
 // Views shown as tabs under the page title for a route with siblings.
 export const SUBVIEWS = { health: ['health', 'alerts'], alerts: ['health', 'alerts'] };
@@ -24,5 +25,5 @@ export const NAV_GROUPS = [
   ['Financial Overview', ['overview', 'analytics']],
   ['Budget & Forecast', ['budgetreport', 'budget', 'commitments', 'availability']],
   ['Analysis & Reports', ['vendors', 'transactions', 'trends', 'reports']],
-  ['Administration', ['health']]
+  ['Administration', ['health', 'finconfig']]
 ];

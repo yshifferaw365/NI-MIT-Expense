@@ -235,6 +235,9 @@ export function kpiCard(kpi, { spark, onDetails, detailsLabel = 'View details â†
     el('div', { class: 'kpi-head' }, el('span', { class: 'kpi-icon' }, icon(kpi.icon, 18)), el('span', { class: 'kpi-label', text: kpi.label })),
     // The reporting basis of the figure (e.g. full-year budget vs year-to-date actuals), so different bases are never read as one.
     kpi.basis ? el('div', { class: 'kpi-basis', title: kpi.basis.title ?? kpi.basis.text }, el('b', { text: kpi.basis.tag + ' Â· ' }), el('span', { text: kpi.basis.text })) : null,
+    // Where the budget's ownership comes from: Finance-confirmed (an approved mapping) or NetSuite-derived (budget lines
+    // and their dimensions), always named, so the two are never confused.
+    kpi.source ? el('div', { class: 'kpi-source', 'data-source': kpi.source.kind, title: kpi.source.title ?? kpi.source.text }, chip(kpi.source.tone, kpi.source.label), el('span', { text: ' ' + kpi.source.text })) : null,
     value, exact, overLine, secondary, change, status,
     kpi.note ? el('div', { class: 'kpi-note', text: kpi.note }) : isNA(kpi.value) && !loading ? el('div', { class: 'kpi-note', text: kpi.value.reason }) : null,
     spark ?? null,

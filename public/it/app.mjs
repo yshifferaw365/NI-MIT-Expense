@@ -12,6 +12,7 @@ import {
 } from './model.mjs';
 import { budgetEntityEvidence, budgetFor, budgetOfAccounts, budgetReport } from './budget.mjs';
 import { RENDERERS, budgetReportOf, planningTotal } from './views.mjs';
+import { pilotIndicator } from './finconfig.mjs';
 import { applyPayments, commitmentWindow, documentsNeeded, paymentPosition, reconcileYear } from './payments.mjs';
 import { diagnoseMissingCad, diagnosisMemory } from './evidence.mjs';
 import { indexTransactions, readableLines, recordLabel } from './drill.mjs';
@@ -69,6 +70,10 @@ const state = {
   alertFilter: 'all', panelModes: new Map(),
   // Approved budget lines of the selected year (/api/budget; read-only, scope budget:read) and the chosen version.
   budget: null, budgetVersion: null,
+  // Finance-confirmed budget ownership mappings (Administration → Financial Configuration): the server's mappings,
+  // approval-log check and history; ownershipVersion changes whenever they are read again. financeUser is the Finance
+  // user signed in on this page (name, roles, personal token), kept in this tab's memory only.
+  ownership: null, ownershipVersion: 0, financeUser: null,
   // Reconciliation of each year loaded this session (Data Health): `${startMonth}|${fy}` → measures and checks.
   yearChecks: new Map(),
   // Planning workbook loaded for this session only: parsed in memory, never uploaded, stored or committed.
@@ -338,9 +343,50 @@ function entityEvidence(mapping) {
   if (entityMemo.sig !== sig) entityMemo = { sig, ev: budgetEntityEvidence({ rows: state.rows, poRows: state.poRows, mapping, window: commitmentWindow(state.fy), complete }) };
   return entityMemo.ev;
 }
+// ---------- Finance-confirmed budget ownership (Administration → Financial Configuration) ----------
+/** Reads the mappings, their approvals and history from this server (never from the middleware). */
+async function loadOwnership() {
+  state.ownership = { ...(state.ownership ?? {}), loading: true };
+  renderPilotIndicator();
+  try {
+    const r = await getJson('/api/finance-config/budget-ownership');
+    state.ownership = { loading: false, error: null, ...r };
+  } catch (error) {
+    state.ownership = { loading: false, configured: Boolean(state.meta?.financeConfig), error: error.message, rules: [], history: [], integrity: null };
+  }
+  state.ownershipVersion += 1;
+  renderPilotIndicator();
+  scheduleRender();
+}
+/** Administration: the pilot's configuration status on the sidebar's Financial Configuration link (text, not colour alone). */
+function renderPilotIndicator() {
+  const node = $('finconfig-status');
+  const link = node?.closest('a');
+  const ind = pilotIndicator(state.meta, state.ownership);
+  if (!node) return;
+  node.hidden = !ind;
+  if (!ind) return;
+  node.textContent = ind.label;
+  node.dataset.state = ind.state;
+  node.title = `Financial Configuration (optional pilot): ${ind.title}`;
+  if (link) link.title = `Financial Configuration — ${ind.title}`;
+}
+/**
+ * What budgetFor receives: the mappings (only approved ones are applied), or a state that keeps an entity's budget
+ * N/A or Loading when mappings exist but cannot be trusted yet (being read, unreadable, or a log that does not verify),
+ * so a holder's budget is never shown without the allocations Finance approved out of it.
+ */
+function ownershipForBudget() {
+  const o = state.ownership;
+  if (!state.meta?.financeConfig) return null; // not set up on this server: nothing recorded, nothing applied
+  if (!o || o.loading) return { state: 'loading' };
+  if (o.error) return { state: 'unverified', reason: `The Finance-confirmed budget ownership mappings could not be read (${o.error}), so an entity’s budget is not shown: it could leave out an approved allocation.` };
+  if (o.integrity && !o.integrity.ok) return { state: 'unverified', reason: o.integrity.error };
+  return o.rules ?? [];
+}
 /** The budget figure for the view: the scope's matched budget, narrowed to the account filters in force. */
 function budgetOfView(v, f = state.filters) {
-  const result = budgetFor(state.budget, { accounts: v.mapping.accounts, range: v.range, filters: f, version: state.budgetVersion, root: v.mapping.parent, entities: entityEvidence(v.mapping) });
+  const result = budgetFor(state.budget, { accounts: v.mapping.accounts, range: v.range, filters: f, version: state.budgetVersion, root: v.mapping.parent, entities: entityEvidence(v.mapping), ownership: ownershipForBudget() });
   v.budget = result;
   // Budget lines are by natural account, period, entity and currency: other filters cannot be applied to them.
   const other = ['project', 'region', 'source', 'search'].filter(k => f[k]);
@@ -807,6 +853,45 @@ const ctx = {
   // Approved budget source (Data Health) and the budget version, when the source holds several.
   budgetSource: () => state.budget,
   budgetVersion: () => state.budgetVersion,
+  // Administration → Financial Configuration: the mappings and their history (from this server), the signed-in Finance
+  // user, and what the page needs from the data already loaded (no request of its own to the middleware).
+  ownership: () => state.ownership,
+  reloadOwnership: () => loadOwnership(),
+  financeStatus: () => pilotIndicator(state.meta, state.ownership),
+  financeUser: () => (state.financeUser ? { name: state.financeUser.name, roles: [...state.financeUser.roles] } : null),
+  financeSignIn: async token => {
+    const response = await fetch('/api/finance-config/session', { headers: { Authorization: 'Bearer ' + state.token, 'X-Finance-Token': token, Accept: 'application/json' }, cache: 'no-store' });
+    const body = await response.json().catch(() => ({}));
+    if (!response.ok) throw new HttpError(body.error || `Sign-in failed (HTTP ${response.status}).`, response.status, body);
+    state.financeUser = { name: body.name, roles: body.roles, token };
+    render();
+    return ctx.financeUser();
+  },
+  financeSignOut: () => { state.financeUser = null; render(); },
+  /** One change (propose, approve, reject, withdraw, revoke) as the signed-in Finance user; the answer carries the new state. */
+  financeChange: async (path, body) => {
+    if (!state.financeUser) throw new HttpError('Sign in as a Finance user first.', 401);
+    const response = await fetch(path, { method: 'POST', headers: { Authorization: 'Bearer ' + state.token, 'X-Finance-Token': state.financeUser.token, 'Content-Type': 'application/json', Accept: 'application/json' }, cache: 'no-store', body: JSON.stringify(body ?? {}) });
+    const answer = await response.json().catch(() => ({}));
+    if (response.status === 401 && /Finance token/.test(answer.error ?? '')) state.financeUser = null;
+    if (!response.ok) throw new HttpError(answer.error || `The change was not accepted (HTTP ${response.status}).`, response.status, answer);
+    state.ownership = { loading: false, error: null, configured: answer.configured, reason: answer.reason, pilot: answer.pilot, integrity: answer.integrity, rules: answer.rules, history: answer.history };
+    state.ownershipVersion += 1;
+    renderPilotIndicator();
+    render();
+    return answer.rule;
+  },
+  /** The selected fiscal year, the budget lines read for it, the scope's natural accounts and the entities seen. */
+  financeData: () => {
+    const { from, to } = fiscalRange(state.fy);
+    const b = state.budget;
+    const accounts = view?.mapping?.accounts ?? itAccounts(IT_MAPPING);
+    const entities = [...new Set([...state.rows, ...state.poRows, ...(b?.rows ?? [])].map(r => r.subsidiary).filter(Boolean))].sort();
+    const full = view ? periodRange(state.fy, 'full', TODAY) : null;
+    // The NetSuite-derived mapping of the whole budget (no Finance mapping applied), shown for comparison only.
+    const netsuite = b?.state === 'ok' && full && view ? budgetFor(b, { accounts, range: full, filters: {}, version: state.budgetVersion, root: view.mapping.parent, entities: entityEvidence(view.mapping), ownership: null }) : null;
+    return { fy: { label: fyLabel(state.fy), from, to }, fyNumber: state.fy, budget: b, accounts, entities, netsuite, version: state.budgetVersion };
+  },
   setBudgetVersion: version => { state.budgetVersion = version || null; render(); },
   // Explicit navigation from a different-entity budget reference. This does not allocate a HQ budget
   // to the selected subsidiary: it switches to the source's all-subsidiaries reporting basis.
@@ -873,7 +958,7 @@ const viewInput = ({ filters = state.filters, period = state.period } = {}) => (
 let yearCheckSig = '';
 function noteYearCheck() {
   if (state.loading || !IT_MAPPING.parent || chainOrder().some(c => !c.done) || state.budget?.state === 'loading') return;
-  const sig = [FISCAL.startMonth, state.fy, state.rows.length, state.priorRows.length, state.poRows.length, state.documents.size, state.vendors.size, state.budget?.key, state.budget?.state, state.budgetVersion, itAccountIds().join(',')].join('|');
+  const sig = [FISCAL.startMonth, state.fy, state.rows.length, state.priorRows.length, state.poRows.length, state.documents.size, state.vendors.size, state.budget?.key, state.budget?.state, state.budgetVersion, itAccountIds().join(','), state.ownershipVersion].join('|');
   if (sig === yearCheckSig) return;
   yearCheckSig = sig;
   const filters = blankFilters();
@@ -896,7 +981,7 @@ function fullYearView(filters = state.filters) {
   const key = JSON.stringify(filters);
   const sig = [FISCAL.startMonth, state.fy, TODAY, state.requests, state.loading, state.rows.length, state.poRows.length, state.documents.size, state.vendors.size,
     chainOrder().filter(c => c.done).length, state.budget?.key, state.budget?.state, state.budget?.complete, state.budget?.fetchedAt, state.budgetVersion,
-    key, IT_MAPPING.parent, itAccountIds().join(','), state.sources?.budget?.httpStatus ?? ''].join('|');
+    key, IT_MAPPING.parent, itAccountIds().join(','), state.sources?.budget?.httpStatus ?? '', state.ownershipVersion].join('|');
   const memo = annualMemo.get(key);
   if (memo?.sig === sig && memo.full) return memo.full;
   const full = buildItView(viewInput({ filters, period: 'full' }));
@@ -911,7 +996,7 @@ function fullYearView(filters = state.filters) {
  * covers). Shown beside the entity's N/A, labelled as the consolidated comparison; never as the entity's own figure.
  */
 function consolidatedOf(full) {
-  if (!state.filters.subsidiary || full?.budget?.entity?.state !== 'not-applicable') return null;
+  if (!state.filters.subsidiary || !['not-applicable', 'finance-blocked'].includes(full?.budget?.entity?.state)) return null;
   const all = fullYearView({ ...state.filters, subsidiary: '' });
   const pos = all.payments.position;
   return typeof pos.budget === 'number' ? { budget: pos.budget, available: pos.available, availablePct: pos.availablePct, totalForecast: pos.totalForecast, label: all.budget?.entity?.label ?? null, entities: all.budget?.entity?.entities ?? null } : null;
@@ -960,7 +1045,8 @@ function render({ keepFocus } = {}) {
   layoutFns = [];
   const y = scrollY;
   // Without a natural account scope nothing can be reported: every view asks for the NetSuite parent first.
-  try { if (!IT_MAPPING.parent) RENDERERS.scope(section, ctx); else RENDERERS[state.tab](section, ctx); } catch (error) {
+  // Financial Configuration does not need the scope to show the mappings and their history.
+  try { if (!IT_MAPPING.parent && state.tab !== 'finconfig') RENDERERS.scope(section, ctx); else RENDERERS[state.tab](section, ctx); } catch (error) {
     section.replaceChildren(el('p', { class: 'card empty', text: 'This module could not be drawn: ' + error.message }));
     console.error(error);
   }
@@ -981,6 +1067,7 @@ function renderHeader() {
   const alerts = view.alerts.filter(a => a.severity === 'critical' || a.severity === 'warning').length;
   $('alert-count').textContent = alerts ? String(alerts) : '';
   $('alert-count').hidden = !alerts;
+  renderPilotIndicator();
 }
 
 // ---------- filters ----------
@@ -1246,6 +1333,7 @@ async function connect(event) {
   document.body.classList.add('is-connected');
   $('user').textContent = state.meta.user ?? 'Access-token session';
   $('env').textContent = state.meta.environment ?? '—';
+  void loadOwnership();
   getJson('/api/sources').then(sources => { state.sources = sources; render(); }).catch(() => {
     state.sources = { budget: { path: '/api/v1/budget', available: false, httpStatus: null, reason: 'Source check failed.' } };
   });
@@ -1272,7 +1360,7 @@ async function start({ refresh = false } = {}) {
   state.pendingRefresh = refresh;
   // The years are listed at once (a quick request), so every year is selectable while the lines load.
   void discoverPeriods({ refresh });
-  if (refresh) void loadBudget({ refresh: true });
+  if (refresh) { void loadBudget({ refresh: true }); void loadOwnership(); }
   if (!refresh && hydrateDiscovery() && applyScope()) {
     setStatus(`Natural accounts reused from ${state.discovery.restored.months} month(s) discovered earlier in this browser (no amounts stored); loading the executive KPIs. The current months are checked again in the background.`);
     void load({ resume: false });

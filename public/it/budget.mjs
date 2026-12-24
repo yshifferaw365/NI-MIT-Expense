@@ -8,6 +8,7 @@
 import { accountPath } from './accounts.mjs';
 import { formatDate, isItActual, isNA, itAccount, itCad, loadingValue, na } from './model.mjs';
 import { budgetPosition, commitmentStatus, poCommitments } from './payments.mjs';
+import { financeOwnership } from './ownership.mjs';
 
 /** Labels of the NetSuite segments a budget line may carry (lib/budget-source.mjs BUDGET_SEGMENTS), for the line report. */
 export const SEGMENT_LABELS = Object.freeze({ department: 'Department', location: 'Location', project: 'Project', restriction: 'Restriction', region: 'Region', costCentre: 'Cost centre', expenseCategory: 'Expense category',
@@ -275,6 +276,39 @@ export function budgetEntityMapping(scoped, entity, evidence = null) {
 }
 
 /**
+ * The budget-to-entity mapping when approved Finance-confirmed mappings govern some of the budget lines
+ * (ownership.mjs financeOwnership). Lines no mapping governs keep the NetSuite-derived mapping (budgetEntityMapping);
+ * a partial figure is never shown: if either part is N/A or loading, so is the entity's budget.
+ */
+function financeMapped(fo, inScope, entity, evidence) {
+  const finance = { holders: fo.holders, targets: fo.targets, consolidated: fo.consolidated, allocated: fo.allocated, rules: fo.rules.filter(r => fo.groups.some(g => g.rules.includes(r))), groups: fo.groups };
+  const base = { source: 'finance', holders: fo.holders, holder: fo.holders.length === 1 ? fo.holders[0] : null, entity: entity || null, finance };
+  if (!entity) {
+    // All subsidiaries: every line once. The NetSuite duplicate guard still checks budgets held at several entities.
+    const ns = budgetEntityMapping(inScope, '', evidence);
+    if (ns.problem) return ns;
+    return { lines: inScope, mapping: { ...ns.mapping, ...base, state: 'finance', netsuite: ns.mapping.state, label: `${fo.consolidatedLabel}${ns.mapping.label ? ` ${ns.mapping.label}` : ''}` } };
+  }
+  const mine = fo.forEntity(entity);
+  if (mine.problem) return { problem: mine.problem, mapping: { ...base, state: 'finance-blocked', label: null } };
+  const rest = inScope.filter(r => !fo.governed.has(r));
+  const ns = rest.length ? budgetEntityMapping(rest, entity, evidence) : null;
+  if (ns?.problem) {
+    if (!mine.lines.length) return ns; // the Finance mappings do not concern this entity: the NetSuite mapping stands
+    const p = ns.problem;
+    const reason = `${mine.label} The other budget lines of the period (not covered by a Finance-confirmed mapping) ${p.loading ? 'are still being verified' : 'cannot be matched'}: ${p.reason}`;
+    return { problem: p.loading ? loadingValue(reason) : na(reason, p.needs), mapping: { ...base, state: p.loading ? 'verifying' : 'finance-blocked', label: null } };
+  }
+  if (!mine.lines.length && !ns?.lines?.length) {
+    const to = fo.targets.length ? ` to ${quoteList(fo.targets)}` : '';
+    return { problem: na(`No approved budget for “${entity}”: the Finance-confirmed mappings allocate the budget held at ${quoteList(fo.holders)}${to}, none to “${entity}”, and “${entity}” holds no budget lines of its own for the period. This is not a zero budget.`, 'A Finance editor proposes a mapping for this entity (Administration → Financial Configuration) and another Finance approver approves it, or Finance records its budget in NetSuite.'), mapping: { ...base, state: 'not-applicable', label: null } };
+  }
+  if (!mine.lines.length) return ns; // only NetSuite-mapped lines (for example its own budget lines)
+  const label = `${mine.label}${ns?.mapping?.label ? ` Other budget lines: ${ns.mapping.label}` : ''}`;
+  return { lines: [...mine.lines, ...(ns?.lines ?? [])], mapping: { ...base, state: 'finance', holder: fo.holders.includes(entity) ? entity : base.holder, netsuite: ns?.mapping?.state ?? null, summary: mine.summary, label } };
+}
+
+/**
  * The approved budget of the period for the scope's natural accounts.
  * source: { state, rows, complete, fromDate, toDate, budgets, excludedAccounts, ... } from /api/budget.
  * root: the scope parent's NetSuite path, so budget lines of accounts under it but outside the scope are noticed.
@@ -282,7 +316,7 @@ export function budgetEntityMapping(scoped, entity, evidence = null) {
  * reconciliation: { lines, lineTotal, accountTotal, ok }, outside: [accounts under the root not in the scope] }.
  * state: loading | unavailable | needs-version | partial | ok. total is a number only when every account matched exactly.
  */
-export function budgetFor(source, { accounts = [], range, filters = {}, version = null, root = null, entities = null } = {}) {
+export function budgetFor(source, { accounts = [], range, filters = {}, version = null, root = null, entities = null, ownership = null } = {}) {
   const empty = (state, value, extra = {}) => ({ state, total: value, byAccount: new Map(accounts.map(a => [a.id, value])), noLine: new Set(), versions: [], matched: [], notes: [], ...extra });
   const problem = budgetSourceProblem(source);
   if (problem) return empty(problem.loading ? 'loading' : 'unavailable', problem);
@@ -312,12 +346,25 @@ export function budgetFor(source, { accounts = [], range, filters = {}, version 
   // (budgetEntityMapping). A line without an entity cannot be matched to an entity filter.
   const inScope = lines.filter(accountOf);
   if (filters.subsidiary && inScope.some(r => !r.subsidiary)) return empty('unavailable', na(`Budget lines carry no entity, so a budget for the entity “${filters.subsidiary}” cannot be matched.`, 'Clear the entity filter, or the budget source provides the entity on each line.'));
-  const mapped = budgetEntityMapping(inScope, filters.subsidiary, entities);
+  // Finance-confirmed ownership (Administration → Financial Configuration) governs the lines its approved mappings
+  // cover; the other lines keep the NetSuite-derived mapping. No line goes through both.
+  // Mappings being read, unreadable, or from a log that does not verify: an entity's budget waits (never shown without
+  // the allocations Finance approved); the consolidated budget does not depend on them.
+  if (ownership && !Array.isArray(ownership) && filters.subsidiary) {
+    const loading = ownership.state === 'loading';
+    return empty(loading ? 'loading' : 'unavailable', loading ? loadingValue('Reading the Finance-confirmed budget ownership mappings…')
+      : na(`${ownership.reason ?? 'The Finance-confirmed budget ownership mappings cannot be verified.'} This is not a zero budget.`, 'The server operator restores the approval log (Administration → Financial Configuration), then Refresh.'),
+    { entity: { state: loading ? 'verifying' : 'finance-blocked', source: 'finance', entity: filters.subsidiary, holders: [], label: null } });
+  }
+  const fo = financeOwnership({ all: unique, lines, accountOf, accounts, rules: Array.isArray(ownership) ? ownership : null, source });
+  const mapped = fo ? financeMapped(fo, inScope, filters.subsidiary, entities) : budgetEntityMapping(inScope, filters.subsidiary, entities);
   if (mapped.problem) return empty(mapped.problem.loading ? 'loading' : 'unavailable', mapped.problem, { entity: mapped.mapping });
   // An entity's own budget: its lines only (scope accounts and the accounts under the scope parent alike).
   if (mapped.mapping.state === 'own') lines = lines.filter(r => r.subsidiary === filters.subsidiary);
   // Lines attributed to the entity by their NetSuite dimensions: those lines only (other scope lines belong elsewhere).
   if (mapped.mapping.state === 'attributed') { const keep = new Set(mapped.lines); lines = lines.filter(r => !accountOf(r) || keep.has(r)); }
+  // Finance-confirmed: the entity's allocated (and, for a holder, retained) lines, plus any NetSuite-mapped lines.
+  if (mapped.mapping.state === 'finance' && filters.subsidiary) lines = [...lines.filter(r => !accountOf(r)), ...mapped.lines];
   // Ledger currency: matched on the lines' own field; a budget held in another currency is not converted.
   for (const [key, field, label] of [['currency', 'currency', 'currency']]) {
     if (!filters[key]) continue;

@@ -43,6 +43,11 @@ a{color:var(--info)}
 .side-nav .icon{color:#9fb0bf}
 .side-nav a[aria-current="page"] .icon{color:#fff}
 .count{background:var(--carmine);color:#fff;border-radius:999px;font-size:11px;padding:0 6px;font-weight:700;margin-left:auto;border:1px solid rgba(255,255,255,.5)}
+/* Administration: the Financial Configuration pilot's status (text label; the colour only repeats it) */
+.nav-status{margin-left:auto;border-radius:999px;font-size:10.5px;line-height:16px;padding:0 7px;font-weight:700;border:1px solid rgba(255,255,255,.45);color:#d5dde4;background:transparent;white-space:nowrap}
+.nav-status[data-state="active"]{background:#eff6ff;color:var(--info);border-color:#c5dcf7}
+.nav-status[data-state="misconfigured"],.nav-status[data-state="not-ready"],.nav-status[data-state="unknown"]{background:#fffaeb;color:var(--warning);border-color:#fedf89}
+.nav-status[data-state="blocked"]{background:var(--carmine);color:#fff}
 @media(min-width:901px){
   body.nav-collapsed .sidebar{width:62px;padding:12px 8px}
   body.nav-collapsed .side-head{flex-direction:column;gap:8px}
@@ -51,6 +56,7 @@ a{color:var(--info)}
   body.nav-collapsed .nav-label{position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0 0 0 0);white-space:nowrap}
   body.nav-collapsed .side-nav a{justify-content:center;padding:9px 0}
   body.nav-collapsed .count{position:absolute;top:1px;right:1px;font-size:9.5px;padding:0 4px}
+  body.nav-collapsed .nav-status{position:absolute;top:1px;right:1px;font-size:9px;line-height:13px;padding:0 3px}
 }
 .content{min-width:0;display:flex;flex-direction:column}
 .cfe-link{color:var(--info);font-weight:600;text-decoration:none}
@@ -270,6 +276,7 @@ main{padding:6px 20px 32px;outline:none}
 @media(prefers-reduced-motion:reduce){.skeleton-text{animation:none}}
 .kpi-status{display:flex;flex-wrap:wrap;align-items:center;gap:3px 6px;font-size:11px;color:var(--muted);line-height:1.35}
 .kpi-status .chip{font-size:10.5px;padding:0 7px;background:#fff}
+.kpi-source{font-size:11.5px;color:var(--muted);margin-top:2px;overflow-wrap:anywhere}.kpi-source .chip{font-size:10.5px;padding:0 7px}
 .kpi-status-text{display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}
 .kpi-foot{margin-top:auto;display:flex;justify-content:space-between;align-items:center;gap:2px 8px;flex-wrap:wrap;border-top:1px solid color-mix(in srgb,var(--kpi-accent,#ccc) 18%,#fff);padding-top:7px}
 .kpi-foot>*{white-space:nowrap}
@@ -679,6 +686,7 @@ td .link-btn{white-space:nowrap}
     <div class="nav-group" role="group" aria-labelledby="nav-g3">
       <p class="nav-group-label" id="nav-g3">Administration</p>
       <a href="#health" data-route="health" title="Data Health & Reconciliation"><svg class="icon" viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 12h4l3-7 4 14 3-7h4"/></svg><span class="nav-label">Data Health &amp; Reconciliation</span><span class="count" id="alert-count" hidden></span></a>
+      <a href="#finconfig" data-route="finconfig" title="Financial Configuration"><svg class="icon" viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3l8 3v6c0 4.5-3.4 8.3-8 9-4.6-.7-8-4.5-8-9V6zM9 12l2 2 4-4"/></svg><span class="nav-label">Financial Configuration</span><span class="nav-status" id="finconfig-status" hidden></span></a>
     </div>
   </nav>
 </aside>
@@ -803,6 +811,7 @@ td .link-btn{white-space:nowrap}
   <section class="tab" id="tab-alerts" aria-label="Alerts and Exceptions" hidden></section>
   <section class="tab" id="tab-health" aria-label="Data Health" hidden></section>
   <section class="tab" id="tab-reports" aria-label="Reports and Export" hidden></section>
+  <section class="tab" id="tab-finconfig" aria-label="Financial Configuration" hidden></section>
 </main>
 
 </div>

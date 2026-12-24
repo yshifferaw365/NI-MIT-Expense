@@ -16,6 +16,7 @@ import { anomalyEvidence, diagnoseMissingCad, duplicateEvidence, missingCadCause
 import { PAYMENT_STATUS, SCHEDULED_NA, budgetPosition, commitmentDisplay, commitmentStatus, outsideFyText, paymentKpis, poCommitments } from './payments.mjs';
 import { BUDGET_CONFIGURATION, SEGMENT_LABELS, budgetOfAccounts, budgetProgressText, budgetReport, otherEntityBudgetReference, hqHeldBudgetKpi, budgetReportCardKpi, hqHeldAvailabilityPrompt } from './budget.mjs';
 import { cad, chip, dataTable, dateTime, downloadCsv, el, icon, kpiCard, meter, money, naBlock, num, overBudgetChip, panel, pct, signedPct } from './ui.mjs';
+import { renderFinConfig } from './finconfig.mjs';
 
 const C = v => cad(v, true);
 const NO_MAP = 'This analysis has no geographic dimension. Use “Spend by region” in Vendors › Spend Analysis for the map.';
@@ -400,6 +401,30 @@ export function budgetHeld(result) {
   if (m.state === 'applied') return `budget held at “${m.holder}”, applied to “${m.entity}”`;
   if (m.state === 'attributed') return `budget held at ${m.holders.map(h => `“${h}”`).join(', ')}; ${m.attribution?.parts?.mine?.lines ?? ''} line${m.attribution?.parts?.mine?.lines === 1 ? '' : 's'} attributed to “${m.entity}” by NetSuite dimensions`;
   if (m.state === 'separate') return `budget held at ${m.holders.length} entities`;
+  if (m.state === 'finance') {
+    const ids = (m.summary?.rules ?? m.finance?.rules ?? []).map(r => r.id);
+    if (!m.entity) return `budget held at ${m.holders.map(h => `“${h}”`).join(', ')}; Finance-confirmed allocations to ${m.finance.targets.map(t => `“${t}”`).join(', ')}`;
+    if (m.holders.includes(m.entity)) return `budget held at “${m.entity}”, less Finance-confirmed allocations to other entities`;
+    return `budget held at ${m.holders.map(h => `“${h}”`).join(', ')}, allocated to “${m.entity}” by Finance-confirmed mapping ${ids.join(', ')}`;
+  }
+  return null;
+}
+/**
+ * The source of a budget's ownership, for the cards: Finance-confirmed (approved mappings, Administration → Financial
+ * Configuration) or NetSuite-derived (dimension attribution, or all of the entity's IT spend). Null for a budget the
+ * entity holds itself or the consolidated budget without mappings.
+ */
+export function budgetOwnershipSource(result) {
+  const m = result?.entity;
+  if (!m) return null;
+  if (m.state === 'finance') {
+    const rules = m.summary?.rules?.length ? m.summary.rules : m.finance?.rules ?? [];
+    const who = [...new Set(rules.map(r => r.approvedBy).filter(Boolean))];
+    return { kind: 'finance', tone: 'info', label: 'Finance-confirmed',
+      text: `${rules.map(r => r.id).join(', ')}${who.length ? ` · approved by ${who.join(', ')}` : ''}`, title: m.label ?? '' };
+  }
+  if (m.state === 'attributed') return { kind: 'netsuite', tone: 'na', label: 'NetSuite-derived', text: 'budget lines attributed by NetSuite dimensions', title: m.label ?? '' };
+  if (m.state === 'applied') return { kind: 'netsuite', tone: 'na', label: 'NetSuite-derived', text: 'all in-scope IT spend is at this entity', title: m.label ?? '' };
   return null;
 }
 /** The budget source line (where the budget is held and what it is compared with), or null. */
@@ -462,6 +487,7 @@ function primaryKpis(ctx) {
     }
     // The budget's source entity stays on every budget-side figure (held at, applied to), so the basis is never hidden.
     if (BUDGET_SIDE.includes(id) && typeof k.value === 'number' && budgetHeld(v.budget)) out.note = `${out.note} · ${budgetHeld(v.budget)}`;
+    if (BUDGET_SIDE.includes(id) && typeof k.value === 'number' && budgetOwnershipSource(v.budget)) out.source = budgetOwnershipSource(v.budget);
     if ((id === 'available' || id === 'availablePct') && typeof k.value === 'number' && k.value < 0) Object.assign(out, { over: true, overText: overText(annual) });
     const why = BUDGET_SIDE.includes(id) && isNA(k.value) && !k.value.loading ? periodBudgetNa(v, id) : null;
     if (why) Object.assign(out, { value: why, status: dataStatus('unavailable', why.reason), note: null });
@@ -910,7 +936,8 @@ function otherEntityBudgetForView(ctx) {
   if (!annual) return null;
   // The verified budget-to-entity mapping decides first: a budget confirmed as the entity's own (or applied to it in
   // full), or a mapping still being verified, is not shown as a reference to another entity's budget.
-  if (['own', 'applied', 'attributed', 'verifying'].includes(annual.result?.entity?.state)) return null;
+  // Finance-confirmed mappings (applied, or not reconciling) decide too: their reason is shown instead.
+  if (['own', 'applied', 'attributed', 'verifying', 'finance', 'finance-blocked'].includes(annual.result?.entity?.state)) return null;
   return otherEntityBudgetReference(ctx.budgetSource?.(), {
     accounts: annual.view.mapping.accounts, range: annual.view.range,
     filters: ctx.state.filters, version: ctx.budgetVersion?.(), root: annual.view.mapping.parent
@@ -1448,6 +1475,10 @@ export function renderBudgetReport(root, ctx) {
       ? `Budget held at ${a.result.entity.holders.map(h => `“${h}”`).join(', ')}; not applied to “${ctx.state.filters.subsidiary}” (reason above). Choose All subsidiaries to compare it on its own scope.`
       : entities.length ? `Budget held at ${entities.join(', ')}` : 'Budget entity: —')],
     ...(a.result?.entity?.attribution?.text ? [['Budget-line attribution', a.result.entity.attribution.text]] : []),
+    ['Budget ownership', budgetOwnershipSource(a.result)?.kind === 'finance' ? `Finance-confirmed: ${a.result.entity.label}`
+      : budgetOwnershipSource(a.result)?.kind === 'netsuite' ? `NetSuite-derived: ${a.result.entity.label}`
+        : a.result?.entity?.state === 'finance-blocked' ? `Finance-confirmed mapping not applied: ${isNA(a.budget) ? a.budget.reason : 'see the budget card'}`
+          : 'NetSuite budget lines as held (no Finance-confirmed mapping for this view). Mappings: Administration → Financial Configuration.'],
     ['Currency and actuals', `${currencies.length ? `Budget in ${currencies.join(', ')} · ` : ''}actuals: ${ctx.state.filters.subsidiary ? `entity “${ctx.state.filters.subsidiary}”` : 'every entity in scope'}${ctx.state.filters.currency ? `, ${ctx.state.filters.currency} ledgers` : ''}`],
     ['Scope', `${num(rep.accounts.length)} natural account(s) in ${num(rep.groups.length)} group(s) under “${v.mapping.parent}”, from the NetSuite account hierarchy`],
     ['Source', b?.state === 'ok' ? `GET /api/v1/budget and /api/v1/budget/lines?budgetId= (read-only, budget:read): ${num(b.received)} of ${b.total === null ? '?' : num(b.total)} lines read${b.complete ? '' : ' — incomplete, not used'}; ${num(ck.lines)} on the scope’s natural accounts` : b?.state === 'loading' ? `Reading: ${budgetProgressText(b) ?? 'the budget records'}` : b?.error ?? 'Not read yet']
@@ -1496,6 +1527,7 @@ export function renderBudgetReport(root, ctx) {
     return kpiCard({
       ...k, id: 'br-' + id, label: isHqReference ? k.label : LABEL[id],
       icon: KPI_ICONS[id], basis, note: isHqReference || k.hqBalanceLink ? k.note : null,
+      ...(['budget', 'available', 'availablePct'].includes(id) && typeof k.value === 'number' && budgetOwnershipSource(a.result) ? { source: budgetOwnershipSource(a.result) } : {}),
       // A negative Budget Available (or %): red, with the Over Budget indicator, as on the Executive Overview.
       ...((id === 'available' || id === 'availablePct') && typeof k.value === 'number' && k.value < 0 ? { over: true, overText: overText(true) } : {})
     }, { onDetails: () => isHqReference || k.hqBalanceLink ? ctx.showBudgetHoldingEntity() :
@@ -2288,4 +2320,4 @@ export function renderReports(root, ctx) {
         go('health', 'Data Health & Reconciliation', 'sources, coverage, reconciliation and data states'))));
 }
 
-export const RENDERERS = { budgetreport: renderBudgetReport, reports: renderReports, scope: renderScope, overview: renderOverview, budget: renderBudget, transactions: renderTransactions, vendors: renderVendors, analytics: renderAnalytics, trends: renderTrends, alerts: renderAlerts, health: renderHealth };
+export const RENDERERS = { finconfig: renderFinConfig, budgetreport: renderBudgetReport, reports: renderReports, scope: renderScope, overview: renderOverview, budget: renderBudget, transactions: renderTransactions, vendors: renderVendors, analytics: renderAnalytics, trends: renderTrends, alerts: renderAlerts, health: renderHealth };

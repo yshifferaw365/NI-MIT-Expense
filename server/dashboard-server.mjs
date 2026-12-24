@@ -1,7 +1,10 @@
 // Minimal read-only finance dashboard backend.
 // Browser -> this server (access token) -> NI middleware (server-side key, GET only).
-// No database, no files written, no background job, no logging of financial values. Recent middleware answers are
-// kept compressed in this process's memory for a few minutes (server/response-cache.mjs); a restart empties it.
+// No database, no background job, no logging of financial values. Recent middleware answers are kept compressed in
+// this process's memory for a few minutes (server/response-cache.mjs); a restart empties it.
+// One opt-in exception writes a file: Administration → Financial Configuration keeps the Finance-confirmed budget
+// ownership mappings and their approvals in an append-only log outside the repository (server/budget-ownership.mjs),
+// changed only by POST from authorised Finance users. The middleware is still only ever read (GET).
 import http from 'node:http';
 import { createHash, timingSafeEqual } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
@@ -12,6 +15,7 @@ import { CACHE_TTL_MS, CHAIN_GRACE_MS, chainKey, createResponseCache, linesTtl, 
 import { LINES_PATH, MiddlewareError, middlewareGet, readMiddlewareConfig } from '../lib/middleware-client.mjs';
 import { MONTH_PATTERN, createDiscovery, isoToday } from './account-discovery.mjs';
 import { BUDGET_HEADERS_PATH, BUDGET_LINES_PATH, BUDGET_SCOPE, budgetLineSpan, normalizeBudgetHeader, normalizeBudgetLines, readBudgetPages, reconcileBudgetTotal } from '../lib/budget-source.mjs';
+import { createOwnershipService } from './budget-ownership.mjs';
 
 // Per middleware request; the browser pages with `cursor`. 1000 is the middleware's own maximum (larger values are capped
 // to it), so a closed month is read in half the requests of 500-line pages.
@@ -185,7 +189,7 @@ const STATIC_FILES = {
   // NI-MIT IT Budget & Transaction Dashboard
   '/it': { file: new URL('../public/it/index.html', import.meta.url), type: 'text/html; charset=utf-8' },
   '/it/': { file: new URL('../public/it/index.html', import.meta.url), type: 'text/html; charset=utf-8' },
-  ...Object.fromEntries(['app', 'model', 'mapping', 'charts', 'ui', 'views', 'drill', 'workbook', 'report', 'payments', 'evidence', 'accounts', 'scope', 'budget', 'nav', 'requests'].map(name => [
+  ...Object.fromEntries(['app', 'model', 'mapping', 'charts', 'ui', 'views', 'drill', 'workbook', 'report', 'payments', 'evidence', 'accounts', 'scope', 'budget', 'nav', 'requests', 'ownership', 'finconfig'].map(name => [
     `/it/${name}.mjs`, { file: new URL(`../public/it/${name}.mjs`, import.meta.url), type: 'text/javascript; charset=utf-8' }
   ]))
 };
@@ -407,6 +411,26 @@ function isAuthorized(req, expectedTokenDigest) {
   return Boolean(match) && timingSafeEqual(digest(match[1]), expectedTokenDigest);
 }
 
+// Administration → Financial Configuration (server/budget-ownership.mjs). Reading the mappings needs the dashboard
+// access token; changing them also needs the person's own Finance token (X-Finance-Token) and the role for the action.
+const FINANCE_PREFIX = '/api/finance-config/';
+const OWNERSHIP_PATH = '/api/finance-config/budget-ownership';
+const SESSION_PATH = '/api/finance-config/session';
+const PROPOSALS_PATH = '/api/finance-config/budget-ownership/proposals';
+const OWNERSHIP_ACTION = /^\/api\/finance-config\/budget-ownership\/(BOM-\d{4,6})\/(approve|reject|withdraw|revoke)$/;
+const MAX_BODY_BYTES = 8 * 1024;
+async function readJsonBody(req) {
+  if (!/^application\/json\b/i.test(req.headers['content-type'] ?? '')) throw Object.assign(new Error('Send the request as application/json.'), { status: 415 });
+  const chunks = [];
+  let size = 0;
+  for await (const chunk of req) {
+    size += chunk.length;
+    if (size > MAX_BODY_BYTES) throw Object.assign(new Error('The request is too large.'), { status: 413 });
+    chunks.push(chunk);
+  }
+  try { return JSON.parse(Buffer.concat(chunks).toString('utf8')); } catch { throw Object.assign(new Error('The request is not valid JSON.'), { status: 400 }); }
+}
+
 const gzip = promisify(gzipCb);
 const COMPRESS_MIN_BYTES = 1024;
 const acceptsGzip = res => /\bgzip\b/.test(res.req?.headers?.['accept-encoding'] ?? '');
@@ -438,7 +462,7 @@ function sendPacked(res, packed, headers = {}) {
   res.end(gz ? packed : gunzipSync(packed));
 }
 
-export function createDashboardHandler(env, { fetchFn = fetch, readStatic = file => readFile(file), retryDelaysMs = DOCUMENT_RETRY_DELAYS_MS } = {}) {
+export function createDashboardHandler(env, { fetchFn = fetch, readStatic = file => readFile(file), retryDelaysMs = DOCUMENT_RETRY_DELAYS_MS, ownershipOptions = {} } = {}) {
   const config = readMiddlewareConfig(env); // fail fast on missing/unsafe middleware settings
   const token = env.DASHBOARD_ACCESS_TOKEN?.trim();
   if (!token || token.length < 32) {
@@ -456,10 +480,41 @@ export function createDashboardHandler(env, { fetchFn = fetch, readStatic = file
   const budgetInflight = new Map(); // from|to → { promise, progress, started }: the read in progress, shared
   let budgetIndex = null; // { at, headers }: the budget records and their period spans, 10 minutes
   let sourcesCache = null; const SOURCES_TTL_MS = 10 * 60 * 1000; // availability statuses only
+  // Finance-confirmed budget ownership mappings: disabled (nothing recorded or applied) unless configured.
+  const ownership = createOwnershipService(env, ownershipOptions);
+
+  async function financeConfig(req, res, url) {
+    const p = url.pathname;
+    const action = OWNERSHIP_ACTION.exec(p);
+    const isRead = p === OWNERSHIP_PATH || p === SESSION_PATH;
+    if (!isRead && p !== PROPOSALS_PATH && !action) return send(res, 404, { error: 'Not found.' });
+    const method = isRead ? 'GET' : 'POST';
+    if (req.method !== method) return send(res, 405, { error: `Only ${method} is allowed here.` }, { Allow: method });
+    if (!isAuthorized(req, expectedTokenDigest)) return send(res, 401, { error: 'Unauthorized.' }, { 'WWW-Authenticate': 'Bearer' });
+    if (p === OWNERSHIP_PATH) return send(res, 200, ownership.state());
+    if (!ownership.config.enabled) return send(res, 503, { error: ownership.config.reason });
+    const user = ownership.userFor(req.headers['x-finance-token']);
+    if (!user) {
+      console.log('Financial Configuration: a personal Finance token was not accepted');
+      return send(res, 401, { error: 'The personal Finance token was not accepted.' });
+    }
+    if (p === SESSION_PATH) return send(res, 200, { name: user.name, roles: user.roles });
+    try {
+      const body = await readJsonBody(req);
+      const rule = action ? ownership.act(user, action[1], action[2], body) : ownership.propose(user, body);
+      // The action and mapping id only: no amounts, entities or accounts in the server log.
+      console.log(`Financial Configuration: ${action ? action[2] : 'propose'} ${rule.id}`);
+      return send(res, action ? 200 : 201, { rule, ...ownership.state() });
+    } catch (error) {
+      if (error?.status) return send(res, error.status, { error: error.message });
+      throw error;
+    }
+  }
 
   return async function handle(req, res) {
-    if (req.method !== 'GET') return send(res, 405, { error: 'Read-only: only GET is allowed.' }, { Allow: 'GET' });
     const url = new URL(req.url, 'http://dashboard.invalid');
+    if (url.pathname.startsWith(FINANCE_PREFIX)) return financeConfig(req, res, url);
+    if (req.method !== 'GET') return send(res, 405, { error: 'Read-only: only GET is allowed.' }, { Allow: 'GET' });
 
     const asset = STATIC_FILES[url.pathname];
     if (asset) {
@@ -491,6 +546,11 @@ export function createDashboardHandler(env, { fetchFn = fetch, readStatic = file
         user: env.GITHUB_USER || null,
         // Optional deployment setting: the NetSuite parent (name path) used as the scope until a user chooses one.
         scopeRoot: env.NATURAL_ACCOUNT_SCOPE_ROOT?.trim() || null,
+        // Administration → Financial Configuration (optional pilot, disabled by default): whether Finance-confirmed
+        // budget ownership mappings can be recorded, and the configuration status ('disabled', 'misconfigured' or
+        // 'enabled'; the approval log's own check is in /api/finance-config/budget-ownership). Never a setting's value.
+        financeConfig: ownership.config.enabled,
+        financeConfigStatus: ownership.config.status,
         serverTime: new Date().toISOString()
       });
     }
