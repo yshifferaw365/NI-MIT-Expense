@@ -190,7 +190,8 @@ export function panel(ctx, spec) {
       el('div', { class: 'panel-titles' }, el('h3', { id: 'title-' + spec.id, class: 'panel-title' }, spec.icon ? icon(spec.icon, 16) : null, el('span', { text: spec.title })),
         spec.subtitle ? el('p', { class: 'panel-sub', text: spec.subtitle }) : null),
       toolbar),
-    note, body, ...(spec.footer ? [spec.footer(ctx)] : []));
+    // lead: an optional line between the heading and the body (e.g. a budget panel's scope switch and reconciliation).
+    note, ...(spec.lead ? [spec.lead(ctx)].filter(Boolean) : []), body, ...(spec.footer ? [spec.footer(ctx)] : []));
   section.redraw = draw;
   ctx.onLayout(() => draw());
   draw();

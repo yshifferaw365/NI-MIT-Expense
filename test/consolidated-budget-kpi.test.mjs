@@ -157,10 +157,14 @@ test('wired into the Executive Overview, the Budget Report and the Natural Accou
   const ui = readFileSync(new URL('../public/it/ui.mjs', import.meta.url), 'utf8');
   assert.match(views, /const consKpi = consolidatedCard\(ctx, out, id\);/, 'Overview cards');
   assert.match(views, /const k = consolidatedCard\(ctx, kp\[id\], id, \{ anyPeriod: true \}\) \?\?/, 'Budget Report cards (annual basis)');
-  assert.match(views, /const cons = consolidatedSummary\(ctx\);/, 'summary budget columns');
-  assert.match(views, /const consRep = \(isNA\(t\.budget\) && !t\.budget\.loading\) \|\| \(consHolderOnly && isNA\(t\.available\) && !t\.available\.loading\) \? consolidatedReportOf\(ctx\) : null;/, 'Budget Report table');
-  assert.match(views, /if \(!cons\?\.view \|\| !a\.sameWindow/, 'the summary follows the period rule: a quarter or month keeps N/A (never phased)');
-  assert.match(views, /\(!anyPeriod && !a\.sameWindow\)\) return null;/, 'Overview cards follow the same period rule');
+  // One shared resolution (budget-scope.mjs, test/budget-scope.test.mjs) behind the summary, the Budget Report and the cards.
+  const scope = readFileSync(new URL('../public/it/budget-scope.mjs', import.meta.url), 'utf8');
+  assert.match(views, /const summaryRows = budgetRows\(ctx, \{ mode: 'entity' \}\);/, 'summary budget columns');
+  assert.match(views, /const consRep = reportScope\.consolidated \? consolidatedReportOf\(ctx\) : null;/, 'Budget Report table');
+  assert.match(views, /const reportScope = resolveBudgetScope\(v, \{ anyPeriod: true, position: t \}\);/);
+  assert.match(views, /const scope = resolveBudgetScope\(v\);\n  const m = scope\.consolidated/, 'the summary follows the period rule: a quarter or month keeps N/A (never phased)');
+  assert.match(scope, /if \(!anyPeriod && !a\.sameWindow\) return own;/, 'Overview cards follow the same period rule');
+  assert.match(scope, /naNotLoading\(position\?\.budget\) \|\| \(cons\.holderOnly && naNotLoading\(position\?\.available\)\)/, 'only an N/A budget (or a holder’s N/A balance) is resolved');
   assert.match(app, /entity: state\.filters\.subsidiary, holderOnly, view: all, payments: all\.payments, filters \}/, 'the consolidated scope travels with the comparison');
   assert.match(app, /\(\['not-applicable', 'finance-blocked'\]\.includes\(m\?\.state\) \|\| holderOnly\)/, 'only where the entity has no allocation, or is the only holder without postings of its own');
   assert.match(app, /holderOnly = m\?\.state === 'own' && m\.holderOnly === true/);

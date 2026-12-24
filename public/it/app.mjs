@@ -11,8 +11,9 @@ import {
   itAccountIds, itAccounts, currentMapping, loadPlan, periodOptions, periodRange, stageOf, vendorOf, formatDate, fiscalMonths, fiscalRange, monthLabel, na
 } from './model.mjs';
 import { budgetEntityEvidence, budgetFor, budgetOfAccounts, budgetReport } from './budget.mjs';
-import { RENDERERS, budgetReportOf, planningTotal } from './views.mjs';
+import { RENDERERS, budgetReportOf, consolidatedReportOf, kpiExportRows, planningTotal } from './views.mjs';
 import { pilotIndicator } from './finconfig.mjs';
+import { resolveBudgetAlerts } from './budget-scope.mjs';
 import { applyPayments, commitmentWindow, documentsNeeded, paymentPosition, reconcileYear } from './payments.mjs';
 import { diagnoseMissingCad, diagnosisMemory } from './evidence.mjs';
 import { indexTransactions, readableLines, recordLabel } from './drill.mjs';
@@ -816,9 +817,10 @@ const ctx = {
    * The budget report model behind a budget figure: 'annual' = the full-year approved budget against actuals of the
    * fiscal year to date (the Budget Report page's model); 'period' = the selected period's own budget lines.
    */
-  budgetReport: basis => (basis === 'period'
+  budgetReport: (basis, scope = null) => (basis === 'period'
     ? budgetReport(view, { result: view.budget, total: view.payments?.position?.budget, basis: 'period', poRows: state.poRows, documents: state.documents, vendors: state.vendors, filters: state.filters, poLoaded: view.payments?.poLoaded })
-    : budgetReportOf(ctx)),
+    // An HQ / Consolidated budget figure (budget-scope.mjs) opens the consolidated report: All subsidiaries, same year and filters.
+    : scope === 'consolidated' ? consolidatedReportOf(ctx) ?? budgetReportOf(ctx) : budgetReportOf(ctx)),
   openTransaction: row => ctx.openReport({ kind: 'transaction', transactionId: String(row.transactionId), label: `${row.tranId ?? 'Transaction'} · ${recordLabel(row.recordType)}` }),
   fetchTransaction,
   loadDocuments,
@@ -1056,6 +1058,7 @@ function render({ keepFocus } = {}) {
   view.annual = { view: full, sameWindow: b.sameWindow, basis: b.basis, fy: full.fy, from: full.range.from, to: full.range.nominalTo, actualsTo: full.range.to,
     budget: full.payments.position.budget, result: full.budget, position: full.payments.position, payments: full.payments, actual: full.actual.cad,
     consolidated: consolidatedOf(b.full ?? (view.range.period === 'full' ? view : null)) };
+  view.alerts = resolveBudgetAlerts(view); // the over-budget alert follows the KPI cards' budget scope
   noteYearCheck();
   // The prior-year comparison state (not loaded, loading, available, unavailable) is on the page for styling and
   // tests; an open report follows it when it changes.
@@ -1269,7 +1272,8 @@ function bindExport() {
 function runExport(action) {
   if (!view) return;
   if (action === 'ledger') ctx.exportLedger(view.inPeriod);
-  if (action === 'kpis') downloadCsv(`ni-mit-it-kpis-${TODAY}.csv`, ['KPI', 'Value (CAD)', 'Status', 'Formula'], view.kpis.map(k => [k.label, isNA(k.value) ? '' : k.value, isNA(k.value) ? `${NA_LABEL}: ${k.value.reason}` : 'Live', k.formula]));
+  // The figures of the cards as shown (views.mjs kpiExportRows: the shared budget resolution, HQ / Consolidated labelled).
+  if (action === 'kpis') { const k = kpiExportRows(ctx); downloadCsv(`ni-mit-it-kpis-${TODAY}.csv`, k.headers, k.rows); }
   if (action === 'alerts') downloadCsv(`ni-mit-it-alerts-${TODAY}.csv`, ['Severity', 'Alert', 'Detail', 'Records'], view.alerts.map(a => [a.severity, a.title, a.detail, a.lineKeys.length]));
   if (action === 'print') print();
 }
