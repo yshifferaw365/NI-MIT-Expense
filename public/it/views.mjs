@@ -15,7 +15,7 @@ import {
 } from './charts.mjs';
 import { anomalyEvidence, diagnoseMissingCad, duplicateEvidence, missingCadCause, missingCadEvidence, pendingEvidence } from './evidence.mjs';
 import { PAYMENT_STATUS, PERIOD_UTILIZATION_NA, SCHEDULED_NA, budgetPosition, commitmentDisplay, commitmentStatus, outsideFyText, paymentKpis, poCommitments } from './payments.mjs';
-import { BUDGET_CONFIGURATION, SEGMENT_LABELS, budgetOfAccounts, budgetProgressText, budgetReport, otherEntityBudgetReference, hqHeldBudgetKpi, budgetReportCardKpi, hqHeldAvailabilityPrompt, consolidatedBudgetKpi } from './budget.mjs';
+import { BUDGET_CONFIGURATION, SEGMENT_LABELS, budgetOfAccounts, budgetProgressText, budgetReport, otherEntityBudgetReference, hqHeldBudgetKpi, budgetReportCardKpi, hqHeldAvailabilityPrompt, consolidatedBudgetKpi, consolidatedWording } from './budget.mjs';
 import { cad, chip, dataTable, dateTime, downloadCsv, el, icon, kpiCard, meter, money, naBlock, num, overBudgetChip, panel, pct, signedPct } from './ui.mjs';
 import { renderFinConfig } from './finconfig.mjs';
 
@@ -497,7 +497,8 @@ function primaryKpis(ctx) {
     if (why) Object.assign(out, { value: why, status: dataStatus('unavailable', why.reason), note: null });
     // An entity filter whose budget is held centrally, with no allocation to the entity: the calculated HQ / Consolidated
     // figure (the whole budget against every entity's Total Forecast, one scope) is the card's value, labelled as such,
-    // and the entity's own allocation stays N/A beside it. Year to date and the full year only: a shorter period has no
+    // and the entity's own allocation stays N/A beside it (likewise the balances of the only holder without IT postings
+    // or open POs of its own, whose budget covers the other entities). Year to date and the full year only: a shorter period has no
     // budget of its own (never phased), as with All subsidiaries.
     const consKpi = consolidatedCard(ctx, out, id);
     if (consKpi) return consKpi;
@@ -593,22 +594,29 @@ const budgetMeasures = x => ({ budget: x.budget, available: x.available, availab
  */
 function consolidatedSummary(ctx) {
   const v = ctx.view, a = v.annual, cons = a?.consolidated;
-  const own = v.payments?.position?.budget;
-  if (!cons?.view || !a.sameWindow || !isNA(own) || own.loading) return null;
+  const own = v.payments?.position?.budget, ownAvail = v.payments?.position?.available;
+  if (!cons?.view || !a.sameWindow) return null;
+  // The entity's own budget N/A (not allocated to it), or, for the only holder without IT postings or open POs of its
+  // own (holderOnly), its own Budget Available N/A (no Total Forecast of its own).
+  if (!((isNA(own) && !own.loading) || (cons.holderOnly && isNA(ownAvail) && !ownAvail.loading))) return null;
   // The basis All subsidiaries would use for this period: annual for Year to date, the period's own for the full year.
   const basis = v.range.period === 'full' ? 'period' : 'annual';
   const list = naturalGroups({ ...ctx, view: cons.view, state: { ...ctx.state, filters: cons.filters } }, basis);
   const pos = cons.payments.position;
   const holders = (cons.holders ?? []).filter(Boolean);
   return {
-    entity: cons.entity ?? ctx.state?.filters?.subsidiary ?? '', holders, held: holders.length === 1 ? `held at “${holders[0]}”` : holders.length ? `held at ${holders.map(h => `“${h}”`).join(', ')}` : 'held centrally',
+    entity: cons.entity ?? ctx.state?.filters?.subsidiary ?? '', holderOnly: Boolean(cons.holderOnly), holders, held: holders.length === 1 ? `held at “${holders[0]}”` : holders.length ? `held at ${holders.map(h => `“${h}”`).join(', ')}` : 'held centrally',
     root: { ...budgetMeasures(pos), utilization: basis === 'annual' ? PERIOD_UTILIZATION_NA : pos.utilization },
     groups: new Map(list.map(g => [g.key, budgetMeasures(g)])),
     accounts: new Map(list.flatMap(g => g.accounts).map(x => [x.id, budgetMeasures(x)]))
   };
 }
-/** A row with the HQ / Consolidated budget measures in place of its N/A ones (copies: the view's rows are unchanged). */
-const withConsolidated = (x, c) => (c && isNA(x.budget) && !x.budget.loading ? { ...x, ...c, consolidated: true } : x);
+/**
+ * A row with the HQ / Consolidated budget measures in place of its N/A ones (copies: the view's rows are unchanged):
+ * where its budget is N/A, or (holder: the only holder, without postings of its own) where its Budget Available is.
+ */
+const naNotLoading = x => isNA(x) && !x.loading;
+const withConsolidated = (x, c, holder = false) => (c && (naNotLoading(x.budget) || (holder && naNotLoading(x.available))) ? { ...x, ...c, consolidated: true } : x);
 const GROUP_PATH = ['category', 'account', 'vendor', 'product', 'transaction'];
 /** A group opens at its natural accounts; a group of one account opens directly at that account. */
 function openGroup(ctx, g, title = 'Budget vs Actual by Natural Account Group') {
@@ -814,7 +822,8 @@ function categorySummary(ctx) {
   // parent, group and natural-account rows are the HQ / Consolidated figures, labelled (columns, cells and note);
   // Actuals, Hard Commitments and Total Forecast stay the entity's own.
   const cons = consolidatedSummary(ctx);
-  const groups = cons ? naturalGroups(ctx).map(g => ({ ...withConsolidated(g, cons.groups.get(g.key)), accounts: g.accounts.map(x => withConsolidated(x, cons.accounts.get(x.id))) })) : naturalGroups(ctx);
+  const groups = cons ? naturalGroups(ctx).map(g => ({ ...withConsolidated(g, cons.groups.get(g.key), cons.holderOnly), accounts: g.accounts.map(x => withConsolidated(x, cons.accounts.get(x.id), cons.holderOnly)) })) : naturalGroups(ctx);
+  const consWords = cons ? consolidatedWording(cons) : null;
   // Column headings say HQ / Cons. (spelled out in their tooltip, the note above the table and the export).
   const consLabel = (label, short = false) => (cons ? `${label} (${short ? 'HQ / Cons.' : 'HQ / Consolidated'})` : label);
   const p = v.payments;
@@ -851,7 +860,7 @@ function categorySummary(ctx) {
     { key: 'status', label: 'Status', get: statusOf }
   ];
   // HQ / Consolidated: the budget-based column headings say so.
-  if (cons) for (const c of COLS) if (['budget', 'available', 'availablePct', 'remaining', 'utilization'].includes(c.key)) Object.assign(c, { label: consLabel(c.label, true), title: `${consLabel(c.label)}: all subsidiaries, the budget ${cons.held}; not “${cons.entity}”’s allocation.` });
+  if (cons) for (const c of COLS) if (['budget', 'available', 'availablePct', 'remaining', 'utilization'].includes(c.key)) Object.assign(c, { label: consLabel(c.label, true), title: `${consLabel(c.label)}: all subsidiaries, the budget ${cons.held}; ${consWords.notOwn}.` });
   const compare = (x, y) => {
     if (x === null && y === null) return 0;
     if (x === null) return 1;
@@ -868,13 +877,13 @@ function categorySummary(ctx) {
   const rootForecast = () => ({ forecast: typeof p.position.totalForecast === 'number' ? p.position.totalForecast : null, forecastLow: p.position.totalForecastLow ?? null });
   // The parent row: the scope as a whole, with the same budget measures as the KPI cards (payments position).
   const rootRow = () => withConsolidated({ accounts: v.mapping.accounts.length, actual: v.actual.cad ?? 0, commitments: { cm: p.commitments, status: p.commitmentStatus }, ...rootForecast(), share: null,
-    budget: p.position.budget, available: p.position.available, availablePct: p.position.availablePct, remaining: p.position.remaining, utilization: p.position.utilization }, cons?.root);
+    budget: p.position.budget, available: p.position.available, availablePct: p.position.availablePct, remaining: p.position.remaining, utilization: p.position.utilization }, cons?.root, cons?.holderOnly);
   const parentName = v.mapping.parent?.split(' : ').at(-1) ?? 'Scope';
   const summarySpec = () => detailsSpec(ctx, { title: SUMMARY_TITLE, path: GROUP_PATH, ...accountEvidence(ctx),
     formula: 'Per row: Actuals = Σ CAD equivalent (ledger sign) of posted lines on its natural accounts; Hard Commitments = unbilled amount of approved, open POs on them; Total Forecast = Actuals + Hard Commitments; Budget Available = Budget − Total Forecast; Budget Available % = Budget Available ÷ Budget; Remaining (variance) = Budget − Actuals; Utilization = Actuals ÷ Budget. Budget-based columns are N/A while the budget source is unreadable.', explain: [budgetCheckText(v), ...(cons ? [consNoteText()] : [])] });
   // What the HQ / Consolidated columns are, and are not (shown above the table, in the details and in the export).
   function consNoteText() {
-    return `HQ / Consolidated budget columns: “${cons.entity}” has no separately approved IT budget allocation, so its own Budget, Budget Available and Budget Available % are ${NA_LABEL}. The Budget, Budget Available, Budget Available %, Remaining and Utilization columns of the parent, group and natural-account rows show the HQ / Consolidated figures: the approved budget ${cons.held} against the actuals and open purchase orders of all subsidiaries (the budget counted once), for the same fiscal year, natural accounts and filters. They are not “${cons.entity}”’s allocation. Actuals, Hard Commitments and Total Forecast are “${cons.entity}”’s own.`;
+    return `HQ / Consolidated budget columns: ${consWords.why}, so ${consWords.ownNa} are ${NA_LABEL}. The Budget, Budget Available, Budget Available %, Remaining and Utilization columns of the parent, group and natural-account rows show the HQ / Consolidated figures: the approved budget ${cons.held} against the actuals and open purchase orders of all subsidiaries (the budget counted once), for the same fiscal year, natural accounts and filters. They are ${consWords.notOwn}. Actuals, Hard Commitments and Total Forecast are “${cons.entity}”’s own.`;
   }
   const commitmentsSpec = slices => ({ ...paymentSpec(ctx, 'commitments'), title: 'Hard Commitments', start: [PAY_START.commitments, ...slices.map(s => ({ pay: 'slice', ...s }))] });
   const openRecord = r => ctx.openTransaction({ transactionId: r.transactionId, tranId: r.tranId, recordType: r.recordType });
@@ -1252,7 +1261,7 @@ function categorySummary(ctx) {
   return el('section', { class: 'card panel', id: 'panel-category-summary' },
     el('div', { class: 'panel-head' },
       el('div', { class: 'panel-titles' }, el('h3', { class: 'panel-title' }, icon('table', 16), el('span', { text: SUMMARY_TITLE })),
-        el('p', { class: 'panel-sub', text: `${periodText(v)} · NetSuite parent “${v.mapping.parent}” → groups → ${byAccount ? 'natural accounts' : b.plural} → records · responds to year, period, entity and currency filters · ${cons ? `budget columns HQ / Consolidated (all subsidiaries; budget ${cons.held}): “${cons.entity}” has no separately approved allocation` : v.budget?.state === 'ok' ? `budget from the authorised budget lines (matched by natural account, period, entity, currency and version)${budgetHeld(v.budget) ? ` · ${budgetHeld(v.budget)}` : ''}` : `budget columns N/A: ${(isNA(p.position.budget) ? p.position.budget.reason : 'budget not matched').replace(/\.$/, '')}`}` })),
+        el('p', { class: 'panel-sub', text: `${periodText(v)} · NetSuite parent “${v.mapping.parent}” → groups → ${byAccount ? 'natural accounts' : b.plural} → records · responds to year, period, entity and currency filters · ${cons ? `budget columns HQ / Consolidated (all subsidiaries; budget ${cons.held}): ${consWords.why}` : v.budget?.state === 'ok' ? `budget from the authorised budget lines (matched by natural account, period, entity, currency and version)${budgetHeld(v.budget) ? ` · ${budgetHeld(v.budget)}` : ''}` : `budget columns N/A: ${(isNA(p.position.budget) ? p.position.budget.reason : 'budget not matched').replace(/\.$/, '')}`}` })),
       el('div', { class: 'panel-tools' },
         el('button', { type: 'button', class: 'tool', title: 'Export this table as CSV (every level and record for the selected breakdown)', 'aria-label': 'Export Natural Account Financial Summary as CSV', onclick: exportCsv }, icon('download', 14), el('span', { class: 'tool-label', text: 'Export' })),
         el('button', { type: 'button', class: 'tool', title: 'Export this table as Excel (every level and record for the selected breakdown)', 'aria-label': 'Export Natural Account Financial Summary as Excel', onclick: exportExcel }, icon('download', 14), el('span', { class: 'tool-label', text: 'Excel' })),
@@ -1384,10 +1393,13 @@ export function annualReferencePanel(ctx) {
   const drill = () => ctx.openReport(budgetDrillSpec(ctx, { title: 'Annual Budget Reference' }));
   // The entity's own budget unavailable (held centrally, not allocated to it): the budget-based tiles show the
   // HQ / Consolidated figures, labelled, as the cards above do; the actuals and commitments tiles stay the entity's.
-  const cons = a.consolidated && isNA(pos.budget) && !pos.budget.loading ? a.consolidated : null;
+  // The same for the only holder without IT postings or open POs of its own: its own budget stays, its N/A balances
+  // (no Total Forecast of its own) show the HQ / Consolidated ones.
+  const cons = a.consolidated && ((isNA(pos.budget) && !pos.budget.loading) || (a.consolidated.holderOnly && isNA(pos.available) && !pos.available.loading)) ? a.consolidated : null;
   const consDrill = () => ctx.showBudgetHoldingEntity();
-  const ct = (id, label, own, basis, open) => (cons && (typeof cons[id] === 'number' || cons[id]?.loading)
-    ? { id, label: `${label} · HQ / Consolidated`, value: cons[id], basis: `${basis} · all subsidiaries, not “${cons.entity}”’s`, open: consDrill, consolidated: true }
+  const tileWords = cons ? consolidatedWording(cons).tile : '';
+  const ct = (id, label, own, basis, open) => (cons && isNA(own) && !own.loading && (typeof cons[id] === 'number' || cons[id]?.loading)
+    ? { id, label: `${label} · HQ / Consolidated`, value: cons[id], basis: `${basis} · ${tileWords}`, open: consDrill, consolidated: true }
     : { id, label, value: own, basis, open });
   const items = [
     ct('budget', 'Full-year approved budget', kp.budget.value, `${yearSpan(v)} · not phased`, drill),
@@ -1881,7 +1893,9 @@ export function renderBudgetReport(root, ctx) {
   // ---- HQ / Consolidated budget columns: the entity's own budget unavailable (held centrally, not allocated to it). The
   // budget-based columns of each group, natural account and the total are those of the consolidated report (All
   // subsidiaries), labelled; Actuals, Hard Commitments and Total Forecast stay the entity's own.
-  const consRep = isNA(t.budget) && !t.budget.loading ? consolidatedReportOf(ctx) : null;
+  const consHolderOnly = Boolean(a.consolidated?.holderOnly);
+  const consRep = (isNA(t.budget) && !t.budget.loading) || (consHolderOnly && isNA(t.available) && !t.available.loading) ? consolidatedReportOf(ctx) : null;
+  const consWords = consolidatedWording({ entity: a.consolidated?.entity ?? ctx.state.filters.subsidiary, holderOnly: consHolderOnly });
   const consEntity = a.consolidated?.entity ?? ctx.state.filters.subsidiary;
   const consHolders = (a.consolidated?.holders ?? []).filter(Boolean);
   const consHeld = consHolders.length === 1 ? `held at “${consHolders[0]}”` : consHolders.length ? `held at ${consHolders.map(h => `“${h}”`).join(', ')}` : 'held centrally';
@@ -1889,12 +1903,13 @@ export function renderBudgetReport(root, ctx) {
   /** The row with the HQ / Consolidated budget measures in place of its N/A ones (or the row itself), and whether they are. */
   const withConsRow = (level, x) => {
     const c = consRowOf(level, x);
-    if (!c || !isNA(x.budget) || x.budget.loading || typeof c.budget !== 'number') return { y: x, cons: null };
+    const ownNa = (isNA(x.budget) && !x.budget.loading) || (consHolderOnly && isNA(x.available) && !x.available.loading);
+    if (!c || !ownNa || typeof c.budget !== 'number') return { y: x, cons: null };
     return { y: { ...x, budget: c.budget, remaining: c.remaining, available: c.available, availablePct: c.availablePct }, cons: c };
   };
   // Table headings say HQ / Cons. (spelled out in their tooltip, the note above the table and the export).
   const consHead = (h, short = false) => (consRep ? `${h} · ${short ? 'HQ / Cons.' : 'HQ / Consolidated'}` : h);
-  const consNote = () => `HQ / Consolidated budget columns: “${consEntity}” has no separately approved IT budget allocation, so its own budget figures are ${NA_LABEL}. Budget lines, Budget, Remaining, Budget Available and Budget Available % show the HQ / Consolidated figures: the approved budget ${consHeld} against the actuals and open purchase orders of all subsidiaries (the budget counted once). They are not “${consEntity}”’s allocation. Actuals, Hard Commitments and Total Forecast are “${consEntity}”’s own. Select a consolidated figure to open the consolidated Budget Report (All subsidiaries).`;
+  const consNote = () => `HQ / Consolidated budget columns: ${consWords.why}, so ${consWords.ownNa} are ${NA_LABEL}. Budget lines, Budget, Remaining, Budget Available and Budget Available % show the HQ / Consolidated figures: the approved budget ${consHeld} against the actuals and open purchase orders of all subsidiaries (the budget counted once). They are ${consWords.notOwn}. Actuals, Hard Commitments and Total Forecast are “${consEntity}”’s own. Select a consolidated figure to open the consolidated Budget Report (All subsidiaries).`;
   // ---- state of the whole report and its reconciliation checks
   const fs = rowState(t, ledger);
   const recon = forecastReconciliation(a.view);
@@ -1965,7 +1980,7 @@ export function renderBudgetReport(root, ctx) {
       stateChip(reportState, reportState === 'error' ? 'does not reconcile' : ''),
       toggleDetails),
     el('p', { class: 'caption br-head-summary',
-      text: `${consRep ? `The selected entity “${consEntity}” has no separately approved IT budget allocation (its own Budget Available: ${NA_LABEL}). The budget cards and columns show the HQ / Consolidated figures: the approved budget ${consHeld} against the actuals and open purchase orders of all subsidiaries, labelled as such.` : hqReference ? `The full-year IT budget at ${hqReference.holder} is verified. The selected entity ${hqReference.selectedEntity} has no separately identified approved allocation; its Budget Available remains N/A.` : reportState === 'complete' ? 'Every figure is read completely.' : fs.text} · ${passedChecks} of ${checkChips.length} reconciliation checks passed. Expand for source, period, version and detailed checks.` }),
+      text: `${consRep ? `The selected entity ${consWords.why} (its own Budget Available: ${NA_LABEL}). The budget cards and columns show the HQ / Consolidated figures: the approved budget ${consHeld} against the actuals and open purchase orders of all subsidiaries, labelled as such.` : hqReference ? `The full-year IT budget at ${hqReference.holder} is verified. The selected entity ${hqReference.selectedEntity} has no separately identified approved allocation; its Budget Available remains N/A.` : reportState === 'complete' ? 'Every figure is read completely.' : fs.text} · ${passedChecks} of ${checkChips.length} reconciliation checks passed. Expand for source, period, version and detailed checks.` }),
     reportDetails);
   // ---- the six report measures (annual basis), each opening its source
   const annualVcard = { ...v, budgetBasis: 'annual' };
@@ -2010,7 +2025,7 @@ export function renderBudgetReport(root, ctx) {
     const st = rowState(y, ledger);
     const cm = commitText(x);
     const cc = cls => cls + (c ? ' cons-cell' : '');
-    const consTitle = `HQ / Consolidated (all subsidiaries; budget ${consHeld}): not “${consEntity}”’s allocation. Open the consolidated Budget Report`;
+    const consTitle = `HQ / Consolidated (all subsidiaries; budget ${consHeld}): ${consWords.notOwn}. Open the consolidated Budget Report`;
     const neg = n => (typeof n === 'number' && n < 0 ? ' negative' : '');
     return [
       el('td', { class: cc('num') }, c ? button(num(c.budgetLines.length), consTitle, () => ctx.showBudgetHoldingEntity())
@@ -2061,7 +2076,7 @@ export function renderBudgetReport(root, ctx) {
       } })),
       consRep ? el('p', { class: 'cons-note', id: 'budget-report-cons-note', role: 'note', text: consNote() }) : null,
       el('div', { class: 'table-scroll' }, el('table', { class: 'br-tree', id: 'budget-report-table' },
-        el('thead', {}, el('tr', {}, ...headers.map((h, i) => el('th', { scope: 'col', class: i === 0 || i === headers.length - 1 ? '' : 'num', text: h, title: /HQ \/ Cons\.$/.test(h) ? `${h.replace(/HQ \/ Cons\.$/, 'HQ / Consolidated')}: all subsidiaries, the budget ${consHeld}; not “${consEntity}”’s allocation.` : null })))),
+        el('thead', {}, el('tr', {}, ...headers.map((h, i) => el('th', { scope: 'col', class: i === 0 || i === headers.length - 1 ? '' : 'num', text: h, title: /HQ \/ Cons\.$/.test(h) ? `${h.replace(/HQ \/ Cons\.$/, 'HQ / Consolidated')}: all subsidiaries, the budget ${consHeld}; ${consWords.notOwn}.` : null })))),
         el('tbody', {}, ...rows))),
       el('p', { class: 'caption', text: `Select a group or a natural account to expand it, and any figure for its source: budget figures open the NetSuite budget lines, actuals the posted GL lines, commitments the open purchase orders. Budget lines are counted once each (by line id), on one natural account; a group is the sum of its accounts, never a separate figure added on top.` }));
   };

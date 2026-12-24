@@ -4,7 +4,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { CONSOLIDATED_LABEL, budgetEntityEvidence, budgetFor, consolidatedBudgetKpi } from '../public/it/budget.mjs';
+import { CONSOLIDATED_LABEL, budgetEntityEvidence, budgetFor, consolidatedBudgetKpi, consolidatedWording } from '../public/it/budget.mjs';
 import { IT_MAPPING } from '../public/it/mapping.mjs';
 import { NA_LABEL, isNA, loadingValue, na, periodRange } from '../public/it/model.mjs';
 import { budgetPosition, commitmentWindow } from '../public/it/payments.mjs';
@@ -118,6 +118,39 @@ test('end to end with budget lines: the entity’s budget is N/A, the consolidat
   assert.equal(k.source.text, `held at “${HOLD}” · not a “${OPS}” allocation`);
 });
 
+test('the holding entity itself, with no IT postings or open POs of its own: own budget kept, its N/A balances show HQ / Consolidated', () => {
+  const idOf = number => IT_MAPPING.accounts.find(a => a.number === number).id;
+  const line = (number, cad) => ({ lineId: `H-${number}-${cad}`, accountId: idOf(number), accountNumber: null, accountName: synName(number), month: null, from: '2026-04-01', to: '2027-03-31',
+    granularity: 'span', subsidiary: HOLD, currency: 'CAD', cad, version: null });
+  const gl = (subsidiary, cad, k) => ({ lineKey: 'H' + k, transactionId: String(8200 + k), tranDate: '2026-06-10', recordType: 'vendorbill', subsidiary, accountId: '9101', accountNumber: '7101',
+    accountName: synName('7101'), accountType: 'Expense', amount: cad, cadAmount: cad, baseCurrency: 'CAD', glPosting: true, voided: false });
+  const source = { state: 'ok', fromDate: '2026-04-01', toDate: '2027-03-31', complete: true, rows: [line('7101', 1200), line('7104', 800)] };
+  const range = periodRange(2026, 'full', '2026-12-23');
+  const evidence = (rows, complete = true) => budgetEntityEvidence({ rows, poRows: [], mapping: IT_MAPPING, window: commitmentWindow(2026), complete });
+  const holderOf = (rows, complete) => budgetFor(source, { accounts: IT_MAPPING.accounts, range, filters: { subsidiary: HOLD }, entities: evidence(rows, complete) });
+  const spend = [gl(OPS, 900, 1), gl(OTHER, 300, 2)];
+  const mine = holderOf(spend, true);
+  assert.equal(mine.entity.state, 'own');
+  assert.equal(mine.entity.holderOnly, true, 'the only holder, with no IT postings of its own');
+  assert.equal(mine.total, 2000, 'its own budget is the whole budget');
+  assert.equal(holderOf([...spend, gl(HOLD, 50, 3)], true).entity.holderOnly, false, 'postings of its own: its own comparison stands');
+  assert.equal(holderOf(spend, false).entity.holderOnly, false, 'never while the postings are still loading');
+  // Its own Budget Available: N/A (no Total Forecast of its own). The consolidated one: the same budget against every entity.
+  const own = budgetPosition({ budget: mine.total, actual: null, commitments: { low: 0, high: 0 } });
+  assert.ok(isNA(own.available));
+  const cons = { ...budgetPosition({ budget: 2000, actual: 1200, commitments: { low: 0, high: 0 } }), holders: [HOLD], label: 'synthetic', holderOnly: true };
+  const k = consolidatedBudgetKpi({ id: 'available', value: own.available }, { id: 'available', consolidated: cons, entity: HOLD });
+  assert.equal(k.value, 800);
+  assert.equal(k.label, CONSOLIDATED_LABEL.available);
+  assert.equal(k.source.text, `held at “${HOLD}” · covers all subsidiaries`, 'never “not a … allocation” for the holder itself');
+  assert.equal(k.secondary.label, `Own postings only (${HOLD})`);
+  assert.match(k.note, /has no IT postings or open purchase orders of its own/);
+  const b = { id: 'budget', value: 2000 };
+  assert.equal(consolidatedBudgetKpi(b, { id: 'budget', consolidated: cons, entity: HOLD }), b, 'its own budget (a number) stays');
+  assert.match(consolidatedWording({ entity: HOLD, holderOnly: true }).why, /holds the approved IT budget but has no IT postings/);
+  assert.equal(consolidatedWording({ entity: OPS }).notOwn, `not “${OPS}”’s allocation`);
+});
+
 test('wired into the Executive Overview, the Budget Report and the Natural Account Financial Summary', () => {
   const views = readFileSync(new URL('../public/it/views.mjs', import.meta.url), 'utf8');
   const app = readFileSync(new URL('../public/it/app.mjs', import.meta.url), 'utf8');
@@ -125,11 +158,12 @@ test('wired into the Executive Overview, the Budget Report and the Natural Accou
   assert.match(views, /const consKpi = consolidatedCard\(ctx, out, id\);/, 'Overview cards');
   assert.match(views, /const k = consolidatedCard\(ctx, kp\[id\], id, \{ anyPeriod: true \}\) \?\?/, 'Budget Report cards (annual basis)');
   assert.match(views, /const cons = consolidatedSummary\(ctx\);/, 'summary budget columns');
-  assert.match(views, /const consRep = isNA\(t\.budget\) && !t\.budget\.loading \? consolidatedReportOf\(ctx\) : null;/, 'Budget Report table');
+  assert.match(views, /const consRep = \(isNA\(t\.budget\) && !t\.budget\.loading\) \|\| \(consHolderOnly && isNA\(t\.available\) && !t\.available\.loading\) \? consolidatedReportOf\(ctx\) : null;/, 'Budget Report table');
   assert.match(views, /if \(!cons\?\.view \|\| !a\.sameWindow/, 'the summary follows the period rule: a quarter or month keeps N/A (never phased)');
   assert.match(views, /\(!anyPeriod && !a\.sameWindow\)\) return null;/, 'Overview cards follow the same period rule');
-  assert.match(app, /entity: state\.filters\.subsidiary, view: all, payments: all\.payments, filters \}/, 'the consolidated scope travels with the comparison');
-  assert.match(app, /\['not-applicable', 'finance-blocked'\]\.includes\(full\?\.budget\?\.entity\?\.state\)/, 'only where the entity has no allocation');
+  assert.match(app, /entity: state\.filters\.subsidiary, holderOnly, view: all, payments: all\.payments, filters \}/, 'the consolidated scope travels with the comparison');
+  assert.match(app, /\(\['not-applicable', 'finance-blocked'\]\.includes\(m\?\.state\) \|\| holderOnly\)/, 'only where the entity has no allocation, or is the only holder without postings of its own');
+  assert.match(app, /holderOnly = m\?\.state === 'own' && m\.holderOnly === true/);
   assert.match(app, /if \(!state\.meta\?\.financeConfig\) return null; \/\/ not set up on this server/, 'Finance-confirmed ownership stays optional');
   assert.match(ui, /'data-scope': kpi\.consolidated \? 'consolidated' : null/);
 });
