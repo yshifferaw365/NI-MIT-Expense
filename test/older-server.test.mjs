@@ -86,7 +86,9 @@ test('stops with SIGTERM and waits for the exit; a zombie counts as exited', asy
 // ---------- real processes (Linux) ----------
 const linux = fs.existsSync('/proc/net/tcp');
 const freePort = () => new Promise(resolve => { const s = net.createServer().listen(0, '127.0.0.1', () => { const { port } = s.address(); s.close(() => resolve(port)); }); });
-const ENV = port => ({ PATH: process.env.PATH, HOME: process.env.HOME, MIDDLEWARE_BASE_URL: 'https://middleware.invalid', MIDDLEWARE_API_KEY: 'synthetic-key-'.padEnd(40, 'x'), DASHBOARD_ACCESS_TOKEN: 'synthetic-token-'.padEnd(40, 'y'), HOST: '127.0.0.1', PORT: String(port) });
+// An empty home folder: a token saved with npm run dashboard:set-token on this machine must not be used here.
+const HOME = fs.mkdtempSync(path.join(os.tmpdir(), 'older-server-home-'));
+const ENV = port => ({ PATH: process.env.PATH, HOME, MIDDLEWARE_BASE_URL: 'https://middleware.invalid', MIDDLEWARE_API_KEY: 'synthetic-key-'.padEnd(40, 'x'), DASHBOARD_ACCESS_TOKEN: 'synthetic-token-'.padEnd(40, 'y'), HOST: '127.0.0.1', PORT: String(port) });
 function start(port) {
   const child = spawn(process.execPath, ['server/dashboard-server.mjs'], { cwd: ROOT, env: ENV(port), stdio: ['ignore', 'pipe', 'pipe'] });
   child.output = '';

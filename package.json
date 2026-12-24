@@ -8,6 +8,7 @@
     "middleware:preflight": "node scripts/middleware-preflight.mjs",
     "dashboard": "node server/dashboard-server.mjs",
     "dashboard:token": "node server/token-status.mjs",
+    "dashboard:set-token": "node server/set-token.mjs",
     "finance-user": "node scripts/finance-user.mjs"
   }
 }

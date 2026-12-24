@@ -47,8 +47,7 @@ test('the check code is the same in the server and the browser, and shows neithe
   assert.match(summary, new RegExp(`^Access token: DASHBOARD_ACCESS_TOKEN from this process's environment, 40 characters, check code ${checkCode(TOKEN_A)} `));
   assert.ok(!summary.includes(TOKEN_A) && !summary.includes('alpha'));
   const message = browser.rejectedMessage(TOKEN_A, checkCode(TOKEN_A));
-  assert.match(message, /did not accept this access token\. The token you entered has 40 characters and check code [0-9a-f]{4}-[0-9a-f]{4}\./);
-  assert.match(message, /npm run dashboard:token/);
+  assert.match(message, /^The dashboard server did not accept this access token \(40 characters, check code [0-9a-f]{4}-[0-9a-f]{4}\)\. If it is your authorized token, run npm run dashboard:set-token in the codespace terminal/);
   assert.ok(!message.includes(TOKEN_A) && !message.includes('alpha'));
 });
 
@@ -170,8 +169,9 @@ test('the token a running server was started with is read for comparison only', 
 // ---------- real processes (Linux) ----------
 const linux = fs.existsSync('/proc/net/tcp');
 const freePort = () => new Promise(resolve => { const s = net.createServer().listen(0, '127.0.0.1', () => { const { port } = s.address(); s.close(() => resolve(port)); }); });
-function start(port, token, args = []) {
-  const env = { PATH: process.env.PATH, HOME: process.env.HOME, ...MIDDLEWARE, DASHBOARD_ACCESS_TOKEN: token, HOST: '127.0.0.1', PORT: String(port) };
+const emptyHome = () => fs.mkdtempSync(path.join(os.tmpdir(), 'dashboard-home-'));
+function start(port, token, args = [], home = emptyHome()) {
+  const env = { PATH: process.env.PATH, HOME: home, ...MIDDLEWARE, DASHBOARD_ACCESS_TOKEN: token, HOST: '127.0.0.1', PORT: String(port) };
   const child = spawn(process.execPath, ['server/dashboard-server.mjs', ...args], { cwd: ROOT, env, stdio: ['ignore', 'pipe', 'pipe'] });
   child.output = '';
   child.stdout.on('data', d => { child.output += d; });
@@ -195,8 +195,7 @@ test('restarting keeps the accepted token; changing it takes --switch-token', { 
     // A start with a different token leaves the running server, and the token in use, alone.
     const other = run(TOKEN_B);
     assert.deepEqual(await other.exited, { code: 1, signal: null });
-    assert.match(other.output, new RegExp(`Dashboard not started: the dashboard server already running on port ${port} \\(process ${first.pid}: check code ${checkCode(TOKEN_A)}\\) accepts a different access token from DASHBOARD_ACCESS_TOKEN here \\(check code ${checkCode(TOKEN_B)}\\)\\. It was left running, so the token in use keeps working; nothing was changed\\.`));
-    assert.match(other.output, /npm run dashboard -- --switch-token/);
+    assert.match(other.output, new RegExp(`Dashboard not started: the dashboard server already running on port ${port} \\(process ${first.pid}: check code ${checkCode(TOKEN_A)}\\) accepts a different access token from DASHBOARD_ACCESS_TOKEN here \\(check code ${checkCode(TOKEN_B)}\\)\\. It was left running, so the token in use keeps working; nothing was changed\\. To choose the token the dashboard accepts from now on, including after restarts and branch updates, run: npm run dashboard:set-token`));
     assert.equal(first.exitCode, null, 'still running');
     assert.equal(await accepts(port, TOKEN_A), true, 'the existing token still works');
     assert.equal(await accepts(port, TOKEN_B), false);

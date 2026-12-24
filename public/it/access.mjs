@@ -20,9 +20,8 @@ export const unsendable = token => /[^\x20-\x7e\xa0-\xff]/u.test(token);
 
 export const UNSENDABLE_MESSAGE = 'The token contains characters a browser cannot send (for example curly quotes or long dashes copied from a document), so it was not sent. Type or paste the token exactly as it was set.';
 
-/** The message for a token the dashboard checked and rejected, with the check code of what was typed. */
+/** The message for a token the dashboard checked and rejected: what to do, with the check code of what was typed. */
 export function rejectedMessage(token, code) {
-  return 'The dashboard server did not accept this access token. ' +
-    (code ? `The token you entered has ${token.length} characters and check code ${code}. ` : '') +
-    'The terminal running npm run dashboard shows the check code of the token it accepts (the line starting "Access token:"); npm run dashboard:token shows it again. If the codes differ, enter that token.';
+  return `The dashboard server did not accept this access token${code ? ` (${token.length} characters, check code ${code})` : ''}. ` +
+    'If it is your authorized token, run npm run dashboard:set-token in the codespace terminal and enter it there: the dashboard then accepts it from every start, including after restarts and branch updates.';
 }

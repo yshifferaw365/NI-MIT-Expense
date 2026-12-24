@@ -121,3 +121,13 @@ export function startedWithToken(pid, { proc = '/proc', variable = 'DASHBOARD_AC
   const entry = environ.split('\0').find(e => e.startsWith(variable + '='));
   return entry === undefined ? null : entry.slice(variable.length + 1).trim();
 }
+
+/** When the process started (ms since the epoch), from /proc/stat and /proc/<pid>/stat; null when unknown. */
+export function processStartedAt(pid, { proc = '/proc', ticksPerSecond = 100 } = {}) {
+  try {
+    const boot = Number(/^btime (\d+)$/m.exec(readFileSync(path.join(proc, 'stat'), 'utf8'))?.[1]);
+    const stat = readFileSync(path.join(proc, String(pid), 'stat'), 'utf8');
+    const ticks = Number(stat.slice(stat.lastIndexOf(')') + 2).split(' ')[19]); // field 22: start time in clock ticks
+    return Number.isFinite(boot) && boot > 0 && Number.isFinite(ticks) ? boot * 1000 + (ticks / ticksPerSecond) * 1000 : null;
+  } catch { return null; }
+}
