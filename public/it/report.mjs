@@ -13,8 +13,8 @@ import {
 import { measureLabel, writeXlsx } from './workbook.mjs';
 import { allocationBar, hbarList, smallMultiples } from './charts.mjs';
 import { missingCadCause } from './evidence.mjs';
-import { PAYMENT_DATE_NOTE, PAYMENT_STATUS, SCHEDULED_NA, classifyInvoice, commitmentDisplay, poCommitments } from './payments.mjs';
-import { cellValue, chip, dataTable, downloadCsv, el, icon, money, num, pct, signedPct } from './ui.mjs';
+import { PAYMENT_DATE_NOTE, PAYMENT_STATUS, SCHEDULED_NA, classifyInvoice, commitmentDisplay, outsideFyText, poCommitments } from './payments.mjs';
+import { cellValue, chip, dataTable, downloadCsv, el, icon, money, num, overBudgetChip, pct, signedPct } from './ui.mjs';
 
 const fmt = v => (typeof v === 'number' && Number.isFinite(v) ? money(v, 'CAD') : '—');
 const amountCell = v => ({ text: fmt(v), value: typeof v === 'number' ? v : null, cls: typeof v === 'number' && v < 0 ? 'negative' : '' });
@@ -826,23 +826,31 @@ function drawBudget(body) {
     : `${fyLabel(v.fy)} · ${v.range.label} · budget, actuals and commitments for ${actualsSpan}`;
   const st = budgetRowState(x, ledger);
   const cm = commitShown(x);
+  const result = annual ? a?.result : v.budget;
+  const source = result?.entity?.label ?? null;
+  const outside = outsideFyText(src.payments?.commitments, { long: true });
+  const over = valueOf(x.available) !== null && valueOf(x.available) < 0;
   body.append(el('header', { class: 'report-head' },
     el('p', { class: 'eyebrow', text: `Budget Report · ${annual ? 'annual basis' : 'reporting period'} · NetSuite budget lines` }),
     el('h2', { id: 'report-title', text: levelName }),
     el('p', { class: 'report-scope', text: basisText + (activeFilters().length ? ' · ' + activeFilters().join(' · ') : '') }),
-    el('p', {}, chip(STATES[st].tone, STATES[st].label), el('span', { class: 'muted', text: ` ${isNA(x.budget) ? x.budget.reason : st === 'complete' ? 'Budget, actuals and commitments read completely; the figures below reconcile with their source.' : st === 'partial' ? (x.commitmentStatus?.text ?? ledger?.text ?? '') : ''}` }))));
+    el('p', {}, chip(STATES[st].tone, STATES[st].label), el('span', { class: 'muted', text: ` ${isNA(x.budget) ? x.budget.reason : st === 'complete' ? 'Budget, actuals and commitments read completely; the figures below reconcile with their source.' : st === 'partial' ? (x.commitmentStatus?.text ?? ledger?.text ?? '') : ''}` })),
+    source ? el('p', { class: 'caption budget-source', id: 'budget-drill-source', text: source }) : null,
+    over ? el('p', { class: 'caption', id: 'budget-drill-over' }, overBudgetChip(), el('span', { text: ` Total Forecast ${budText(x.totalForecast)} exceeds the ${annual ? 'full-year ' : ''}approved budget ${budText(x.budget)} by ${fmt(-valueOf(x.available))}.` })) : null));
   body.append(strip([
     [annual ? 'Budget (full year)' : 'Budget', budText(x.budget), isNA(x.budget) ? (x.budget.loading ? 'budget lines loading' : 'no budget lines read') : `${num(x.budgetLines.length)} budget line${x.budgetLines.length === 1 ? '' : 's'}`],
     ['Actuals', fmt(x.actual ?? null), annual ? 'fiscal year to date' : v.range.label],
     ['Hard Commitments', cm.text, 'open POs'],
     ['Total Forecast', budText(x.totalForecast), 'actuals + commitments'],
     [annual ? 'Remaining (annual)' : 'Remaining', budText(x.remaining), 'budget − actuals', valueOf(x.remaining) < 0 ? 'negative' : null],
-    [annual ? 'Budget Available (annual)' : 'Budget Available', budText(x.available), 'budget − Total Forecast', valueOf(x.available) < 0 ? 'negative' : null],
-    [annual ? 'Budget Available % (annual)' : 'Budget Available %', pctText(x.availablePct), 'available ÷ budget']
+    [annual ? 'Budget Available (annual)' : 'Budget Available', budText(x.available), over ? '▲ Over budget · budget − Total Forecast' : 'budget − Total Forecast', over ? 'negative' : null],
+    [annual ? 'Budget Available % (annual)' : 'Budget Available %', pctText(x.availablePct), over ? '▲ Over budget · available ÷ budget' : 'available ÷ budget', valueOf(x.availablePct) !== null && valueOf(x.availablePct) < 0 ? 'negative' : null]
   ]));
   const measureRow = y => [{ text: budText(y.budget), value: valueOf(y.budget) }, { text: fmt(y.actual ?? null), value: y.actual ?? null }, { text: commitShown(y).text, value: commitShown(y).value },
-    { text: budText(y.totalForecast), value: valueOf(y.totalForecast) }, { text: budText(y.available), value: valueOf(y.available), cls: valueOf(y.available) < 0 ? 'negative' : '' }, { text: pctText(y.availablePct), value: valueOf(y.availablePct) },
-    { node: chip(STATES[budgetRowState(y, ledger)].tone, STATES[budgetRowState(y, ledger)].label), text: STATES[budgetRowState(y, ledger)].label }];
+    { text: budText(y.totalForecast), value: valueOf(y.totalForecast) }, { text: budText(y.available), value: valueOf(y.available), cls: valueOf(y.available) !== null && valueOf(y.available) < 0 ? 'negative' : '' },
+    { text: pctText(y.availablePct), value: valueOf(y.availablePct), cls: valueOf(y.availablePct) !== null && valueOf(y.availablePct) < 0 ? 'negative' : '' },
+    { node: el('span', {}, chip(STATES[budgetRowState(y, ledger)].tone, STATES[budgetRowState(y, ledger)].label), valueOf(y.available) !== null && valueOf(y.available) < 0 ? overBudgetChip('▲ Over') : null),
+      text: STATES[budgetRowState(y, ledger)].label + (valueOf(y.available) !== null && valueOf(y.available) < 0 ? ' · Over budget' : '') }];
   const measureHeaders = [annual ? 'Budget (full year)' : 'Budget', annual ? 'Actuals (FY to date)' : 'Actuals', 'Hard Commitments', 'Total Forecast', 'Budget Available', 'Budget Available %', 'Status'];
   if (!account) {
     const items = group ? group.accounts : rep.groups;
@@ -889,10 +897,12 @@ function drawBudget(body) {
   body.append(section('How the budget is read', list([
     'Source: GET /api/v1/budget (the NetSuite budget records) and /api/v1/budget/lines?budgetId= through this server, read-only (scope budget:read). Only a complete read whose lines reconcile to the record’s line count and total is used.',
     'Lines are matched to the scope by natural account internal id (or number), period, entity, currency and budget version. Several versions are never combined.',
+    `Budget-to-entity mapping, verified from the data: ${source ?? (isNA(x.budget) ? x.budget.reason : 'no budget line names an entity.')} With All subsidiaries the budget is counted once, at the entity that holds it; it is applied to one entity only when that entity carries every in-scope IT posting and open PO of the fiscal year, and it is never split or allocated.`,
+    `Hard Commitments are the open purchase orders dated in ${fyLabel(v.fy)}.${outside ? ' ' + outside + '.' : ' Every open PO in scope is dated in it.'}`,
     annual ? 'The budget is the full-year amount NetSuite holds per natural account; it is never phased, pro-rated or converted. Actuals are the posted GL lines of the fiscal year to date.' : 'The period has its own budget lines in NetSuite.',
     'A figure that cannot be stated is N/A with its reason, never zero.'
   ])));
-  R.exports = { name: `Budget Report - ${levelName}`, scope: [['Basis', basisText], ['Level', levelName], ['Budget', valueOf(x.budget) ?? budText(x.budget)], ['Actuals', x.actual ?? ''], ['Hard Commitments', cm.value ?? cm.text],
+  R.exports = { name: `Budget Report - ${levelName}`, scope: [['Basis', basisText], ['Level', levelName], ['Budget source', source ?? (isNA(x.budget) ? x.budget.reason : '—')], ['Budget', valueOf(x.budget) ?? budText(x.budget)], ['Actuals', x.actual ?? ''], ['Hard Commitments', cm.value ?? cm.text],
     ['Total Forecast', valueOf(x.totalForecast) ?? budText(x.totalForecast)], ['Budget Available', valueOf(x.available) ?? budText(x.available)], ['Budget Available %', valueOf(x.availablePct) ?? pctText(x.availablePct)], ['Status', STATES[st].label], ['Generated', new Date().toISOString()]], tables: R.exportTables };
 }
 
@@ -1121,7 +1131,14 @@ function commitmentsSection(c, limit = null) {
   const rows = commitmentRows(list);
   R.exportTables.push({ name: 'PO commitments', primary: !limit, headers: COMMIT_HEADERS, rows });
   const shown = limit ? rows.slice(0, limit) : rows;
-  return section(`Outstanding PO commitments (${num(rows.length)} open POs)`,
+  // Open POs dated outside the selected fiscal year: validated out of its commitments, listed here so none is hidden.
+  const out = c.outsideFy;
+  const outsideRows = out?.count ? commitmentRows([...out.before.groups, ...out.after.groups, ...out.undated.groups]) : [];
+  if (outsideRows.length) R.exportTables.push({ name: 'Open POs outside the FY', headers: COMMIT_HEADERS, rows: outsideRows });
+  const outsideNode = outsideRows.length ? el('details', { class: 'outside-fy', id: 'po-outside-fy' },
+    el('summary', { text: `${outsideFyText(c)} — show ${num(outsideRows.length)} PO${outsideRows.length === 1 ? '' : 's'}` }),
+    dataTable({ headers: COMMIT_HEADERS, numeric: [6, 7, 8, 9], rows: outsideRows, onRow: cells => openTransactionIn({ transactionId: cells.tx.id, tranId: cells.tx.tranId, recordType: 'purchaseorder' }) })) : null;
+  return section(`Outstanding PO commitments (${num(rows.length)} open POs${c.window ? ` dated in ${c.window.label}` : ''})`, outsideNode,
     rows.length ? dataTable({ headers: COMMIT_HEADERS, numeric: [6, 7, 8, 9], rows: shown, onRow: cells => openTransactionIn({ transactionId: cells.tx.id, tranId: cells.tx.tranId, recordType: 'purchaseorder' }) }) : el('p', { class: 'empty', text: 'No approved, open IT purchase orders in scope.' }),
     limit && rows.length > limit ? el('button', { type: 'button', class: 'link-btn', text: `All ${rows.length} open POs →`, onclick: () => push({ pay: 'commitments', key: 'outstanding', label: 'Outstanding PO commitments' }) }) : null,
     el('p', { class: 'caption', text: 'Outstanding = the PO’s unbilled amount (NetSuite amountunbilled, base currency) for its in-scope IT lines, in CAD at the PO’s own CAD rate. Exact when every open PO line is in scope or nothing is billed yet; otherwise bounded, because billed and received quantities per line are not exposed. Receipts do not post for these POs, so partial receipts change nothing until billed.' }));
@@ -1216,7 +1233,7 @@ function payBreakdown(mode, data) {
     for (const r of data.poRows) add(r, 0, r.transactionId);
     const st = R.ctx.state;
     for (const g of groups.values()) {
-      const cm = poCommitments(g.rows, { documents: st.documents, filters: st.filters, vendors: st.vendors });
+      const cm = poCommitments(g.rows, { documents: st.documents, filters: st.filters, vendors: st.vendors, fy: R.ctx.view?.fy ?? null });
       Object.assign(g, { value: cm.high, low: cm.low, cm, missing: cm.unresolved, docs: new Set(cm.outstanding.map(x => x.id)) });
     }
   } else {
@@ -1338,7 +1355,7 @@ function drawPayments(body) {
     after.push(invoiceTable(list, INVOICE_FILTERS[filterKey]?.[0] ?? 'Bills'));
   } else if (top.pay === 'commitments') {
     const poRows = slices.length ? st.poRows.filter(r => inSlices(r, slices)) : st.poRows;
-    const cs = slices.length ? poCommitments(poRows, { documents: st.documents, filters: st.filters, vendors: st.vendors }) : c;
+    const cs = slices.length ? poCommitments(poRows, { documents: st.documents, filters: st.filters, vendors: st.vendors, fy: R.ctx.view?.fy ?? null }) : c;
     levelRows = cs.outstanding.flatMap(g => g.rows); headList = cs; mode = 'commitments'; modeData = { poRows };
     after.push(formulaFacts(), () => payBreakdown(mode, modeData), commitmentsSection(cs));
     if (cs.pendingApproval.length) {

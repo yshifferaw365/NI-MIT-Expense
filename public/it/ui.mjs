@@ -203,13 +203,20 @@ export function panel(ctx, spec) {
  * comparison where real comparison data exists, the note, and How calculated / View details. While loading, the
  * value area is a skeleton with the text “Loading…”; unavailable shows N/A with its reason. Never a zero stand-in.
  */
+/** The Over Budget indicator: an icon and a label beside the red figure, never colour alone. */
+export const overBudgetChip = (text = '▲ Over budget') => el('span', { class: 'chip critical over-chip', text });
 export function kpiCard(kpi, { spark, onDetails, detailsLabel = 'View details →' } = {}) {
   const st = kpi.status ?? null;
   const loading = Boolean(kpi.value?.loading);
+  // over: a negative Budget Available (or %) — the total forecast exceeds the approved budget. Shown in red with the
+  // Over Budget indicator and what it is measured against.
+  const over = kpi.over === true && typeof kpi.value === 'number' && kpi.value < 0;
+  const vcls = 'kpi-value' + (over ? ' negative' : '');
   const value = loading ? el('div', { class: 'kpi-value kpi-loading', title: kpi.value.reason }, el('span', { class: 'skeleton-text', text: 'Loading…' }))
     : isNA(kpi.value) ? naBlock(kpi.value, true)
-      : kpi.format === 'pct' ? el('div', { class: 'kpi-value', text: pct(kpi.value, 1) })
-        : el('div', { class: 'kpi-value', text: cad(kpi.value, true), title: cad(kpi.value) });
+      : kpi.format === 'pct' ? el('div', { class: vcls, text: pct(kpi.value, 1) })
+        : el('div', { class: vcls, text: cad(kpi.value, true), title: cad(kpi.value) });
+  const overLine = over ? el('div', { class: 'kpi-over', role: 'note' }, overBudgetChip(), kpi.overText ? el('span', { text: ' ' + kpi.overText }) : null) : null;
   // The exact value is always visible beneath the compact one, so a reader can reconcile it to the report.
   const exact = typeof kpi.value === 'number' && kpi.format !== 'pct' ? el('div', { class: 'kpi-exact', text: cad(kpi.value) }) : null;
   // A trend only where there is real comparison data (e.g. the same period one year earlier); spend up is shown in
@@ -217,17 +224,18 @@ export function kpiCard(kpi, { spark, onDetails, detailsLabel = 'View details �
   const change = typeof kpi.change === 'number'
     ? el('div', { class: 'kpi-change ' + (kpi.change >= 0 ? 'up' : 'down') }, el('strong', { class: 'trend-pill', text: signedPct(kpi.change) }), el('span', { text: ' ' + kpi.changeLabel }))
     : kpi.changeLabel ? el('div', { class: 'kpi-change muted', text: kpi.changeLabel }) : null;
-  const secondary = kpi.secondary ? el('div', { class: 'kpi-secondary' }, el('span', { text: kpi.secondary.label + ': ' }),
-    el('strong', { text: typeof kpi.secondary.value === 'number' ? cad(kpi.secondary.value, true) : kpi.secondary.text ?? NA_LABEL, title: typeof kpi.secondary.value === 'number' ? cad(kpi.secondary.value) : '' })) : null;
+  const secondary = kpi.secondary ? el('div', { class: 'kpi-secondary', title: kpi.secondary.title ?? null }, el('span', { text: kpi.secondary.label + ': ' }),
+    el('strong', { class: kpi.secondary.negative ? 'negative' : null, text: typeof kpi.secondary.value === 'number' ? cad(kpi.secondary.value, true) : kpi.secondary.text ?? NA_LABEL, title: typeof kpi.secondary.value === 'number' ? cad(kpi.secondary.value) : '' }),
+    kpi.secondary.negative ? el('span', { text: ' ' }) : null, kpi.secondary.negative ? overBudgetChip() : null) : null;
   const status = st ? el('div', { class: 'kpi-status', title: st.text }, chip(st.tone, st.label), el('span', { class: 'kpi-status-text', text: st.text })) : null;
   const formula = el('p', { class: 'kpi-formula-text', hidden: true, text: kpi.formula ?? '' });
   const how = el('button', { type: 'button', class: 'kpi-formula', 'aria-expanded': 'false', title: kpi.formula ?? '', text: 'How calculated' });
   how.addEventListener('click', () => { const open = formula.hidden; formula.hidden = !open; how.setAttribute('aria-expanded', String(open)); });
-  return el('article', { class: 'card kpi' + (isNA(kpi.value) && !loading ? ' is-na' : '') + (loading ? ' is-loading' : '') + (kpi.partial ? ' is-partial' : '') + (st ? ' state-' + st.state : ''), 'data-kpi': kpi.id ?? null, 'aria-busy': loading ? 'true' : null },
+  return el('article', { class: 'card kpi' + (isNA(kpi.value) && !loading ? ' is-na' : '') + (loading ? ' is-loading' : '') + (kpi.partial ? ' is-partial' : '') + (over ? ' is-over' : '') + (st ? ' state-' + st.state : ''), 'data-kpi': kpi.id ?? null, 'data-over': over ? 'true' : null, 'aria-busy': loading ? 'true' : null },
     el('div', { class: 'kpi-head' }, el('span', { class: 'kpi-icon' }, icon(kpi.icon, 18)), el('span', { class: 'kpi-label', text: kpi.label })),
     // The reporting basis of the figure (e.g. full-year budget vs year-to-date actuals), so different bases are never read as one.
     kpi.basis ? el('div', { class: 'kpi-basis', title: kpi.basis.title ?? kpi.basis.text }, el('b', { text: kpi.basis.tag + ' · ' }), el('span', { text: kpi.basis.text })) : null,
-    value, exact, secondary, change, status,
+    value, exact, overLine, secondary, change, status,
     kpi.note ? el('div', { class: 'kpi-note', text: kpi.note }) : isNA(kpi.value) && !loading ? el('div', { class: 'kpi-note', text: kpi.value.reason }) : null,
     spark ?? null,
     formula,

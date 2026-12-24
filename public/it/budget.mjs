@@ -6,7 +6,7 @@
 // its line id), for exactly one natural account; the scope total is checked against the lines it is made of. This
 // file holds no account or amount.
 import { accountPath } from './accounts.mjs';
-import { formatDate, isNA, itAccount, loadingValue, na } from './model.mjs';
+import { formatDate, isItActual, isNA, itAccount, itCad, loadingValue, na } from './model.mjs';
 import { budgetPosition, commitmentStatus, poCommitments } from './payments.mjs';
 
 /** Labels of the NetSuite segments a budget line may carry (lib/budget-source.mjs BUDGET_SEGMENTS), for the line report. */
@@ -47,6 +47,113 @@ export function budgetSourceProblem(source) {
   return null;
 }
 
+// ---------- budget-to-entity mapping ----------
+// NetSuite can hold the approved budget at one entity (for example a consolidation or head-office entity) while the
+// expenditure it covers posts at other entities. The budget lines name the entity that holds them; the GL and PO lines
+// name the entity they post at. The mapping is verified from those fields only, every time, never configured or typed:
+//  - All entities: the budget counts once, at the entity that holds it (each line once, by line id); budgets held at
+//    two entities for the same natural account are not added when one of them has no IT postings of its own (it may
+//    consolidate the other), because that could count one budget twice.
+//  - One entity filtered: its own budget lines, if it holds any. A budget held at another single entity applies to it
+//    only when it carries every in-scope IT posting and open PO line of the fiscal year (and the holding entity none):
+//    then the whole budget covers that entity alone and nothing is allocated. Otherwise the budget is N/A for it, with
+//    the entities and shares the data shows; no share of a budget is ever estimated.
+const ENTITY_NONE = '(no entity on the line)';
+const share = (part, whole) => (whole ? `${(100 * part / whole).toFixed(1)}%` : '—');
+const quoteList = (list, max = 3) => `${list.slice(0, max).map(x => `“${x}”`).join(', ')}${list.length > max ? ` and ${list.length - max} more` : ''}`;
+const plural = (n, one, many = one + 's') => `${n.toLocaleString('en-CA')} ${n === 1 ? one : many}`;
+
+/**
+ * Where the scope's IT spend posts, by entity, in a window (the selected fiscal year): the evidence the budget-to-entity
+ * mapping is verified against. rows: GL lines of all entities, no filters; poRows: purchase-order lines; complete: every
+ * GL month and the PO lines of the window have loaded (an entity list read so far can only grow).
+ * Returns { window, complete, posting: Map(entity → { lines, cad }), commitments: Map(entity → lines), lines, cad,
+ * entities }: cad is the absolute CAD equivalent, so a credit never hides an entity's share.
+ */
+export function budgetEntityEvidence({ rows = [], poRows = [], mapping, window, complete = false } = {}) {
+  const posting = new Map(), commitments = new Map();
+  let lines = 0, cad = 0;
+  const inWindow = r => Boolean(r.tranDate) && r.tranDate >= window.from && r.tranDate <= window.to;
+  for (const r of rows) {
+    if (!inWindow(r) || !isItActual(r, mapping)) continue;
+    const k = r.subsidiary || ENTITY_NONE, c = Math.abs(itCad(r) ?? 0);
+    const e = posting.get(k) ?? { lines: 0, cad: 0 };
+    e.lines += 1; e.cad += c; posting.set(k, e);
+    lines += 1; cad += c;
+  }
+  for (const r of poRows) {
+    if (r.recordType !== 'purchaseorder' || r.isClosed === true || !inWindow(r) || !itAccount(r, mapping)) continue;
+    const k = r.subsidiary || ENTITY_NONE;
+    commitments.set(k, (commitments.get(k) ?? 0) + 1);
+  }
+  const entities = [...new Set([...posting.keys(), ...commitments.keys()])].sort((a, b) => (posting.get(b)?.cad ?? 0) - (posting.get(a)?.cad ?? 0) || a.localeCompare(b));
+  return { window, complete, posting, commitments, lines, cad: Math.round(cad * 100) / 100, poLines: [...commitments.values()].reduce((t, n) => t + n, 0), entities };
+}
+
+/**
+ * The budget-to-entity mapping of the matched budget lines (scope accounts, period window) for an entity filter.
+ * Returns { lines, mapping } (lines: the budget lines that apply) or { problem: N/A or Loading, mapping }.
+ * mapping: { state: own | held | applied | separate | duplicate | not-applicable | verifying | unverified, holders,
+ * holder, entity, entities, label, ... } — label is the source line shown wherever the budget is.
+ */
+export function budgetEntityMapping(scoped, entity, evidence = null) {
+  const holders = [...new Set(scoped.map(r => r.subsidiary).filter(Boolean))].sort();
+  const ev = evidence;
+  const fy = ev?.window?.label ?? 'the fiscal year';
+  const posts = e => Boolean(ev && (ev.posting.has(e) || ev.commitments.has(e)));
+  const base = { holders, holder: holders.length === 1 ? holders[0] : null, entity: entity || null, entities: ev?.entities ?? null, evidence: ev ? { lines: ev.lines, poLines: ev.poLines, complete: ev.complete, window: ev.window } : null };
+  const spread = () => (ev?.entities?.length ? ` IT actuals and open POs in ${fy}${ev.complete ? '' : ' (read so far)'} are at ${plural(ev.entities.length, 'entity', 'entities')}.` : '');
+  if (!holders.length) return { lines: scoped, mapping: { ...base, state: 'none', label: null } };
+  if (!entity) {
+    if (holders.length === 1) {
+      const h = holders[0];
+      const own = ev && ev.complete && !posts(h) ? ' (no IT postings of its own: a budget-holding entity)' : '';
+      return { lines: scoped, mapping: { ...base, state: 'held', label: `Approved budget held at “${h}”${own}, counted once.${spread()}` } };
+    }
+    // Several holders: the same natural account budgeted at an entity without IT postings and at another entity could
+    // be one budget held twice (consolidated and local). Verified from the postings; never added while unverified.
+    const byAccount = new Map();
+    for (const r of scoped) { const k = r.accountId ?? r.accountNumber; const set = byAccount.get(k) ?? new Set(); set.add(r.subsidiary); byAccount.set(k, set); }
+    const shared = [...byAccount.values()].filter(set => set.size > 1);
+    if (!shared.length) return { lines: scoped, mapping: { ...base, state: 'separate', label: `Approved budget held at ${quoteList(holders)}, each natural account at one entity, each line counted once.${spread()}` } };
+    const silent = holders.filter(h => !posts(h));
+    if (!ev || (!ev.complete && silent.length)) {
+      return { problem: loadingValue(`Verifying the budget-to-entity mapping: the budget lines of ${plural(shared.length, 'natural account')} are held at more than one entity (${quoteList(holders)}), and the IT postings that show whether one of them consolidates another are still loading.`), mapping: { ...base, state: 'verifying', label: null } };
+    }
+    if (silent.length) {
+      return { problem: na(`The budget lines of ${plural(shared.length, 'natural account')} are held both at ${quoteList(silent)}, which has no IT postings in ${fy}, and at ${quoteList(holders.filter(h => !silent.includes(h)))}. If one consolidates the other, adding them would count one budget twice, so they are not added; this is not a zero budget.`,
+        'Filter one entity to see its own budget, or Finance confirms in NetSuite that these budgets are separate.'), mapping: { ...base, state: 'duplicate', label: null } };
+    }
+    return { lines: scoped, mapping: { ...base, state: 'separate', label: `Approved budget held at ${quoteList(holders)}, each with IT postings of its own; each line counted once.${spread()}` } };
+  }
+  if (holders.includes(entity)) return { lines: scoped.filter(r => r.subsidiary === entity), mapping: { ...base, state: 'own', holder: entity, label: `Approved budget held at “${entity}” (its own budget lines).` } };
+  const needs = `Choose All subsidiaries to compare the whole budget with every entity it covers (counted once), or Finance records the budget of “${entity}” in NetSuite.`;
+  if (holders.length > 1) {
+    return { problem: na(`The approved budget lines of this period are held at ${quoteList(holders)}, not at “${entity}”. The dashboard does not allocate a budget to another entity; this is not a zero budget.`, needs), mapping: { ...base, state: 'not-applicable', label: null } };
+  }
+  const h = holders[0];
+  if (!ev) return { problem: na(`The approved budget lines of this period are held at “${h}”, not at “${entity}”, and the IT postings needed to verify whether that budget covers “${entity}” alone are not available. This is not a zero budget.`, needs), mapping: { ...base, state: 'unverified', label: null } };
+  const others = ev.entities.filter(e => e !== entity);
+  const mine = ev.posting.get(entity) ?? { lines: 0, cad: 0 };
+  if (others.length) {
+    const hPosts = posts(h) ? '' : `, which has no IT postings of its own in ${fy}`;
+    const rest = others.filter(e => e !== h);
+    return {
+      problem: na(`No budget for “${entity}” alone: “${entity}” carries ${share(mine.cad, ev.cad)} of the posted IT actuals (absolute CAD, ${plural(mine.lines, 'GL line')}) and ${plural(ev.commitments.get(entity) ?? 0, 'open PO line')} of ${plural(ev.poLines, 'open PO line')} in ${fy}${ev.complete ? '' : ' (read so far)'}; IT actuals and open POs are at ${plural(ev.entities.length, 'entity', 'entities')}, the rest at ${quoteList(rest)}. The approved IT budget is held at “${h}”${hPosts} and covers them all. NetSuite states no allocation of this budget to entities, so none is made and Budget Available is not computed for “${entity}”. This is not a zero budget.`, needs),
+      mapping: { ...base, state: 'not-applicable', label: null, share: ev.cad ? mine.cad / ev.cad : null, others }
+    };
+  }
+  if (!posts(entity)) {
+    if (!ev.complete) return { problem: loadingValue(`Verifying whether the approved budget held at “${h}” covers “${entity}”: IT postings of ${fy} are still loading.`), mapping: { ...base, state: 'verifying', label: null } };
+    return { problem: na(`The approved budget lines of this period are held at “${h}”; “${entity}” has no IT postings or open POs in ${fy}, so nothing shows that this budget is for “${entity}”. This is not a zero budget.`, needs), mapping: { ...base, state: 'not-applicable', label: null } };
+  }
+  if (!ev.complete) return { problem: loadingValue(`Verifying whether the approved budget held at “${h}” covers “${entity}” alone: IT postings of ${fy} are still loading (so far all at “${entity}”).`), mapping: { ...base, state: 'verifying', label: null } };
+  return {
+    lines: scoped,
+    mapping: { ...base, state: 'applied', holder: h, label: `Approved budget held at “${h}”, applied to “${entity}” in full: every in-scope IT posting (${plural(mine.lines, 'GL line')}) and open PO line (${plural(ev.commitments.get(entity) ?? 0, 'line')}) of ${fy} is at “${entity}”, and “${h}” has none, so the whole budget covers “${entity}” alone. Nothing is allocated or split.` }
+  };
+}
+
 /**
  * The approved budget of the period for the scope's natural accounts.
  * source: { state, rows, complete, fromDate, toDate, budgets, excludedAccounts, ... } from /api/budget.
@@ -55,7 +162,7 @@ export function budgetSourceProblem(source) {
  * reconciliation: { lines, lineTotal, accountTotal, ok }, outside: [accounts under the root not in the scope] }.
  * state: loading | unavailable | needs-version | partial | ok. total is a number only when every account matched exactly.
  */
-export function budgetFor(source, { accounts = [], range, filters = {}, version = null, root = null } = {}) {
+export function budgetFor(source, { accounts = [], range, filters = {}, version = null, root = null, entities = null } = {}) {
   const empty = (state, value, extra = {}) => ({ state, total: value, byAccount: new Map(accounts.map(a => [a.id, value])), noLine: new Set(), versions: [], matched: [], notes: [], ...extra });
   const problem = budgetSourceProblem(source);
   if (problem) return empty(problem.loading ? 'loading' : 'unavailable', problem);
@@ -81,9 +188,16 @@ export function budgetFor(source, { accounts = [], range, filters = {}, version 
     return empty('unavailable', na(`No approved budget is recorded in NetSuite for ${formatDate(from)} – ${formatDate(to)}${held.length ? ` (budgets are held for ${held.join(', ')})` : ''}. This is not a zero budget.`, 'Choose a year that has an approved budget, or Finance records one in NetSuite.'));
   }
 
-  // Entity and ledger currency: matched on the lines' own fields; a line without the field cannot be matched, and a
-  // budget held for another entity or currency is not allocated to the one filtered.
-  for (const [key, field, label] of [['subsidiary', 'subsidiary', 'entity'], ['currency', 'currency', 'currency']]) {
+  // Entity: the budget-to-entity mapping, verified from the budget lines' own entity and where the IT spend posts
+  // (budgetEntityMapping). A line without an entity cannot be matched to an entity filter.
+  const inScope = lines.filter(accountOf);
+  if (filters.subsidiary && inScope.some(r => !r.subsidiary)) return empty('unavailable', na(`Budget lines carry no entity, so a budget for the entity “${filters.subsidiary}” cannot be matched.`, 'Clear the entity filter, or the budget source provides the entity on each line.'));
+  const mapped = budgetEntityMapping(inScope, filters.subsidiary, entities);
+  if (mapped.problem) return empty(mapped.problem.loading ? 'loading' : 'unavailable', mapped.problem, { entity: mapped.mapping });
+  // An entity's own budget: its lines only (scope accounts and the accounts under the scope parent alike).
+  if (mapped.mapping.state === 'own') lines = lines.filter(r => r.subsidiary === filters.subsidiary);
+  // Ledger currency: matched on the lines' own field; a budget held in another currency is not converted.
+  for (const [key, field, label] of [['currency', 'currency', 'currency']]) {
     if (!filters[key]) continue;
     const scoped = lines.filter(accountOf);
     if (scoped.some(r => !r[field])) return empty('unavailable', na(`Budget lines carry no ${label}, so a budget for the ${label} “${filters[key]}” cannot be matched.`, `Clear the ${label} filter, or the budget source provides the ${label} on each line.`));
@@ -142,7 +256,7 @@ export function budgetFor(source, { accounts = [], range, filters = {}, version 
   // The spans the budget is held for when it runs beyond the period (e.g. one annual line), so the page can offer the
   // period that contains them.
   const spans = [...new Set([...beyond.values()].map(x => x.from + '|' + x.to))].map(k => { const [f, t] = k.split('|'); return { from: f, to: t }; });
-  const extra = { versions, version: versions.length > 1 ? version : versions[0] ?? null, matched: rows, notes, reconciliation, outside: [...outside.values()], beyond: beyond.size, spans };
+  const extra = { versions, version: versions.length > 1 ? version : versions[0] ?? null, matched: rows, notes, reconciliation, outside: [...outside.values()], beyond: beyond.size, spans, entity: mapped.mapping };
   const otherExcluded = excludedHere.filter(e => !(e.accountId ? byId.get(e.accountId) : byNumber.get(String(e.accountNumber))));
   let total;
   if (outside.size) {
@@ -287,7 +401,7 @@ export function budgetReport(view, { result, total: totalBudget, basis = 'annual
     if (a) { const l = poByAccount.get(a.id) ?? []; l.push(r); poByAccount.set(a.id, l); }
   }
   const measures = (budget, actual, rows) => {
-    const cm = poCommitments(rows, { documents, filters: f, vendors, mapping });
+    const cm = poCommitments(rows, { documents, filters: f, vendors, mapping, fy: view.fy ?? null });
     const status = commitmentStatus(cm, { poLoaded });
     const exact = cm.low !== null && status.state !== 'loading';
     const pos = budgetPosition({ budget, actual, commitments: exact ? cm : { low: null, high: null }, basis });

@@ -10,9 +10,9 @@ import {
   NA_LABEL, STAGES, buildItView, itCad, fiscalYearOf, fyLabel, isItActual, isNA, itAccount,
   itAccountIds, itAccounts, currentMapping, loadPlan, periodOptions, periodRange, stageOf, vendorOf, formatDate, fiscalMonths, fiscalRange, monthLabel, na
 } from './model.mjs';
-import { budgetFor, budgetOfAccounts, budgetReport } from './budget.mjs';
+import { budgetEntityEvidence, budgetFor, budgetOfAccounts, budgetReport } from './budget.mjs';
 import { RENDERERS, budgetReportOf, planningTotal } from './views.mjs';
-import { applyPayments, documentsNeeded, paymentPosition, reconcileYear } from './payments.mjs';
+import { applyPayments, commitmentWindow, documentsNeeded, paymentPosition, reconcileYear } from './payments.mjs';
 import { diagnoseMissingCad, diagnosisMemory } from './evidence.mjs';
 import { indexTransactions, readableLines, recordLabel } from './drill.mjs';
 import { closeReport, isReportOpen, openReport, refreshReport } from './report.mjs';
@@ -324,9 +324,23 @@ async function loadBudget({ refresh = false } = {}) {
   }
   scheduleRender();
 }
+/**
+ * Where the scope's IT spend posts, by entity, in the selected fiscal year (all entities, no filters): the evidence the
+ * budget-to-entity mapping is verified against (budget.mjs budgetEntityEvidence). From the lines already loaded; no
+ * request of its own. Complete once every GL month and the purchase-order lines have loaded.
+ */
+let entityMemo = { sig: '', ev: null };
+function entityEvidence(mapping) {
+  const current = state.chunks.current;
+  const pos = [state.po, ...(state.poExtra ?? [])].filter(Boolean);
+  const complete = current.length > 0 && current.every(c => c.done) && pos.length > 0 && pos.every(c => c.done);
+  const sig = [FISCAL.startMonth, state.fy, state.rows.length, state.poRows.length, complete, IT_MAPPING.parent, mapping.accounts.map(a => a.id).join(',')].join('|');
+  if (entityMemo.sig !== sig) entityMemo = { sig, ev: budgetEntityEvidence({ rows: state.rows, poRows: state.poRows, mapping, window: commitmentWindow(state.fy), complete }) };
+  return entityMemo.ev;
+}
 /** The budget figure for the view: the scope's matched budget, narrowed to the account filters in force. */
 function budgetOfView(v, f = state.filters) {
-  const result = budgetFor(state.budget, { accounts: v.mapping.accounts, range: v.range, filters: f, version: state.budgetVersion, root: v.mapping.parent });
+  const result = budgetFor(state.budget, { accounts: v.mapping.accounts, range: v.range, filters: f, version: state.budgetVersion, root: v.mapping.parent, entities: entityEvidence(v.mapping) });
   v.budget = result;
   // Budget lines are by natural account, period, entity and currency: other filters cannot be applied to them.
   const other = ['project', 'region', 'source', 'search'].filter(k => f[k]);
@@ -803,6 +817,8 @@ const ctx = {
     else location.hash = '#budgetreport';
   },
   /** Chooses a reporting period of the selected year (e.g. the full fiscal year that contains an annual budget). */
+  /** Sets one filter (e.g. clears the entity filter to compare the budget on its own scope) and redraws. */
+  setFilter: (key, value) => { if (!(key in state.filters)) return; state.filters[key] = String(value ?? ''); state.explorer.page = 0; render(); },
   setPeriod: period => { if (!periodOptions(state.fy, FISCAL.startMonth).some(([k]) => k === period)) return; state.period = period; state.explorer.page = 0; render(); },
   yearChecks: () => [...state.yearChecks.values()].sort((a, b) => b.fy - a.fy || a.startMonth - b.startMonth),
   /** Loads each listed year since the NetSuite cutover in turn (closed months come from the session cache), so each is reconciled. */
@@ -875,16 +891,30 @@ let lastPriorState = '';
  * the filters in force. It is the Full fiscal year view itself (same lines, same rules), kept while nothing it depends on
  * changes. Never a phased or pro-rated budget.
  */
-let annualMemo = { sig: '', full: null };
-function fullYearView() {
+const annualMemo = new Map(); // filters → { sig, full }: the filters in force, and the same without the entity filter
+function fullYearView(filters = state.filters) {
+  const key = JSON.stringify(filters);
   const sig = [FISCAL.startMonth, state.fy, TODAY, state.requests, state.loading, state.rows.length, state.poRows.length, state.documents.size, state.vendors.size,
     chainOrder().filter(c => c.done).length, state.budget?.key, state.budget?.state, state.budget?.complete, state.budget?.fetchedAt, state.budgetVersion,
-    JSON.stringify(state.filters), IT_MAPPING.parent, itAccountIds().join(','), state.sources?.budget?.httpStatus ?? ''].join('|');
-  if (annualMemo.sig === sig && annualMemo.full) return annualMemo.full;
-  const full = buildItView(viewInput({ period: 'full' }));
-  applyPayments(full, paymentPosition(full, { headers: state.vendors, documents: state.documents, poRows: state.poRows, filters: state.filters, budget: budgetOfView(full) }));
-  annualMemo = { sig, full };
+    key, IT_MAPPING.parent, itAccountIds().join(','), state.sources?.budget?.httpStatus ?? ''].join('|');
+  const memo = annualMemo.get(key);
+  if (memo?.sig === sig && memo.full) return memo.full;
+  const full = buildItView(viewInput({ filters, period: 'full' }));
+  applyPayments(full, paymentPosition(full, { headers: state.vendors, documents: state.documents, poRows: state.poRows, filters, budget: budgetOfView(full, filters) }));
+  if (annualMemo.size > 4) annualMemo.clear();
+  annualMemo.set(key, { sig, full });
   return full;
+}
+/**
+ * With an entity filter whose budget is held at another entity and is not verified as that entity's alone, the budget's
+ * own scope: the same full fiscal year without the entity filter (the budget counted once, against every entity it
+ * covers). Shown beside the entity's N/A, labelled as the consolidated comparison; never as the entity's own figure.
+ */
+function consolidatedOf(full) {
+  if (!state.filters.subsidiary || full?.budget?.entity?.state !== 'not-applicable') return null;
+  const all = fullYearView({ ...state.filters, subsidiary: '' });
+  const pos = all.payments.position;
+  return typeof pos.budget === 'number' ? { budget: pos.budget, available: pos.available, availablePct: pos.availablePct, totalForecast: pos.totalForecast, label: all.budget?.entity?.label ?? null, entities: all.budget?.entity?.entities ?? null } : null;
 }
 /**
  * The budget basis of the view. The period's own budget when NetSuite states one for it exactly (the full fiscal year, or
@@ -915,7 +945,8 @@ function render({ keepFocus } = {}) {
   applyPayments(view, paymentPosition(view, { headers: state.vendors, documents: state.documents, poRows: state.poRows, filters: state.filters, planning: planningTotal(ctx), budget: b.budget, basis: b.basis }));
   const full = b.full ?? view;
   view.annual = { view: full, sameWindow: b.sameWindow, basis: b.basis, fy: full.fy, from: full.range.from, to: full.range.nominalTo, actualsTo: full.range.to,
-    budget: full.payments.position.budget, result: full.budget, position: full.payments.position, payments: full.payments, actual: full.actual.cad };
+    budget: full.payments.position.budget, result: full.budget, position: full.payments.position, payments: full.payments, actual: full.actual.cad,
+    consolidated: consolidatedOf(b.full ?? (view.range.period === 'full' ? view : null)) };
   noteYearCheck();
   // The prior-year comparison state (not loaded, loading, available, unavailable) is on the page for styling and
   // tests; an open report follows it when it changes.

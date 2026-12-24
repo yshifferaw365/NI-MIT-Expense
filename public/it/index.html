@@ -359,6 +359,11 @@ thead th{position:sticky;top:0;z-index:1;background:var(--charcoal);color:#fff;b
 thead th .sort{color:#fff}
 td.num,th.num{text-align:right;font-variant-numeric:tabular-nums;white-space:nowrap}
 td.negative{color:var(--critical)}
+.kpi-value.negative,.kpi-secondary strong.negative{color:var(--critical)}
+.kpi-over{display:flex;align-items:center;gap:4px;flex-wrap:wrap;font-size:12px;color:var(--critical);margin:2px 0 4px}
+.over-chip{white-space:nowrap}
+.kpi.is-over{--kpi-accent:var(--critical);--kpi-bg:#fef3f2}
+.budget-source{margin:4px 0 0}
 td.memo{max-width:260px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 tr.clickable{cursor:pointer}
 tbody tr:nth-child(even) td{background:#f5f7f9}

@@ -181,7 +181,7 @@ test('budget guards: no budget for the period, another entity, a repeated line, 
   // An entity that holds no budget line: N/A, never 0.
   const entity = budgetFor(okSource(base), { accounts: accounts(), range: full, filters: { subsidiary: 'Syn Sub Z' }, root });
   assert.ok(isNA(entity.total));
-  assert.match(entity.total.reason, /held for the entity “Syn Sub A”, not for “Syn Sub Z”/);
+  assert.match(entity.total.reason, /held at “Syn Sub A”, not at “Syn Sub Z”.*not a zero budget/);
   // A line on an account under the scope parent that is not in the scope: the scope budget would be understated.
   const outside = budgetFor(okSource([...base, annual('9199', 50, { accountNumber: '7199', accountName: `${root} : Syn Unposted` })]), { accounts: accounts(), range: full, root });
   assert.ok(isNA(outside.total));
