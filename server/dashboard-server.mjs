@@ -16,7 +16,8 @@ import { LINES_PATH, MiddlewareError, middlewareGet, readMiddlewareConfig } from
 import { MONTH_PATTERN, createDiscovery, isoToday } from './account-discovery.mjs';
 import { BUDGET_HEADERS_PATH, BUDGET_LINES_PATH, BUDGET_SCOPE, budgetLineSpan, normalizeBudgetHeader, normalizeBudgetLines, readBudgetPages, reconcileBudgetTotal } from '../lib/budget-source.mjs';
 import { createOwnershipService } from './budget-ownership.mjs';
-import { portHolders, portReleased, stopOlder } from './older-server.mjs';
+import { portHolders, portReleased, startedWithToken, stopOlder } from './older-server.mjs';
+import { checkCode, readAccessToken, sameToken, tokenDigest, tokenSummary } from './access-token.mjs';
 
 // Per middleware request; the browser pages with `cursor`. 1000 is the middleware's own maximum (larger values are capped
 // to it), so a closed month is read in half the requests of 500-line pages.
@@ -418,14 +419,14 @@ async function checkSource(config, path, fetchFn, scope = 'budget:read') {
   }
 }
 
-function digest(value) {
-  return createHash('sha256').update(value).digest();
-}
-
 function isAuthorized(req, expectedTokenDigest) {
   const match = /^Bearer (.+)$/.exec(req.headers.authorization ?? '');
-  return Boolean(match) && timingSafeEqual(digest(match[1]), expectedTokenDigest);
+  return Boolean(match) && timingSafeEqual(tokenDigest(match[1]), expectedTokenDigest);
 }
+// The dashboard marks the 401 it sends for a token it checked and rejected. A 401 without this header came from
+// something in front of the dashboard (in a codespace, GitHub's private-port sign-in), so the sign-in page can say
+// that the token was not checked instead of calling it wrong.
+const TOKEN_REJECTED = { 'WWW-Authenticate': 'Bearer', 'X-Dashboard-Auth': 'rejected' };
 
 // Administration → Financial Configuration (server/budget-ownership.mjs). Reading the mappings needs the dashboard
 // access token; changing them also needs the person's own Finance token (X-Finance-Token) and the role for the action.
@@ -480,11 +481,7 @@ function sendPacked(res, packed, headers = {}) {
 
 export function createDashboardHandler(env, { fetchFn = fetch, readStatic = file => readFile(file), retryDelaysMs = DOCUMENT_RETRY_DELAYS_MS, ownershipOptions = {} } = {}) {
   const config = readMiddlewareConfig(env); // fail fast on missing/unsafe middleware settings
-  const token = env.DASHBOARD_ACCESS_TOKEN?.trim();
-  if (!token || token.length < 32) {
-    throw new Error('Set DASHBOARD_ACCESS_TOKEN (at least 32 characters) as a private secret before starting the dashboard.');
-  }
-  const expectedTokenDigest = digest(token);
+  const expectedTokenDigest = tokenDigest(readAccessToken(env)); // trimmed, at least 32 characters; never generated
   const discovery = createDiscovery();
   // Recent middleware answers, compressed, in this process's memory only (DASHBOARD_RESPONSE_CACHE=off disables it).
   const cacheOn = env.DASHBOARD_RESPONSE_CACHE !== 'off';
@@ -506,7 +503,7 @@ export function createDashboardHandler(env, { fetchFn = fetch, readStatic = file
     if (!isRead && p !== PROPOSALS_PATH && !action) return send(res, 404, { error: 'Not found.' });
     const method = isRead ? 'GET' : 'POST';
     if (req.method !== method) return send(res, 405, { error: `Only ${method} is allowed here.` }, { Allow: method });
-    if (!isAuthorized(req, expectedTokenDigest)) return send(res, 401, { error: 'Unauthorized.' }, { 'WWW-Authenticate': 'Bearer' });
+    if (!isAuthorized(req, expectedTokenDigest)) return send(res, 401, { error: 'Unauthorized.' }, TOKEN_REJECTED);
     if (p === OWNERSHIP_PATH) return send(res, 200, ownership.state());
     if (!ownership.config.enabled) return send(res, 503, { error: ownership.config.reason });
     const user = ownership.userFor(req.headers['x-finance-token']);
@@ -559,7 +556,7 @@ export function createDashboardHandler(env, { fetchFn = fetch, readStatic = file
 
     if (!['/api/lines', '/api/transactions', '/api/documents', '/api/sources', '/api/meta', '/api/accounts', '/api/periods', '/api/periods/count', '/api/budget', '/api/budget/progress'].includes(url.pathname)) return send(res, 404, { error: 'Not found.' });
     if (!isAuthorized(req, expectedTokenDigest)) {
-      return send(res, 401, { error: 'Unauthorized.' }, { 'WWW-Authenticate': 'Bearer' });
+      return send(res, 401, { error: 'Unauthorized.' }, TOKEN_REJECTED);
     }
     // When the browser cancels a request (another year or scope was chosen), the middleware request is cancelled too.
     const gone = new AbortController();
@@ -788,7 +785,9 @@ export function createDashboardHandler(env, { fetchFn = fetch, readStatic = file
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   try {
-    const handler = createDashboardHandler(process.env);
+    const handler = createDashboardHandler(process.env); // fails here, before the port is touched, without a token
+    const token = readAccessToken(process.env);
+    const switchToken = process.argv.includes('--switch-token');
     const host = process.env.HOST || '127.0.0.1';
     const port = Number(process.env.PORT || 8080);
     const server = http.createServer((req, res) => {
@@ -800,14 +799,30 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
     // The port is often still held by an older copy of this server: one started before the last update (in a
     // codespace, by postAttachCommand), which keeps running the old code. It is stopped and replaced, so this command
     // always starts the code on disk. Any other program on the port is left alone.
+    // The replacement keeps the authentication configuration: an older server started with a different access token
+    // (for example one set in another terminal) is left running, so the token people use keeps working, unless
+    // `npm run dashboard -- --switch-token` asks for this terminal's token on purpose.
     let retried = false;
     server.on('error', async error => {
       if (error.code === 'EADDRINUSE' && !retried) {
         retried = true;
         const { older, other } = portHolders(port, fileURLToPath(import.meta.url));
+        if (older.length && !other && !switchToken) {
+          const tokens = older.map(pid => ({ pid, token: startedWithToken(pid) }));
+          const differ = tokens.filter(t => !sameToken(t.token, token));
+          if (differ.length) {
+            const theirs = differ.map(t => `process ${t.pid}: ${t.token ? 'check code ' + checkCode(t.token) : 'its token could not be read'}`).join('; ');
+            console.error(`Dashboard not started: the dashboard server already running on port ${port} (${theirs}) accepts a different access token from DASHBOARD_ACCESS_TOKEN here (check code ${checkCode(token)}). ` +
+              'It was left running, so the token in use keeps working; nothing was changed. ' +
+              'To restart it with the current code and keep the token it accepts, run npm run dashboard where DASHBOARD_ACCESS_TOKEN holds that token (in a codespace, a new terminal has the Codespaces secret). ' +
+              'To change to the token set here on purpose, run: npm run dashboard -- --switch-token');
+            process.exitCode = 1;
+            return;
+          }
+        }
         const stopped = older.length && !other ? await stopOlder(older) : [];
         if (stopped.length === older.length && stopped.length && await portReleased(port)) {
-          console.log(`Stopped an older dashboard server (process ${stopped.join(', ')}) that was still using port ${port}; it was started before the last update. Starting the current code.`);
+          console.log(`Stopped an older dashboard server (process ${stopped.join(', ')}) that was still using port ${port}; it was started before the last update. Starting the current code${switchToken ? ' with the access token set here (--switch-token)' : ' with the same access token'}.`);
           server.close();
           server.listen(port, host);
           return;
@@ -820,6 +835,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
     });
     server.listen(port, host, () => {
       console.log(`Read-only dashboard listening on http://${host}:${port}`);
+      console.log(tokenSummary(token));
       const { CODESPACE_NAME: codespace, GITHUB_CODESPACES_PORT_FORWARDING_DOMAIN: domain } = process.env;
       if (codespace && domain) {
         console.log(`Private preview: https://${codespace}-${port}.${domain}  (GitHub sign-in required; keep port visibility Private)`);

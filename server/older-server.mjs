@@ -12,6 +12,9 @@
  * - its command line runs this very server file (the same resolved path);
  * - it is not this process, and the current user is allowed to signal it.
  * Anything else on the port is left alone and reported. Linux only (it reads /proc); elsewhere nothing is found.
+ * A replacement also keeps the authentication configuration: the start-up code (server/dashboard-server.mjs) stops an
+ * older server only when that server was started with the same access token (startedWithToken below), so restarting
+ * never changes which token is accepted without saying so.
  */
 import { readFileSync, readdirSync, readlinkSync, realpathSync } from 'node:fs';
 import path from 'node:path';
@@ -105,4 +108,16 @@ export async function portReleased(port, { proc = '/proc', timeoutMs = 3000, pol
     await new Promise(resolve => setTimeout(resolve, pollMs));
   }
   return true;
+}
+
+/**
+ * The access token an older server was started with, from its environment (/proc/<pid>/environ, readable only by the
+ * same user), so a replacement can check that it would accept the same token. Kept in memory and compared by digest;
+ * never printed. null when it cannot be read or was not set.
+ */
+export function startedWithToken(pid, { proc = '/proc', variable = 'DASHBOARD_ACCESS_TOKEN' } = {}) {
+  let environ;
+  try { environ = readFileSync(path.join(proc, String(pid), 'environ'), 'utf8'); } catch { return null; }
+  const entry = environ.split('\0').find(e => e.startsWith(variable + '='));
+  return entry === undefined ? null : entry.slice(variable.length + 1).trim();
 }

@@ -2,7 +2,12 @@
 // Identical requests already on their way are shared, never sent twice; 502/503/504 and network errors are retried a
 // bounded number of times with a growing pause; a request of an abandoned load is cancelled and never retried.
 
-export class HttpError extends Error { constructor(message, status, body = {}) { super(message); this.status = status; this.body = body; } }
+export class HttpError extends Error { constructor(message, status, body = {}, kind = '') { super(message); this.status = status; this.body = body; this.kind = kind; } }
+// kind 'token': the dashboard checked the access token and rejected it (its 401 carries X-Dashboard-Auth: rejected
+// and the JSON body { error: 'Unauthorized.' }).
+// kind 'gateway': refused before the dashboard: a 401 without that header, or a redirect to a sign-in page (in a
+// codespace, GitHub's private-port sign-in, which expires). The access token was not checked; reloading signs in again.
+export const GATEWAY_MESSAGE = 'The request was refused before it reached the dashboard, so your access token was not checked. This usually means the GitHub sign-in for this private Codespaces preview has expired. Reload the page, sign in to GitHub if asked, and connect again.';
 export const isAbort = error => error?.name === 'AbortError';
 const abortError = () => new DOMException('Cancelled', 'AbortError');
 
@@ -19,7 +24,10 @@ export function createRequester({ fetchFn = (...a) => fetch(...a), token = () =>
     for (let attempt = 0; ; attempt++) {
       let status = 0;
       try {
-        const response = await fetchFn(url, { method: 'GET', headers: { Authorization: 'Bearer ' + token(), Accept: 'application/json' }, cache: 'no-store', signal });
+        // The dashboard's API never redirects: a redirect is a sign-in page in front of it, reported as such (followed,
+        // it would fail as a cross-site request and look like a network error).
+        const response = await fetchFn(url, { method: 'GET', headers: { Authorization: 'Bearer ' + token(), Accept: 'application/json' }, cache: 'no-store', redirect: 'manual', signal });
+        if (response.type === 'opaqueredirect') throw new HttpError(GATEWAY_MESSAGE, 0, {}, 'gateway');
         status = response.status;
         const body = await response.json().catch(() => ({}));
         if (response.ok) {
@@ -28,7 +36,12 @@ export function createRequester({ fetchFn = (...a) => fetch(...a), token = () =>
           return body;
         }
         if (![502, 503, 504].includes(status) || attempt >= retries) {
-          throw new HttpError(status === 401 ? 'The access token was not accepted.' : (body.error || `Request failed (HTTP ${status}).`), status, body);
+          if (status === 401) {
+            // Servers from before the marker send the same JSON body, so they are recognised too.
+            const checked = response.headers?.get?.('X-Dashboard-Auth') === 'rejected' || body.error === 'Unauthorized.';
+            throw checked ? new HttpError('The access token was not accepted.', 401, body, 'token') : new HttpError(GATEWAY_MESSAGE, 401, {}, 'gateway');
+          }
+          throw new HttpError(body.error || `Request failed (HTTP ${status}).`, status, body);
         }
       } catch (error) {
         if (error instanceof HttpError || isAbort(error)) throw error;
