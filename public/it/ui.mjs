@@ -82,7 +82,7 @@ const ICONS = {
   wallet: 'M3 7h15a3 3 0 0 1 3 3v7a3 3 0 0 1-3 3H3zM3 7l12-4v4M17 13h.01', receipt: 'M5 3h14v18l-3-2-2 2-2-2-2 2-2-2-3 2zM9 8h6M9 12h6M9 16h4',
   clipboard: 'M9 4h6v3H9zM7 5H5v16h14V5h-2M9 12l2 2 4-4', piggy: 'M5 11a7 6 0 0 1 13-2h2v4h-2a7 6 0 0 1-3 4v3h-3v-2H9v2H6v-4a6 6 0 0 1-1-5zM15 10h.01',
   percent: 'M19 5L5 19M7 6a1.5 1.5 0 1 0 0 3 1.5 1.5 0 0 0 0-3zM17 15a1.5 1.5 0 1 0 0 3 1.5 1.5 0 0 0 0-3z', file: 'M14 3H6v18h12V7zM14 3v4h4M9 13h6M9 17h6',
-  print: 'M6 9V3h12v6M6 18H4v-7h16v7h-2M8 14h8v7H8z'
+  print: 'M6 9V3h12v6M6 18H4v-7h16v7h-2M8 14h8v7H8z', chevron: 'M9 6l6 6-6 6'
 };
 export function icon(name, size = 16) {
   const s = svg('svg', { viewBox: '0 0 24 24', width: size, height: size, 'aria-hidden': 'true', class: 'icon', fill: 'none', stroke: 'currentColor', 'stroke-width': 2, 'stroke-linecap': 'round', 'stroke-linejoin': 'round' });

@@ -8,7 +8,8 @@ import {
 } from './model.mjs';
 import { CATEGORY_COLORS, DATA_START, FISCAL, IT_MAPPING } from './mapping.mjs';
 import { DIMENSIONS, RECOMMENDATIONS, exceptionImpact, fiscalQuarterOf, priorKey, quarterMonths, recordLabel, totals } from './drill.mjs';
-import { budgetReference, detectColumns, MEASURES, TEXT_ROLES, measureLabel, readXlsx } from './workbook.mjs';
+import { budgetReference, detectColumns, MEASURES, TEXT_ROLES, measureLabel, readXlsx, writeXlsx } from './workbook.mjs';
+import { BREAKDOWNS, BUDGET_NA_BELOW, breakdownGroups, breakdownLabel, breakdownOf, bucketRecords, recordText } from './hierarchy.mjs';
 import {
   COLORS, allocationBar, columnChart, donut, dotMap, gauge, groupedBars, hbarList, heatmapChart, lineChart, paretoChart, smallMultiples, sparkline, treemap
 } from './charts.mjs';
@@ -382,7 +383,10 @@ export function ledgerTable(ctx, rows) {
 
 // ---------- 1. Executive Overview (Natural Account driven) ----------
 // Display state kept across re-renders (filters and data reloads redraw the page).
-const ui = { groupsExpanded: false, summary: { q: '', status: '', sort: 'actual', dir: 'desc' } };
+// Session-only view state (this browser tab): nothing is stored. summary.by is the level-3 breakdown of the Natural
+// Account Financial Summary, summary.open its expanded rows (null = parent and groups open) and summary.more the
+// rows shown beyond the first page of a level.
+const ui = { groupsExpanded: false, summary: { q: '', status: '', sort: 'actual', dir: 'desc', by: 'account', open: null, more: {} } };
 // The NetSuite budget-vs-actual report structure: Budget, Actuals, Hard Commitments, Total Forecast, Budget Available,
 // Budget Available %. Each card is the same calculation as Budget & Payments (payments.mjs), never recomputed here.
 const PRIMARY = { budget: 'Budget', actual: 'Actuals', commitments: 'Hard Commitments', totalForecast: 'Total Forecast', available: 'Budget Available', availablePct: 'Budget Available %' };
@@ -522,6 +526,15 @@ const periodText = v => `${fyLabel(v.fy)} · ${v.range.label} · ${formatDate(v.
  * (v.budget, budget.mjs); where they are not readable or not matched exactly, budget, budget available, remaining,
  * utilization and variance are N/A objects with the reason, never zero.
  */
+/** The summary's commitment calculation on a set of PO lines: payments.mjs poCommitments with the view's filters. */
+function commitmentsFn(ctx) {
+  const v = ctx.view;
+  const poLoaded = v.payments?.poLoaded ?? true;
+  return rows => {
+    const cm = poCommitments(rows, { documents: ctx.state?.documents ?? new Map(), filters: ctx.state?.filters ?? v.filters ?? {}, vendors: ctx.state?.vendors ?? new Map(), fy: v.fy ?? null });
+    return { cm, status: commitmentStatus(cm, { poLoaded }) };
+  };
+}
 const groupsMemo = new WeakMap();
 function naturalGroups(ctx) {
   const v = ctx.view;
@@ -531,11 +544,7 @@ function naturalGroups(ctx) {
   const f = v.filters ?? {};
   const prior = v.prior.state === 'available' ? v.prior.summary : null;
   const poRows = ctx.state?.poRows ?? [];
-  const poLoaded = v.payments?.poLoaded ?? true;
-  const commitmentsOf = rows => {
-    const cm = poCommitments(rows, { documents: ctx.state?.documents ?? new Map(), filters: ctx.state?.filters ?? f, vendors: ctx.state?.vendors ?? new Map(), fy: v.fy ?? null });
-    return { cm, status: commitmentStatus(cm, { poLoaded }) };
-  };
+  const commitmentsOf = commitmentsFn(ctx);
   const poByAccount = new Map();
   for (const r of poRows) { const a = itAccount(r, v.mapping); if (a) { const list = poByAccount.get(a.id) ?? []; list.push(r); poByAccount.set(a.id, list); } }
   const budgetOf = ids => (v.budget ? budgetOfAccounts(v.budget, ids) : BUDGET_NA);
@@ -719,11 +728,49 @@ function attentionPanel(ctx) {
       chip(i.tone), el('span', {}, el('strong', { text: i.title }), el('span', { class: 'muted', text: i.detail })), el('span', { class: 'att-go', text: 'Details →' }))))),
     el('div', { class: 'panel-foot' }, el('button', { type: 'button', class: 'link-btn', text: `All alerts and exceptions (${v.alerts.length}) →`, onclick: () => ctx.setTab('alerts') })));
 }
+// ---------- Natural Account Financial Summary: inline hierarchy ----------
+const SUMMARY_TITLE = 'Natural Account Financial Summary';
+const L3_STEP = 25, L4_STEP = 10, ROW_BATCH = 150;
+const breakdownMemo = new WeakMap();
+/** Level 3 of every group by one breakdown (hierarchy.mjs): computed once per view and breakdown, when first needed. */
+function summaryBreakdown(ctx, by) {
+  const v = ctx.view;
+  let memo = breakdownMemo.get(v);
+  if (!memo) { memo = new Map(); breakdownMemo.set(v, memo); }
+  if (!memo.has(by)) {
+    const context = { ...ctx.drillContext(), mapping: v.mapping };
+    memo.set(by, { context, groups: breakdownGroups({ groups: naturalGroups(ctx), rows: v.actualRows ?? [], poRows: ctx.state?.poRows ?? [], by, context, commitmentsOf: commitmentsFn(ctx) }) });
+  }
+  return memo.get(by);
+}
+const recordsMemo = new WeakMap();
+/** Level 4 of one breakdown row or natural account: computed when the row is first expanded or searched. */
+const recordsOf = (item, context) => {
+  if (!item) return [];
+  if (!recordsMemo.has(item)) recordsMemo.set(item, bucketRecords(item, { context }));
+  return recordsMemo.get(item);
+};
+/** .xlsx download of the given sheets (workbook.mjs: numbers stay numbers, text is never a formula). */
+async function downloadXlsx(filename, sheets) {
+  const bytes = await writeXlsx(sheets);
+  const url = URL.createObjectURL(new Blob([bytes], { type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' }));
+  const a = el('a', { href: url, download: filename.replace(/[^\w.-]+/g, '-') });
+  document.body.append(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 2000);
+}
 /**
- * Natural Account Financial Summary in the NetSuite budget-report structure: the scope parent, its groups and their
- * natural accounts, with Budget, Actuals, Hard Commitments, Total Forecast, Budget Available, Budget Available %,
- * Remaining (variance) and Utilization %. Sortable (groups; accounts stay under their group), searchable, filterable
- * by status and exportable. The parent row is the sum of its groups, and each group the sum of its accounts.
+ * Natural Account Financial Summary in the NetSuite budget-report structure, as an inline tree in one table:
+ *   Level 1  the scope parent total (the same figures as the KPI cards)
+ *   Level 2  natural account groups
+ *   Level 3  each group by natural account (default), vendor, entity, project, transaction type or fiscal month
+ *   Level 4  the records: posted transactions (vendor bills, journals, vendor credits, …) and open purchase orders
+ * Columns: Budget, Actuals, Hard Commitments, Total Forecast, Budget Available, Budget Available %, Remaining (variance)
+ * and Utilization %, with status and View details. Every level shows its own subtotal; children add back to it (see
+ * hierarchy.mjs). Rows expand with the chevron (or ArrowRight/ArrowLeft), Expand all / Collapse all, and a figure opens
+ * its supporting records. Sortable at every level (children stay under their parent), searchable down to the records,
+ * filterable by status, and exportable as CSV or Excel. Rows are built only when expanded and drawn in batches.
  */
 function categorySummary(ctx) {
   const v = ctx.view, st = ui.summary;
@@ -732,6 +779,7 @@ function categorySummary(ctx) {
   // Over budget when actuals reach the budget or the Total Forecast exceeds it (Budget Available < 0). On the annual
   // basis period utilization is N/A, so the near-limit test uses Budget Available % (under 10%) instead.
   const isNum = x => typeof x === 'number';
+  const numOrNull = x => (isNum(x) ? x : null);
   const statusOf = g => (typeof g.budget !== 'number' ? 'Budget N/A' : g.budget === 0 ? (g.actual > 0 ? 'Over budget' : 'Within budget')
     : (isNum(g.utilization) && g.utilization >= 1) || (isNum(g.available) && g.available < 0) ? 'Over budget'
       : isNum(g.utilization) ? (g.utilization >= 0.9 ? 'Near limit' : 'Within budget') : isNum(g.availablePct) && g.availablePct < 0.1 ? 'Near limit' : 'Within budget');
@@ -741,124 +789,423 @@ function categorySummary(ctx) {
   const measureCell = (x, fmt, fallback) => (typeof x === 'number' ? el('td', { class: 'num' + (x < 0 ? ' negative' : ''), text: fmt(x) }) : naCell(isNA(x) ? x.reason : fallback, 'num', Boolean(x?.loading)));
   const csvMeasure = (x, f = y => Math.round(y * 100) / 100) => (typeof x === 'number' ? f(x) : x?.loading ? 'Loading…' : NA_LABEL);
   const commitText = c => commitmentDisplay(c.cm, cad, c.status);
-  const forecastText = r => (r.forecast === null ? (r.commitments.status.state === 'loading' ? 'Loading…' : 'N/A') : r.forecastLow !== null && r.forecastLow !== r.forecast ? `${cad(r.forecastLow)} – ${cad(r.forecast)}` : cad(r.forecast));
+  const forecastText = r => (r.forecast === null ? (r.commitments?.status?.state === 'loading' || r.po?.loading ? 'Loading…' : 'N/A')
+    : r.forecastLow !== null && r.forecastLow !== undefined && r.forecastLow !== r.forecast ? `${cad(r.forecastLow)} – ${cad(r.forecast)}` : cad(r.forecast));
+  // Actuals of a row: null where there is none (a purchase order) or where no line has a CAD equivalent (never zero).
+  const cadNa = r => r.lines > 0 && r.missingCad === r.lines;
+  const actualOf = r => (r.kind === 'po' || cadNa(r) ? null : numOrNull(r.actual));
+  const countOf = r => (Array.isArray(r.accounts) ? r.accounts.length : isNum(r.accounts) ? r.accounts : 1);
   const COLS = [
-    { key: 'label', label: 'Natural account', get: g => g.label },
-    { key: 'accounts', label: 'Accounts', get: g => g.accounts.length, num: true },
-    { key: 'budget', label: 'Budget', get: g => (isNA(g.budget) ? null : g.budget), num: true },
-    { key: 'actual', label: 'Actuals', get: g => g.actual, num: true },
-    { key: 'commitments', label: 'Hard Commitments', get: g => g.commitments.cm.high, num: true },
-    { key: 'forecast', label: 'Total Forecast', get: g => g.forecast, num: true },
-    { key: 'available', label: 'Budget Available', get: g => (isNA(g.available) ? null : g.available), num: true },
-    { key: 'availablePct', label: 'Budget Available %', get: g => (isNA(g.availablePct) ? null : g.availablePct), num: true },
-    { key: 'remaining', label: 'Remaining (variance)', get: g => (isNA(g.remaining) ? null : g.remaining), num: true },
-    { key: 'utilization', label: 'Utilization %', get: g => (isNA(g.utilization) ? null : g.utilization), num: true },
+    { key: 'label', label: 'Natural account', get: r => (r.na ? null : r.dim === 'month' ? r.key : r.tranId ?? r.label) }, // N/A rows last
+    { key: 'accounts', label: 'Accounts', get: countOf, num: true },
+    { key: 'budget', label: 'Budget', get: r => numOrNull(r.budget), num: true },
+    { key: 'actual', label: 'Actuals', get: actualOf, num: true },
+    { key: 'commitments', label: 'Hard Commitments', get: r => numOrNull(r.commitments?.cm?.high), num: true },
+    { key: 'forecast', label: 'Total Forecast', get: r => numOrNull(r.forecast), num: true },
+    { key: 'available', label: 'Budget Available', get: r => numOrNull(r.available), num: true },
+    { key: 'availablePct', label: 'Budget Available %', get: r => numOrNull(r.availablePct), num: true },
+    { key: 'remaining', label: 'Remaining (variance)', get: r => numOrNull(r.remaining), num: true },
+    { key: 'utilization', label: 'Utilization %', get: r => numOrNull(r.utilization), num: true },
     { key: 'status', label: 'Status', get: statusOf }
   ];
-  const body = el('div', { class: 'panel-body' });
-  const visible = () => {
-    const q = st.q.trim().toLowerCase();
-    const col = COLS.find(c => c.key === st.sort) ?? COLS[3];
-    return groups.filter(g => (!q || [g.label, ...g.accounts.map(a => a.label)].join(' ').toLowerCase().includes(q)) && (!st.status || statusOf(g) === st.status))
-      .sort((a, b) => {
-        const x = col.get(a), y = col.get(b);
-        if (x === null && y === null) return 0;
-        if (x === null) return 1;
-        if (y === null) return -1;
-        const d = typeof x === 'number' ? x - y : String(x).localeCompare(String(y));
-        return st.dir === 'asc' ? d : -d;
-      });
+  const compare = (x, y) => {
+    if (x === null && y === null) return 0;
+    if (x === null) return 1;
+    if (y === null) return -1;
+    const d = typeof x === 'number' ? x - y : String(x).localeCompare(String(y));
+    return st.dir === 'asc' ? d : -d;
   };
+  const sortBy = (list, rOf = x => x) => { const col = COLS.find(c => c.key === st.sort) ?? COLS[3]; return [...list].sort((a, b) => compare(col.get(rOf(a)), col.get(rOf(b)))); };
+  const b = breakdownOf(st.by);
+  const byAccount = b.key === 'account';
   // A group that is itself one natural account (same name) is one row; otherwise its accounts follow, indented.
   const single = g => g.accounts.length === 1 && (g.accounts[0].leaf === g.label || g.accounts[0].name === v.mapping.parent);
   const openAccount = (a, title) => open(ctx, { title, start: [crumb('category', a.category, a.category), crumb('account', a.key, a.label)], path: GROUP_PATH, formula: 'Σ CAD equivalent (ledger sign) of posted GL lines on the natural account.', ...accountEvidence(ctx) });
-  const measureCells = r => [
-    measureCell(r.budget, cad, BUDGET_NA.reason),
-    el('td', { class: 'num' + (r.actual < 0 ? ' negative' : ''), text: cad(r.actual), title: r.share === null ? '' : `${pct(r.share, 1)} of posted actuals in scope` }),
-    el('td', { class: 'num', text: commitText(r.commitments).text, title: commitText(r.commitments).status.text }),
-    el('td', { class: 'num', text: forecastText(r), title: 'Actuals + hard commitments' }),
-    measureCell(r.available, cad, 'Budget − total forecast: needs the approved budget.'),
-    measureCell(r.availablePct, x => pct(x, 1), 'Budget available ÷ budget: needs the approved budget.'),
-    measureCell(r.remaining, cad, 'Budget − actuals: needs the approved budget.'),
-    measureCell(r.utilization, x => pct(x, 1), 'Actuals ÷ budget: needs the approved budget.')
-  ];
-  const CSV_HEADERS = ['Level', 'Natural account', 'Accounts', 'Budget', 'Actuals (CAD)', 'Hard Commitments (CAD)', 'Hard Commitments, lower bound (CAD)', 'Total Forecast (CAD)', 'Total Forecast, lower bound (CAD)',
-    'Budget Available', 'Budget Available %', 'Remaining (variance)', 'Utilization %', 'Status', 'Commitments data state'];
-  const csvRows = list => {
-    const out = [];
-    const r2 = x => Math.round(x * 100) / 100;
-    // Numbers stay numbers; an unknown value is written as its state (Loading… or N/A), never as zero.
-    const line = (level, name, n, r) => {
-      const d = commitText(r.commitments);
-      out.push([level, name, n, csvMeasure(r.budget), r2(r.actual), d.drawable ? r2(r.commitments.cm.high) : d.text, d.drawable ? r2(r.commitments.cm.low) : d.text,
-        r.forecast === null ? forecastText(r) : r2(r.forecast), r.forecast === null ? forecastText(r) : r2(r.forecastLow ?? r.forecast),
-        csvMeasure(r.available), csvMeasure(r.availablePct, y => Math.round(y * 10000) / 100), csvMeasure(r.remaining), csvMeasure(r.utilization, y => Math.round(y * 10000) / 100), r.budget === undefined ? '' : statusOf(r), d.status.state]);
-    };
-    line('Parent', v.mapping.parent, v.mapping.accounts.length, rootRow());
-    for (const g of list) {
-      line('Group', g.label, g.accounts.length, g);
-      if (!single(g)) for (const a of g.accounts) line('Natural account', a.label, 1, a);
-    }
-    return out;
-  };
   const rootForecast = () => ({ forecast: typeof p.position.totalForecast === 'number' ? p.position.totalForecast : null, forecastLow: p.position.totalForecastLow ?? null });
   // The parent row: the scope as a whole, with the same budget measures as the KPI cards (payments position).
-  const rootRow = () => ({ actual: v.actual.cad ?? 0, commitments: { cm: p.commitments, status: p.commitmentStatus }, ...rootForecast(), share: null,
+  const rootRow = () => ({ accounts: v.mapping.accounts.length, actual: v.actual.cad ?? 0, commitments: { cm: p.commitments, status: p.commitmentStatus }, ...rootForecast(), share: null,
     budget: p.position.budget, available: p.position.available, availablePct: p.position.availablePct, remaining: p.position.remaining, utilization: p.position.utilization });
-  const draw = () => {
-    const list = visible();
-    const head = el('tr', {}, ...COLS.map(c => el('th', { scope: 'col', class: c.num ? 'num' : '', 'aria-sort': st.sort === c.key ? (st.dir === 'asc' ? 'ascending' : 'descending') : null },
-      el('button', { type: 'button', class: 'sort', 'data-dir': st.sort === c.key ? st.dir : null, text: c.label, onclick: () => { st.dir = st.sort === c.key && st.dir === 'desc' ? 'asc' : 'desc'; st.sort = c.key; draw(); } }))),
-      el('th', { scope: 'col', text: 'View details' }));
-    const rows = [];
-    for (const g of list) {
+  const parentName = v.mapping.parent?.split(' : ').at(-1) ?? 'Scope';
+  const summarySpec = () => detailsSpec(ctx, { title: SUMMARY_TITLE, path: GROUP_PATH, ...accountEvidence(ctx),
+    formula: 'Per row: Actuals = Σ CAD equivalent (ledger sign) of posted lines on its natural accounts; Hard Commitments = unbilled amount of approved, open POs on them; Total Forecast = Actuals + Hard Commitments; Budget Available = Budget − Total Forecast; Budget Available % = Budget Available ÷ Budget; Remaining (variance) = Budget − Actuals; Utilization = Actuals ÷ Budget. Budget-based columns are N/A while the budget source is unreadable.', explain: [budgetCheckText(v)] });
+  const commitmentsSpec = slices => ({ ...paymentSpec(ctx, 'commitments'), title: 'Hard Commitments', start: [PAY_START.commitments, ...slices.map(s => ({ pay: 'slice', ...s }))] });
+  const openRecord = r => ctx.openTransaction({ transactionId: r.transactionId, tranId: r.tranId, recordType: r.recordType });
+
+  // ----- expansion state (memory only, for this browser tab). null = as the table first appears: the parent and its
+  // groups open, so each group shows its natural accounts (a one-account group stays one row) or its breakdown rows.
+  const openSet = () => st.open ?? new Set(['root', ...groups.filter(g => !byAccount || !single(g)).map(g => 'g:' + g.key)]);
+  const isOpen = id => openSet().has(id);
+  const setOpen = (id, on) => { const s = new Set(openSet()); if (on) s.add(id); else s.delete(id); st.open = s; };
+
+  // ----- levels 3 and 4, built on demand
+  const bd = () => summaryBreakdown(ctx, b.key);
+  const accountBd = () => summaryBreakdown(ctx, 'account');
+  const accountItem = (g, a) => accountBd().groups.get(g.key)?.items.find(it => it.key === a.key) ?? null;
+  const childrenOf = g => (byAccount
+    ? (single(g) ? [] : g.accounts.map(a => ({ type: 'account', id: `a:${g.key}:${a.id}`, r: a, g, item: () => accountItem(g, a) })))
+    : (bd().groups.get(g.key)?.items ?? []).map(it => ({ type: 'item', id: `i:${it.id}`, r: it, g, item: () => it })));
+  const ctxOf = () => (byAccount ? accountBd() : bd()).context;
+  const groupRecords = g => recordsOf(accountItem(g, g.accounts[0]), accountBd().context); // a one-account group, by natural account
+  const nodeRecords = n => recordsOf(n.item(), ctxOf());
+
+  // ----- search: groups, accounts, level-3 rows and records; ancestors of a match open, subtotals stay full totals
+  const query = () => st.q.trim().toLowerCase();
+  let matchMemo = null;
+  const matchTree = () => {
+    const q = query();
+    if (!q) return null;
+    const key = `${b.key}\u0000${q}`;
+    if (matchMemo?.key === key) return matchMemo.tree;
+    const has = t => String(t ?? '').toLowerCase().includes(q);
+    const recMatch = r => has(r.label) || has(recordText(r));
+    const tree = new Map();
+    for (const g of groups) {
       const one = single(g);
-      const title = one ? g.accounts[0].label : g.label;
-      const tr = el('tr', { class: 'clickable group-row', tabindex: 0 },
-        el('td', {}, el('strong', { text: title }), one ? null : el('div', { class: 'muted', text: `${g.accounts.length} natural account${g.accounts.length === 1 ? '' : 's'}` })),
-        el('td', { class: 'num', text: num(g.accounts.length) }),
-        ...measureCells(g),
-        el('td', {}, statusChip(g)),
-        el('td', {}, el('button', { type: 'button', class: 'link-btn', text: 'View details', onclick: e => { e.stopPropagation(); openGroup(ctx, g, 'Natural Account Financial Summary'); } })));
-      tr.addEventListener('click', () => openGroup(ctx, g, 'Natural Account Financial Summary'));
-      tr.addEventListener('keydown', e => { if (e.key === 'Enter') openGroup(ctx, g, 'Natural Account Financial Summary'); });
-      rows.push(tr);
-      if (one) continue;
-      for (const a of g.accounts) {
-        const ar = el('tr', { class: 'clickable child-row', tabindex: 0 },
-          el('td', { class: 'indent', text: a.label }), el('td', { class: 'num', text: '1' }), ...measureCells(a),
-          el('td', {}, statusChip(a)),
-          el('td', {}, el('button', { type: 'button', class: 'link-btn', text: 'View details', onclick: e => { e.stopPropagation(); openAccount(a, 'Natural Account Financial Summary'); } })));
-        ar.addEventListener('click', () => openAccount(a, 'Natural Account Financial Summary'));
-        ar.addEventListener('keydown', e => { if (e.key === 'Enter') openAccount(a, 'Natural Account Financial Summary'); });
-        rows.push(ar);
+      const gSelf = has(g.label) || ((one || !byAccount) && g.accounts.some(a => has(a.label)));
+      const entry = { gSelf, any: gSelf, kids: new Map(), records: null };
+      if (byAccount && one) {
+        entry.records = gSelf ? null : groupRecords(g).filter(recMatch);
+        if (entry.records?.length) entry.any = true;
+      } else {
+        for (const n of childrenOf(g)) {
+          const self = gSelf || has(n.r.label);
+          const matched = self ? null : nodeRecords(n).filter(recMatch);
+          if (self || matched.length) { entry.kids.set(n.id, { self, matched }); entry.any = true; }
+        }
       }
+      tree.set(g.key, entry);
     }
-    // Parent total: the scope as a whole (same figures as the KPI cards). Σ groups must equal it for actuals.
+    matchMemo = { key, tree };
+    return tree;
+  };
+  const visibleGroups = () => {
+    const tree = matchTree();
+    return sortBy(groups.filter(g => (!tree || tree.get(g.key).any) && (!st.status || statusOf(g) === st.status)));
+  };
+  const openMatches = () => {
+    const tree = matchTree();
+    if (!tree) return;
+    const s = new Set([...openSet(), 'root']);
+    for (const g of groups) {
+      const e = tree.get(g.key);
+      if (!e.any || e.gSelf) continue;
+      s.add('g:' + g.key);
+      for (const [id, k] of e.kids) if (!k.self) s.add(id);
+    }
+    st.open = s;
+  };
+
+  // ----- the visible rows, in order (descriptors only; DOM rows are made in batches)
+  const sumOf = list => Math.round(list.reduce((t, r) => t + (actualOf(r) ?? 0), 0) * 100) / 100;
+  const itemSub = it => [`${num(it.lines)} line${it.lines === 1 ? '' : 's'}`, `${num(it.transactions)} transaction${it.transactions === 1 ? '' : 's'}`,
+    it.commitments.cm.total ? `${num(it.commitments.cm.total)} open PO${it.commitments.cm.total === 1 ? '' : 's'}` : null,
+    it.missingCad ? `${num(it.missingCad)} without a CAD equivalent (excluded)` : null].filter(Boolean).join(' · ');
+  // A record's date, vendor and entity (the dimension of its level-3 row is not repeated).
+  const recordSub = r => (r.kind === 'po'
+    ? [r.date ? formatDate(r.date) : null, b.dim === 'vendor' ? null : breakdownLabel('vendor', r.vendor), r.status, r.po.low === null ? null : r.po.exact || r.po.low === r.po.high ? 'exact' : 'range (PO split or partly billed)'].filter(Boolean).join(' · ')
+    : [r.date ? formatDate(r.date) : null, b.dim === 'vendor' ? null : breakdownLabel('vendor', r.vendor), b.dim === 'subsidiary' ? null : breakdownLabel('subsidiary', r.entity ?? 'Unassigned'),
+      r.partial ? `${num(r.lines)} of ${num(r.linesInScope)} lines in this row` : null, r.missingCad ? `${num(r.missingCad)} line(s) without a CAD equivalent` : null].filter(Boolean).join(' · '));
+  const pushLevel = (rows, parentId, depth, list, step, hidden, emit) => {
+    const limit = st.more[parentId] ?? step;
+    list.slice(0, limit).forEach(emit);
+    if (list.length > limit) {
+      const rest = list.slice(limit).map(x => x.r ?? x);
+      rows.push({ kind: 'more', id: `${parentId}|more`, parentId, depth, count: rest.length, actual: sumOf(rest), step, noun: depth === 3 && !byAccount ? b.plural : depth === 3 ? 'natural accounts' : 'records' });
+    }
+    if (hidden.length) rows.push({ kind: 'hidden', id: `${parentId}|hidden`, parentId, depth, count: hidden.length, actual: sumOf(hidden) });
+  };
+  const pushRecords = (rows, parentId, depth, all, shown, g) => {
+    const list = sortBy(shown);
+    const hidden = shown === all ? [] : all.filter(r => !shown.includes(r));
+    if (!all.length) { rows.push({ kind: 'empty', id: `${parentId}|empty`, parentId, depth, text: 'No posted lines or open purchase orders in the period.' }); return; }
+    pushLevel(rows, parentId, depth, list, L4_STEP, hidden, r => rows.push({ kind: 'record', id: `${parentId}|r:${r.kind}:${r.id}`, parentId, depth, r, g, label: r.label, sub: recordSub(r) }));
+  };
+  const buildRows = () => {
+    const tree = matchTree();
+    const list = visibleGroups();
+    const rows = [{ kind: 'root', id: 'root', depth: 1, r: rootRow(), label: `${parentName} (parent total)`,
+      sub: `${num(groups.length)} natural account group${groups.length === 1 ? '' : 's'}${list.length !== groups.length ? ` · ${num(list.length)} shown (search or status filter)` : ''}`, expandable: groups.length > 0 }];
+    if (!isOpen('root')) return { rows, list };
+    for (const g of list) {
+      const gid = 'g:' + g.key, one = single(g), e = tree?.get(g.key);
+      const title = one ? g.accounts[0].label : g.label;
+      rows.push({ kind: 'group', id: gid, parentId: 'root', depth: 2, r: g, g, label: title, sub: one ? null : `${g.accounts.length} natural account${g.accounts.length === 1 ? '' : 's'}`, expandable: true });
+      if (!isOpen(gid)) continue;
+      if (byAccount && one) {
+        const all = groupRecords(g);
+        pushRecords(rows, gid, 3, all, e && !e.gSelf ? e.records : all, g);
+        continue;
+      }
+      const kids = childrenOf(g);
+      const shown = e && !e.gSelf ? kids.filter(n => e.kids.has(n.id)) : kids;
+      const hidden = shown === kids ? [] : kids.filter(n => !e.kids.has(n.id)).map(n => n.r);
+      if (!kids.length) { rows.push({ kind: 'empty', id: `${gid}|empty`, parentId: gid, depth: 3, text: 'No posted lines or open purchase orders in the period.' }); continue; }
+      pushLevel(rows, gid, 3, sortBy(shown, n => n.r), L3_STEP, hidden, n => {
+        const r = n.r;
+        const expandable = n.type === 'item' || r.lines > 0 || r.commitments.cm.total > 0;
+        rows.push({ kind: n.type, id: n.id, parentId: gid, depth: 3, r, g, n, label: r.label, sub: n.type === 'item' ? itemSub(r) : null, expandable });
+        if (!expandable || !isOpen(n.id)) return;
+        const all = nodeRecords(n), k = e?.kids.get(n.id);
+        pushRecords(rows, n.id, 4, all, k && !k.self ? k.matched : all, g);
+      });
+    }
+    return { rows, list };
+  };
+
+  // ----- one table row
+  const td = (cls, text, title) => el('td', { class: cls, text, title });
+  const linkTd = (cls, text, title, act) => el('td', { class: cls }, el('button', { type: 'button', class: 'link-btn cell-link', text, title, 'data-act': act }));
+  const budgetStartOf = d => (d.kind === 'root' ? [] : d.kind === 'group' ? [{ bud: 'group', key: d.g.key, label: d.g.label }]
+    : d.kind === 'account' ? [{ bud: 'group', key: d.g.key, label: d.g.label }, { bud: 'account', key: d.r.id, label: d.r.label }] : null);
+  const measureTds = d => {
+    const r = d.r, start = budgetStartOf(d);
+    const bcell = (x, fmt, fallback) => (isNum(x) && start ? linkTd('num' + (x < 0 ? ' negative' : ''), fmt(x), 'Open the NetSuite budget lines behind this figure', 'budget') : measureCell(x, fmt, fallback));
+    const actual = actualOf(r);
+    const share = r.share === null || r.share === undefined ? '' : `${pct(r.share, 1)} of posted actuals in scope`;
+    const missing = r.missingCad ? ` Excludes ${num(r.missingCad)} line(s) without a CAD equivalent.` : '';
+    const drillable = d.kind === 'root' || d.kind === 'group' || r.lines > 0;
+    const actualTd = actual === null
+      ? (r.kind === 'po' ? td('num muted', '—', 'A purchase order is a commitment, not a posted actual.') : naCell(`No CAD equivalent on ${num(r.missingCad ?? 0)} line(s): N/A, not zero.`))
+      : drillable ? linkTd('num' + (actual < 0 ? ' negative' : ''), cad(actual), `${share ? share + '. ' : ''}Open the posted lines behind this figure.${missing}`, 'actual')
+        : td('num' + (actual < 0 ? ' negative' : ''), cad(actual), (share || 'No posted lines in the period.') + missing);
+    let commitTd;
+    if (r.kind === 'transaction') commitTd = td('num muted', '—', 'A posted transaction: not an open purchase-order commitment.');
+    else if (r.kind === 'po') {
+      const po = r.po;
+      const text = po.low === null ? (po.loading ? 'Loading…' : 'N/A') : po.exact || Math.abs(po.high - po.low) < 0.01 ? cad(po.high) : `${cad(po.low)} – ${cad(po.high)}`;
+      commitTd = linkTd('num', text, `${po.note || (po.exact ? 'Unbilled amount of the purchase order.' : 'Range: the PO is split across rows or partly billed, so its unbilled amount cannot be attributed exactly.')} Open the purchase order.`, 'record');
+    } else {
+      const c = commitText(r.commitments);
+      commitTd = c.drawable && r.commitments.cm.total > 0 ? linkTd('num', c.text, `${c.status.text} Open the purchase orders behind this figure.`, 'commitments')
+        : td(c.drawable ? 'num' : 'num wrap na-cell', c.text, c.status.text);
+    }
+    return [
+      bcell(r.budget, cad, BUDGET_NA.reason), actualTd, commitTd,
+      td('num', forecastText(r), 'Total Forecast = Actuals + Hard Commitments (a range where commitments are a range). Open Actuals or Hard Commitments for the records.'),
+      bcell(r.available, cad, 'Budget − total forecast: needs the approved budget.'),
+      bcell(r.availablePct, x => pct(x, 1), 'Budget available ÷ budget: needs the approved budget.'),
+      bcell(r.remaining, cad, 'Budget − actuals: needs the approved budget.'),
+      bcell(r.utilization, x => pct(x, 1), 'Actuals ÷ budget: needs the approved budget.')
+    ];
+  };
+  const NCOLS = COLS.length + 1;
+  const ROW_CLASS = { root: 'root-row', group: 'clickable group-row', account: 'clickable child-row', item: 'clickable child-row', record: 'clickable record-row' };
+  const rowEl = (d, i) => {
+    if (d.kind === 'more' || d.kind === 'hidden' || d.kind === 'empty') {
+      const label = d.kind === 'empty' ? el('span', { class: 'muted', text: d.text })
+        : d.kind === 'hidden' ? el('span', { class: 'muted', text: `${num(d.count)} row${d.count === 1 ? '' : 's'} not matching the search` })
+          : el('span', {}, el('button', { type: 'button', class: 'link-btn', 'data-more': 'step', text: `Show ${num(Math.min(d.step, d.count))} more` }), d.count > d.step ? el('button', { type: 'button', class: 'link-btn', 'data-more': 'all', text: `Show all ${num(d.count)}` }) : null,
+            el('span', { class: 'muted', text: ` ${num(d.count)} more ${d.noun}` }));
+      return el('tr', { class: `tree-row tree-note lvl-${d.depth}`, 'data-i': i, 'data-level': d.depth },
+        el('td', { class: 'tree-cell' }, el('div', { class: 'tree-label' }, el('span', { class: 'tree-spacer', 'aria-hidden': 'true' }), label)),
+        td('num', ''), td('num', ''),
+        d.kind === 'empty' ? td('num', '') : td('num muted', cad(d.actual), 'Subtotal of the rows not shown, so the rows shown and this line add back to the parent.'),
+        el('td', { colspan: NCOLS - 4 }));
+    }
+    const expanded = d.expandable && isOpen(d.id);
+    const chevron = d.expandable
+      ? el('button', { type: 'button', class: 'tree-toggle', 'aria-expanded': String(expanded), 'aria-label': `${expanded ? 'Collapse' : 'Expand'} ${d.label}`, title: expanded ? 'Collapse' : 'Expand', 'data-toggle': '1' }, icon('chevron', 14))
+      : el('span', { class: 'tree-spacer', 'aria-hidden': 'true' });
+    const strong = d.kind === 'root' || d.kind === 'group';
+    const tr = el('tr', { class: `tree-row lvl-${d.depth} ${ROW_CLASS[d.kind]}`, tabindex: 0, 'data-i': i, 'data-level': d.depth, 'aria-expanded': d.expandable ? String(expanded) : null },
+      el('td', { class: 'tree-cell' }, el('div', { class: 'tree-label' }, chevron,
+        el('div', { class: 'tree-text' }, strong ? el('strong', { text: d.label }) : el('span', { text: d.label }), d.sub ? el('div', { class: 'muted', text: d.sub }) : null))),
+      td('num', num(countOf(d.r))),
+      ...measureTds(d),
+      d.kind === 'record' ? td('na-cell', 'Budget N/A', BUDGET_NA_BELOW.record) : el('td', {}, statusChip(d.r)),
+      el('td', {}, el('button', { type: 'button', class: 'link-btn', text: 'View details', 'data-act': 'details' })));
+    return tr;
+  };
+
+  // ----- what a row and its figures open (View details is the row's own report, as before)
+  const sliceOf = d => (d.kind === 'group' ? [{ dim: 'category', key: d.g.key, label: d.g.label }]
+    : d.kind === 'account' ? [{ dim: 'category', key: d.g.key, label: d.g.label }, { dim: 'account', key: d.r.key, label: d.r.label }]
+      : d.kind === 'item' ? [{ dim: 'category', key: d.g.key, label: d.g.label }, { dim: d.r.dim, key: d.r.key, label: d.r.label }] : []);
+  const details = d => {
+    if (d.kind === 'root') ctx.openReport(summarySpec());
+    else if (d.kind === 'group') openGroup(ctx, d.g, SUMMARY_TITLE);
+    else if (d.kind === 'account') openAccount(d.r, SUMMARY_TITLE);
+    else if (d.kind === 'item') open(ctx, { title: SUMMARY_TITLE, start: sliceOf(d).map(s => crumb(s.dim, s.key, s.label)), path: GROUP_PATH, formula: `Σ CAD equivalent (ledger sign) of posted GL lines on the group’s natural accounts, ${b.label.toLowerCase()}: ${d.r.label}.`, ...accountEvidence(ctx) });
+    else if (d.kind === 'record') openRecord(d.r);
+  };
+  const act = (d, what) => {
+    if (what === 'details' || (what === 'actual' && d.kind !== 'root')) return details(d);
+    if (what === 'actual') return open(ctx, { title: `${SUMMARY_TITLE} · Actuals`, path: GROUP_PATH, formula: 'Σ CAD equivalent (ledger sign) of posted IT GL lines on every natural account in scope.', ...accountEvidence(ctx) });
+    if (what === 'record') return openRecord(d.r);
+    if (what === 'commitments') return ctx.openReport(commitmentsSpec(sliceOf(d)));
+    if (what === 'budget') return ctx.openReport(budgetDrillSpec(ctx, { start: budgetStartOf(d) ?? [] }));
+  };
+
+  // ----- drawing: the tree's rows in batches as the table scrolls (all rows remain reachable and exportable)
+  const body = el('div', { class: 'panel-body' });
+  let flat = [], rendered = 0, tbody = null, sentinel = null, observer = null;
+  const renderMore = upTo => {
+    const end = Math.min(flat.length, Math.max(upTo ?? 0, rendered + ROW_BATCH));
+    sentinel?.remove();
+    sentinel = null;
+    const frag = document.createDocumentFragment();
+    for (let i = rendered; i < end; i++) frag.append(rowEl(flat[i], i));
+    tbody.append(frag);
+    rendered = end;
+    if (rendered < flat.length) {
+      sentinel = el('tr', { class: 'tree-sentinel' }, el('td', { colspan: NCOLS }, el('span', { class: 'muted', text: `${num(rendered)} of ${num(flat.length)} rows drawn; more are drawn as you scroll. ` }),
+        el('button', { type: 'button', class: 'link-btn', text: 'Draw all rows', onclick: () => renderMore(flat.length) })));
+      tbody.append(sentinel);
+      observer?.observe(sentinel);
+    }
+  };
+  const toggle = d => { setOpen(d.id, !isOpen(d.id)); draw(d.id); };
+  const focusRow = i => { if (i >= rendered) renderMore(i + 1); tbody.querySelector(`tr[data-i="${i}"]`)?.focus(); };
+  const onClick = e => {
+    const tr = e.target.closest('tr[data-i]');
+    const d = tr ? flat[Number(tr.dataset.i)] : null;
+    if (!d) return;
+    const t = e.target.closest('[data-toggle],[data-act],[data-more]');
+    if (t?.dataset.toggle) { e.stopPropagation(); toggle(d); return; }
+    if (t?.dataset.more) { st.more = { ...st.more, [d.parentId]: t.dataset.more === 'all' ? Infinity : (st.more[d.parentId] ?? d.step) + d.step }; draw(); return; }
+    if (t?.dataset.act) { e.stopPropagation(); act(d, t.dataset.act); return; }
+    if (e.target.closest('button,a,input,select')) return;
+    if (d.kind !== 'more' && d.kind !== 'hidden' && d.kind !== 'empty') details(d);
+  };
+  const onKey = e => {
+    const tr = e.target.closest('tr[data-i]');
+    if (!tr || e.target !== tr) return; // keys on buttons inside the row keep their own meaning
+    const i = Number(tr.dataset.i), d = flat[i];
+    if (!d) return;
+    if (e.key === 'Enter') { details(d); return; }
+    if (e.key === 'ArrowRight' && d.expandable) { e.preventDefault(); if (!isOpen(d.id)) toggle(d); else focusRow(i + 1); }
+    else if (e.key === 'ArrowLeft') { e.preventDefault(); if (d.expandable && isOpen(d.id)) toggle(d); else if (d.parentId) { const pi = flat.findIndex(x => x.id === d.parentId); if (pi >= 0) focusRow(pi); } }
+    else if (e.key === 'ArrowDown' && i + 1 < flat.length) { e.preventDefault(); focusRow(i + 1); }
+    else if (e.key === 'ArrowUp' && i > 0) { e.preventDefault(); focusRow(i - 1); }
+  };
+  const captionText = list => {
     const sumActual = Math.round(list.reduce((t, g) => t + g.actual, 0) * 100) / 100;
     const root = rootRow();
     const filtered = list.length !== groups.length;
-    body.replaceChildren(list.length ? el('div', { class: 'table-scroll' }, el('table', { class: 'report-table' }, el('caption', { class: 'sr', text: 'Natural Account Financial Summary' }), el('thead', {}, head), el('tbody', {}, ...rows),
-      el('tfoot', {}, el('tr', {}, el('th', { text: `${v.mapping.parent?.split(' : ').at(-1) ?? 'Scope'} (parent total${filtered ? `; ${list.length} of ${groups.length} groups shown` : ''})` }), el('th', { class: 'num', text: num(v.mapping.accounts.length) }),
-        ...measureCells(root).map(td => { const th = el('th', { class: td.className, title: td.title, text: td.textContent }); return th; }), el('th', {}), el('th', {})))))
-      : el('p', { class: 'empty', text: 'No natural account group matches the search or status filter.' }),
-    el('p', { class: 'caption', text: `Σ groups shown ${cad(sumActual)} · parent actuals ${cad(root.actual)}${filtered ? ' (search or status filter applied)' : Math.abs(sumActual - root.actual) < 0.005 ? ' · reconciled: every posted line counts once, in one account and one group' : ' · CHECK: groups do not add back to the parent'}. Hard commitments per group are exact unless a PO spans groups and is partly billed (then a range).` }));
+    const parts = [`Σ groups shown ${cad(sumActual)} · parent actuals ${cad(root.actual)}${filtered ? ' (search or status filter applied)' : Math.abs(sumActual - root.actual) < 0.005 ? ' · reconciled: every posted line counts once, in one account and one group' : ' · CHECK: groups do not add back to the parent'}. Hard commitments per group are exact unless a PO spans groups and is partly billed (then a range).`];
+    const memo = breakdownMemo.get(v)?.get(b.key);
+    if (memo && !byAccount) {
+      const res = list.map(g => [g, memo.groups.get(g.key)]).filter(([, x]) => x);
+      const off = res.filter(([, x]) => !x.reconciled).map(([g]) => g.label);
+      const dup = res.reduce((t, [, x]) => t + x.duplicates, 0), miss = res.reduce((t, [, x]) => t + x.missingCad, 0), split = res.reduce((t, [, x]) => t + x.splitPos, 0);
+      parts.push(off.length ? `CHECK: by ${b.label.toLowerCase()}, ${off.join(', ')} ${off.length === 1 ? 'does' : 'do'} not add back to the group.` : `By ${b.label.toLowerCase()}: the rows of every group add back to its Actuals (${num(res.length)} group${res.length === 1 ? '' : 's'} checked; lines without the ${b.label.toLowerCase()} are an N/A row, never dropped).`);
+      if (split) parts.push(`${num(split)} PO${split === 1 ? '' : 's'} span several ${b.plural}: their commitments are shown as low–high ranges per row, never split by the dashboard.`);
+      parts.push(`Budget columns are N/A below the natural account: ${BUDGET_NA_BELOW[b.key]}`);
+      if (dup) parts.push(`${num(dup)} line(s) read twice were counted once.`);
+      if (miss) parts.push(`${num(miss)} line(s) without a CAD equivalent are excluded from Actuals, as in the groups, and flagged on their rows.`);
+    }
+    if (query()) parts.push('The search hides rows only: every subtotal is the full total of its row, and a muted line gives the subtotal of rows not shown.');
+    if (!v.loadComplete) parts.push('Data still loading: figures are partial until every month is read.');
+    return parts.join(' ');
   };
-  const search = el('input', { type: 'search', class: 'input', placeholder: 'Search groups or accounts…', 'aria-label': 'Search natural account groups', value: st.q });
-  search.addEventListener('input', () => { st.q = search.value; draw(); });
+  const draw = focusId => {
+    const keepScroll = body.querySelector('.table-scroll')?.scrollTop ?? 0;
+    const before = rendered;
+    const { rows, list } = buildRows();
+    flat = rows;
+    observer?.disconnect();
+    if (!list.length && (query() || st.status)) {
+      rendered = 0;
+      body.replaceChildren(el('p', { class: 'empty', text: 'No natural account group matches the search or status filter.' }), el('p', { class: 'caption', text: captionText(list) }));
+      return;
+    }
+    const head = el('tr', {}, ...COLS.map(c => el('th', { scope: 'col', class: c.num ? 'num' : '', 'aria-sort': st.sort === c.key ? (st.dir === 'asc' ? 'ascending' : 'descending') : null },
+      el('button', { type: 'button', class: 'sort', 'data-dir': st.sort === c.key ? st.dir : null, text: c.key === 'label' ? (byAccount ? 'Natural account' : `Natural account › ${b.label}`) : c.label,
+        onclick: () => { st.dir = st.sort === c.key && st.dir === 'desc' ? 'asc' : 'desc'; st.sort = c.key; draw(); } }))),
+    el('th', { scope: 'col', text: 'View details' }));
+    tbody = el('tbody', { onclick: onClick, onkeydown: onKey });
+    const scroll = el('div', { class: 'table-scroll tall' }, el('table', { class: 'report-table sum-tree' }, el('caption', { class: 'sr', text: `${SUMMARY_TITLE}: parent total, natural account groups, ${byAccount ? 'natural accounts' : b.plural} and records` }), el('thead', {}, head), tbody));
+    observer = typeof IntersectionObserver === 'function' ? new IntersectionObserver(entries => { if (entries.some(x => x.isIntersecting)) renderMore(); }, { root: scroll, rootMargin: '240px' }) : null;
+    rendered = 0;
+    const focusIndex = focusId ? flat.findIndex(d => d.id === focusId) : -1;
+    renderMore(Math.max(before, ROW_BATCH, focusIndex + 1));
+    body.replaceChildren(scroll, el('p', { class: 'caption', text: captionText(list) }));
+    scroll.scrollTop = keepScroll;
+    if (focusIndex >= 0) tbody.querySelector(`tr[data-i="${focusIndex}"]`)?.focus({ preventScroll: true });
+  };
+
+  // ----- export: the whole tree for the selected breakdown (every level and record), with the search and status filter
+  const CSV_HEADERS = ['Level', 'Natural account', 'Accounts', 'Budget', 'Actuals (CAD)', 'Hard Commitments (CAD)', 'Hard Commitments, lower bound (CAD)', 'Total Forecast (CAD)', 'Total Forecast, lower bound (CAD)',
+    'Budget Available', 'Budget Available %', 'Remaining (variance)', 'Utilization %', 'Status', 'Commitments data state',
+    'Breakdown', 'Tree level', 'Natural account group', 'Record ID', 'Record type', 'Date', 'Vendor', 'Entity', 'Lines', 'Notes'];
+  const exportRows = () => {
+    const out = [];
+    const r2 = x => Math.round(x * 100) / 100;
+    const tree = matchTree();
+    // Numbers stay numbers; an unknown value is written as its state (Loading… or N/A), never as zero.
+    const line = (level, depth, name, n, r, g, extra = {}) => {
+      const d = r.kind === 'transaction' || r.kind === 'po' ? null : commitText(r.commitments);
+      const actual = actualOf(r);
+      const cm = r.kind === 'transaction' ? ['—', '—'] : r.kind === 'po' ? (r.po.low === null ? [r.po.loading ? 'Loading…' : NA_LABEL, r.po.loading ? 'Loading…' : NA_LABEL] : [r2(r.po.high), r2(r.po.low)])
+        : d.drawable ? [r2(r.commitments.cm.high), r2(r.commitments.cm.low)] : [d.text, d.text];
+      out.push([level, name, n, csvMeasure(r.budget), actual === null ? (r.kind === 'po' ? '—' : 'N/A') : r2(actual), ...cm,
+        r.forecast === null ? forecastText(r) : r2(r.forecast), r.forecast === null ? forecastText(r) : r2(r.forecastLow ?? r.forecast),
+        csvMeasure(r.available), csvMeasure(r.availablePct, y => Math.round(y * 10000) / 100), csvMeasure(r.remaining), csvMeasure(r.utilization, y => Math.round(y * 10000) / 100), r.budget === undefined ? '' : statusOf(r),
+        r.kind === 'transaction' ? '' : r.kind === 'po' ? (r.po.low === null ? (r.po.loading ? 'loading' : 'unavailable') : r.po.exact || r.po.low === r.po.high ? 'exact' : 'range') : d.status.state,
+        b.label, depth, g?.label ?? '', extra.id ?? '', extra.type ?? '', extra.date ?? '', extra.vendor ?? '', extra.entity ?? '', extra.lines ?? '', extra.note ?? '']);
+    };
+    const recordLine = (r, g) => line('Record', 4, r.label, r.accounts, r, g, { id: r.tranId, type: r.type, date: r.date ?? '', vendor: breakdownLabel('vendor', r.vendor), entity: breakdownLabel('subsidiary', r.entity ?? 'Unassigned'), lines: r.lines,
+      note: [r.partial ? `${r.lines} of ${r.linesInScope} lines of this transaction fall in this row` : null, r.missingCad ? `${r.missingCad} line(s) without a CAD equivalent` : null, r.po?.note || null].filter(Boolean).join('; ') });
+    line('Parent', 1, v.mapping.parent, v.mapping.accounts.length, rootRow(), null);
+    for (const g of visibleGroups()) {
+      const e = tree?.get(g.key);
+      line('Group', 2, g.label, g.accounts.length, g, g);
+      if (byAccount && single(g)) { for (const r of sortBy(e && !e.gSelf ? e.records : groupRecords(g))) recordLine(r, g); continue; }
+      for (const n of sortBy(childrenOf(g).filter(n => !e || e.gSelf || e.kids.has(n.id)), x => x.r)) {
+        const r = n.r, k = e?.kids.get(n.id);
+        line(byAccount ? 'Natural account' : b.label, 3, r.label, byAccount ? 1 : r.accounts, r, g, n.type === 'item' ? { lines: r.lines, note: r.missingCad ? `${r.missingCad} line(s) without a CAD equivalent (excluded)` : '' } : {});
+        for (const rec of sortBy(k && !k.self ? k.matched : nodeRecords(n))) recordLine(rec, g);
+      }
+    }
+    return out;
+  };
+  const fileBase = () => `ni-mit-it-category-summary-${b.key}-${v.today}`;
+  const exportCsv = () => downloadCsv(`${fileBase()}.csv`, CSV_HEADERS, exportRows());
+  const exportExcel = () => downloadXlsx(`${fileBase()}.xlsx`, [
+    { name: 'Summary', rows: [CSV_HEADERS, ...exportRows()] },
+    { name: 'Scope', rows: [['Field', 'Value'], ['Report', SUMMARY_TITLE], ['Period', periodText(v)], ['Parent', v.mapping.parent ?? ''], ['Level 3 breakdown', b.label], ['Search', st.q.trim() || '—'], ['Status filter', st.status || 'All statuses'],
+      ['Data', v.loadComplete ? 'All months loaded' : 'Still loading: figures are partial'], ['Budget', v.budget?.state === 'ok' ? 'Authorised NetSuite budget lines, per natural account' : NA_LABEL],
+      ['Budget below the natural account', byAccount ? BUDGET_NA_BELOW.record : BUDGET_NA_BELOW[b.key]], ['Unavailable values', 'Written as N/A or Loading…, never as zero; — means not applicable (a purchase order has no actuals, a posted transaction no open commitment).'],
+      ['Commitments', 'Exact where a row holds all of a PO’s open lines; otherwise the low–high range is kept (lower-bound columns).'], ['Generated', dateTime(new Date())]] }
+  ]);
+
+  // ----- tools
+  const search = el('input', { type: 'search', class: 'input', placeholder: 'Search groups, accounts, vendors, records…', 'aria-label': 'Search natural account groups, accounts, breakdown rows and records', value: st.q });
+  let searchTimer = null;
+  search.addEventListener('input', () => { clearTimeout(searchTimer); searchTimer = setTimeout(() => { st.q = search.value; openMatches(); draw(); }, 160); });
   const status = el('select', { class: 'input', 'aria-label': 'Filter by status' }, ...[['', 'All statuses'], ['Budget N/A', 'Budget N/A'], ['Over budget', 'Over budget'], ['Near limit', 'Near limit (90–99% used; annual basis: under 10% available)'], ['Within budget', 'Within budget']].map(([value, text]) => el('option', { value, text })));
   status.value = st.status;
   status.addEventListener('change', () => { st.status = status.value; draw(); });
+  const breakdown = el('select', { class: 'input', 'data-tree': 'breakdown', 'aria-label': 'Level 3 breakdown: break each natural account group down by', title: 'Level 3: break each natural account group down by this dimension' },
+    ...BREAKDOWNS.map(x => el('option', { value: x.key, text: `By ${x.label.toLowerCase()}` })));
+  breakdown.value = b.key;
+  breakdown.addEventListener('change', () => {
+    st.by = breakdown.value;
+    st.more = {};
+    const next = categorySummary(ctx);
+    body.parentElement?.replaceWith(next);
+    next.querySelector('select[data-tree="breakdown"]')?.focus();
+  });
+  const expandAll = () => {
+    const s = new Set(['root']);
+    for (const g of groups) { s.add('g:' + g.key); for (const n of childrenOf(g)) s.add(n.id); }
+    st.open = s;
+    draw();
+  };
+  const collapseAll = () => { st.open = new Set(['root']); st.more = {}; draw(); };
   draw();
   return el('section', { class: 'card panel', id: 'panel-category-summary' },
     el('div', { class: 'panel-head' },
-      el('div', { class: 'panel-titles' }, el('h3', { class: 'panel-title' }, icon('table', 16), el('span', { text: 'Natural Account Financial Summary' })),
-        el('p', { class: 'panel-sub', text: `${periodText(v)} · NetSuite parent “${v.mapping.parent}” → groups → natural accounts · responds to year, period, entity and currency filters · ${v.budget?.state === 'ok' ? `budget from the authorised budget lines (matched by natural account, period, entity, currency and version)${budgetHeld(v.budget) ? ` · ${budgetHeld(v.budget)}` : ''}` : `budget columns N/A: ${(isNA(p.position.budget) ? p.position.budget.reason : 'budget not matched').replace(/\.$/, '')}`}` })),
+      el('div', { class: 'panel-titles' }, el('h3', { class: 'panel-title' }, icon('table', 16), el('span', { text: SUMMARY_TITLE })),
+        el('p', { class: 'panel-sub', text: `${periodText(v)} · NetSuite parent “${v.mapping.parent}” → groups → ${byAccount ? 'natural accounts' : b.plural} → records · responds to year, period, entity and currency filters · ${v.budget?.state === 'ok' ? `budget from the authorised budget lines (matched by natural account, period, entity, currency and version)${budgetHeld(v.budget) ? ` · ${budgetHeld(v.budget)}` : ''}` : `budget columns N/A: ${(isNA(p.position.budget) ? p.position.budget.reason : 'budget not matched').replace(/\.$/, '')}`}` })),
       el('div', { class: 'panel-tools' },
-        el('button', { type: 'button', class: 'tool', title: 'Export this table as CSV', 'aria-label': 'Export Natural Account Financial Summary as CSV', onclick: () => downloadCsv(`ni-mit-it-category-summary-${v.today}.csv`, CSV_HEADERS, csvRows(visible())) }, icon('download', 14), el('span', { class: 'tool-label', text: 'Export' })),
-        el('button', { type: 'button', class: 'tool details-btn', title: 'View details', onclick: () => ctx.openReport(detailsSpec(ctx, { title: 'Natural Account Financial Summary', path: GROUP_PATH, ...accountEvidence(ctx),
-          formula: 'Per row: Actuals = Σ CAD equivalent (ledger sign) of posted lines on its natural accounts; Hard Commitments = unbilled amount of approved, open POs on them; Total Forecast = Actuals + Hard Commitments; Budget Available = Budget − Total Forecast; Budget Available % = Budget Available ÷ Budget; Remaining (variance) = Budget − Actuals; Utilization = Actuals ÷ Budget. Budget-based columns are N/A while the budget source is unreadable.', explain: [budgetCheckText(v)] })) }, icon('info', 14), el('span', { text: 'View details' })))),
-    el('div', { class: 'sum-tools' }, search, status), body);
+        el('button', { type: 'button', class: 'tool', title: 'Export this table as CSV (every level and record for the selected breakdown)', 'aria-label': 'Export Natural Account Financial Summary as CSV', onclick: exportCsv }, icon('download', 14), el('span', { class: 'tool-label', text: 'Export' })),
+        el('button', { type: 'button', class: 'tool', title: 'Export this table as Excel (every level and record for the selected breakdown)', 'aria-label': 'Export Natural Account Financial Summary as Excel', onclick: exportExcel }, icon('download', 14), el('span', { class: 'tool-label', text: 'Excel' })),
+        el('button', { type: 'button', class: 'tool details-btn', title: 'View details', onclick: () => ctx.openReport(summarySpec()) }, icon('info', 14), el('span', { text: 'View details' })))),
+    el('div', { class: 'sum-tools' }, search, status, breakdown,
+      el('button', { type: 'button', class: 'tool', 'data-tree': 'expand', title: 'Expand every group and level-3 row (records are drawn as you scroll)', onclick: expandAll }, el('span', { text: 'Expand all' })),
+      el('button', { type: 'button', class: 'tool', 'data-tree': 'collapse', title: 'Collapse to the parent and its groups', onclick: collapseAll }, el('span', { text: 'Collapse all' }))),
+    body);
 }
 /**
  * The line under the KPI cards that reconciles them: Actuals + Hard Commitments = Total Forecast, at the bound the
