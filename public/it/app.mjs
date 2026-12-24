@@ -19,6 +19,7 @@ import { indexTransactions, readableLines, recordLabel } from './drill.mjs';
 import { closeReport, isReportOpen, openReport, refreshReport } from './report.mjs';
 import { ROUTES, SUBVIEWS } from './nav.mjs';
 import { HttpError, createRequester, isAbort } from './requests.mjs';
+import { UNSENDABLE_MESSAGE, checkCode, rejectedMessage, unsendable } from './access.mjs';
 import { dateTime, downloadCsv, el, hideTip, icon, num } from './ui.mjs';
 
 const $ = id => document.getElementById(id);
@@ -1325,6 +1326,12 @@ async function connect(event) {
     tokenInput.focus();
     return;
   }
+  if (unsendable(token)) {
+    feedback.textContent = UNSENDABLE_MESSAGE;
+    feedback.hidden = false;
+    tokenInput.focus();
+    return;
+  }
   submit.disabled = true;
   submit.textContent = 'Connecting…';
   state.token = token;
@@ -1334,9 +1341,12 @@ async function connect(event) {
     showServerVersion(state.meta);
   } catch (error) {
     state.token = '';
-    feedback.textContent = error.message;
+    // A token the dashboard checked and rejected: the check code of what was typed (worked out here, never sent)
+    // can be compared with the one the server printed. A refusal in front of the dashboard says so instead.
+    const message = error.kind === 'token' ? rejectedMessage(token, await checkCode(token).catch(() => null)) : error.message;
+    feedback.textContent = message;
     feedback.hidden = false;
-    setStatus(error.message, true);
+    setStatus(error.kind === 'token' ? 'The access token was not accepted.' : error.message, true);
     tokenInput.focus();
     return;
   } finally {

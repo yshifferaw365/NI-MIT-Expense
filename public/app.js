@@ -83,6 +83,13 @@ async function fetchPage(token, query, chunk) {
   if (chunk.cursor) params.set('cursor', chunk.cursor);
   const response = await fetch('/api/lines?' + params, { method: 'GET', headers: { Authorization: 'Bearer ' + token }, cache: 'no-store' });
   const result = await response.json().catch(() => ({}));
+  if (response.status === 401) {
+    // The dashboard marks a token it checked and rejected; any other 401 came from in front of it (in a codespace,
+    // an expired GitHub sign-in for the private preview), and the token was not checked.
+    const checked = response.headers.get('X-Dashboard-Auth') === 'rejected' || result.error === 'Unauthorized.';
+    throw new Error(checked ? 'The dashboard server did not accept this access token. Run npm run dashboard:token in the codespace terminal to see which token it accepts.'
+      : 'The request was refused before it reached the dashboard, so your access token was not checked. The GitHub sign-in for this private preview has probably expired: reload the page and load again.');
+  }
   if (!response.ok) throw new Error(result.error || 'Request failed (HTTP ' + response.status + ').');
   if (!Array.isArray(result.rows) || !result.source) throw new Error('Invalid response: no financial rows returned.');
   return result;
