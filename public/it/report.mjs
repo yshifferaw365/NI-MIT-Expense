@@ -807,10 +807,13 @@ function glAccountCrumb(src, account) {
 function drawBudget(body) {
   R.exportTables = [];
   const ctx = R.ctx, v = ctx.view;
-  const rep = ctx.budgetReport(R.spec.basis);
   const a = v.annual;
   const annual = R.spec.basis !== 'period';
-  const src = annual ? a?.view : v;
+  // An HQ / Consolidated budget figure (views.mjs budgetDrillSpec, budget-scope.mjs): the consolidated report of All
+  // subsidiaries (same fiscal year, natural accounts and filters), labelled as such; never the entity's own figure.
+  const consolidated = annual && R.spec.budgetScope === 'consolidated' && Boolean(a?.consolidated?.view);
+  const rep = ctx.budgetReport(R.spec.basis, consolidated ? 'consolidated' : null);
+  const src = consolidated ? a.consolidated.view : annual ? a?.view : v;
   if (!rep || !src) { body.append(el('p', { class: 'empty', text: 'The budget appears once the selected year has loaded.' })); R.exports = { name: R.spec.title, scope: [['Status', 'Not loaded']], tables: [] }; return; }
   const ledger = src.payments?.ledger;
   // The level: a crumb names a group or a natural account (a natural account alone finds its group).
@@ -826,7 +829,7 @@ function drawBudget(body) {
     : `${fyLabel(v.fy)} · ${v.range.label} · budget, actuals and commitments for ${actualsSpan}`;
   const st = budgetRowState(x, ledger);
   const cm = commitShown(x);
-  const result = annual ? a?.result : v.budget;
+  const result = consolidated ? a.consolidated.view.budget : annual ? a?.result : v.budget;
   const source = result?.entity?.label ?? null;
   // How each budget line attributes to an entity by its NetSuite dimensions (budget.mjs budgetAttribution).
   const attribution = result?.entity?.attribution ?? null;
@@ -848,9 +851,11 @@ function drawBudget(body) {
   const outside = outsideFyText(src.payments?.commitments, { long: true });
   const over = valueOf(x.available) !== null && valueOf(x.available) < 0;
   body.append(el('header', { class: 'report-head' },
-    el('p', { class: 'eyebrow', text: `Budget Report · ${annual ? 'annual basis' : 'reporting period'} · NetSuite budget lines` }),
+    el('p', { class: 'eyebrow', text: `Budget Report · ${annual ? 'annual basis' : 'reporting period'}${consolidated ? ` · ${R.spec.scopeLabel ?? 'HQ / Consolidated'} (all subsidiaries)` : ''} · NetSuite budget lines` }),
     el('h2', { id: 'report-title', text: levelName }),
-    el('p', { class: 'report-scope', text: basisText + (activeFilters().length ? ' · ' + activeFilters().join(' · ') : '') }),
+    el('p', { class: 'report-scope', text: basisText + (consolidated ? ` · all subsidiaries${activeFilters().filter(f => !f.startsWith('Subsidiary:')).length ? ' · ' + activeFilters().filter(f => !f.startsWith('Subsidiary:')).join(' · ') : ''}` : activeFilters().length ? ' · ' + activeFilters().join(' · ') : '') }),
+    consolidated ? el('p', { class: 'cons-note', id: 'budget-drill-scope', role: 'note', 'data-scope': 'consolidated',
+      text: `${R.spec.scopeLabel ?? 'HQ / Consolidated'}: the approved budget ${R.spec.scopeHeld ?? 'held centrally'} against the actuals and open purchase orders of all subsidiaries (one scope, the budget counted once). “${R.spec.scopeEntity ?? ''}” has no approved allocation of its own in this view, so these are not its figures; its own expenditure is in the entity view.` }) : null,
     el('p', {}, chip(STATES[st].tone, STATES[st].label), el('span', { class: 'muted', text: ` ${isNA(x.budget) ? x.budget.reason : st === 'complete' ? 'Budget, actuals and commitments read completely; the figures below reconcile with their source.' : st === 'partial' ? (x.commitmentStatus?.text ?? ledger?.text ?? '') : ''}` })),
     result?.entity?.source === 'finance' || ['attributed', 'applied'].includes(result?.entity?.state)
       ? el('p', { class: 'caption', id: 'budget-drill-ownership' }, chip(finance ? 'info' : 'na', finance ? 'Finance-confirmed' : result.entity.state === 'finance-blocked' ? 'Finance-confirmed mapping not applied' : 'NetSuite-derived'),
@@ -928,7 +933,7 @@ function drawBudget(body) {
     annual ? 'The budget is the full-year amount NetSuite holds per natural account; it is never phased, pro-rated or converted. Actuals are the posted GL lines of the fiscal year to date.' : 'The period has its own budget lines in NetSuite.',
     'A figure that cannot be stated is N/A with its reason, never zero.'
   ])));
-  R.exports = { name: `Budget Report - ${levelName}`, scope: [['Basis', basisText], ['Level', levelName], ['Budget source', source ?? (isNA(x.budget) ? x.budget.reason : '—')], ['Budget', valueOf(x.budget) ?? budText(x.budget)], ['Actuals', x.actual ?? ''], ['Hard Commitments', cm.value ?? cm.text],
+  R.exports = { name: `Budget Report - ${levelName}`, scope: [['Basis', basisText], ...(consolidated ? [['Budget scope', `${R.spec.scopeLabel ?? 'HQ / Consolidated'}: all subsidiaries, budget ${R.spec.scopeHeld ?? 'held centrally'}; not “${R.spec.scopeEntity ?? ''}”’s allocation`]] : []), ['Level', levelName], ['Budget source', source ?? (isNA(x.budget) ? x.budget.reason : '—')], ['Budget', valueOf(x.budget) ?? budText(x.budget)], ['Actuals', x.actual ?? ''], ['Hard Commitments', cm.value ?? cm.text],
     ['Total Forecast', valueOf(x.totalForecast) ?? budText(x.totalForecast)], ['Budget Available', valueOf(x.available) ?? budText(x.available)], ['Budget Available %', valueOf(x.availablePct) ?? pctText(x.availablePct)], ['Status', STATES[st].label], ['Generated', new Date().toISOString()]], tables: R.exportTables };
 }
 

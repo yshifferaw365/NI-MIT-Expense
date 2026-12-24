@@ -7,7 +7,7 @@
 <title>NI-MIT | IT Budget & Transaction Dashboard</title>
 <style>
 :root{
-  --charcoal:#253746;--charcoal-2:#1c2b38;--carmine:#9D2130;--carmine-dark:#7d1a26;--carmine-tint:#fbeef0;--bluegrey:#425563;
+  --charcoal:#253746;--charcoal-2:#1c2b38;--budget:#17374b;--carmine:#9D2130;--carmine-dark:#7d1a26;--carmine-tint:#fbeef0;--bluegrey:#425563;
   --bg:#f4f6f8;--surface:#fff;--border:#dde3e8;--border-2:#e9edf1;--ink:#1d2a35;--muted:#5d6b78;--tint:#f8f9fb;
   --critical:#b42318;--warning:#b54708;--info:#1d5fa8;--ok:#067647;--na:#5d6b78;
   --radius:8px;--shadow:0 1px 2px rgba(16,24,40,.05);
@@ -613,13 +613,23 @@ body.report-open{overflow:hidden}
 .gb-bars{display:grid;gap:3px;min-width:0}
 .gb-track{display:flex;align-items:center;gap:6px;min-height:13px}
 .gb-bar{display:block;height:11px;border-radius:0 4px 4px 0;min-width:2px}
-.gb-bar.budget{background:var(--charcoal)}
+.gb-bar.budget{background:var(--budget)}
 .gb-bar.actual{background:var(--carmine)}
 .gb-bar.neg{background:repeating-linear-gradient(135deg,var(--carmine) 0 3px,#fff 3px 5px);border:1px solid var(--carmine)}
+.gb-bar.budget.neg{background:repeating-linear-gradient(135deg,var(--budget) 0 3px,#fff 3px 5px);border-color:var(--budget)}
 .gb-value{font-variant-numeric:tabular-nums;font-weight:600;white-space:nowrap;font-size:11.5px}
 .gb-na{font-size:10.5px;color:var(--muted);border:1px dashed #9aa6b2;border-radius:3px;padding:0 6px;background:repeating-linear-gradient(135deg,#f1f3f5 0 3px,#fff 3px 6px);white-space:nowrap}
 .gb-meta{display:grid;grid-template-columns:auto 1fr;gap:0 6px;margin:0;font-size:11px;color:var(--muted)}
 .gb-meta dd{margin:0;text-align:right;font-variant-numeric:tabular-nums;color:var(--ink)}
+.gb-meta dd.negative{color:var(--critical);font-weight:650}
+/* Budget scope: the HQ / Consolidated comparison switch and the scope and reconciliation captions of budget panels */
+.scope-switch{display:inline-flex;border:1px solid var(--border);border-radius:6px;overflow:hidden;font-size:11.5px}
+.scope-switch button{border:0;background:#fff;color:var(--charcoal);padding:4px 9px;cursor:pointer;font:inherit}
+.scope-switch button[aria-pressed="true"]{background:var(--budget);color:#fff;font-weight:650}
+.scope-switch button:focus-visible{outline:2px solid var(--carmine);outline-offset:-2px}
+.scope-bar{display:flex;flex-wrap:wrap;align-items:center;gap:6px 10px;margin:0 0 8px}
+.scope-recon{font-size:11.5px;color:var(--muted)}
+.scope-recon.bad{color:var(--critical);font-weight:650}
 .gb-foot{display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap}
 @media(max-width:640px){.gb-row{grid-template-columns:1fr}.gb-meta{grid-template-columns:auto auto auto auto;justify-content:start;gap:0 8px}}
 
