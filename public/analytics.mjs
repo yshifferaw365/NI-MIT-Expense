@@ -39,12 +39,28 @@ export function filterLines(rows, filters = {}) {
   });
 }
 
-// CAD equivalent supplied by the middleware (cadAmount); a CAD-base line is already in CAD.
-// Returns null when neither is available, so no exchange rate is ever invented here.
+const finite = value => typeof value === 'number' && Number.isFinite(value);
+
+// CAD equivalent of a line, signed by the ledger. Shared rule with the IT dashboard (itCad).
+// `amount` is debit − credit in the subsidiary's base currency. The middleware's `cadAmount` does not follow
+// that sign on every line: it is positive on the credit lines of journal entries, intercompany journals and
+// vendor credits, where `amount` is negative. So only its magnitude is used and the sign always comes from
+// `amount`. A CAD-base line is already in CAD and uses `amount` itself.
+// Returns null when no CAD equivalent is available (or no ledger amount to sign it), so no exchange rate
+// is ever invented here.
 export function cadEquivalent(row) {
-  if (typeof row?.cadAmount === 'number' && Number.isFinite(row.cadAmount)) return row.cadAmount;
-  if (row?.baseCurrency === 'CAD' && typeof row.amount === 'number' && Number.isFinite(row.amount)) return row.amount;
-  return null;
+  const amount = row?.amount;
+  if (!finite(amount)) return null;
+  if (row.baseCurrency === 'CAD') return amount;
+  if (!finite(row.cadAmount)) return null;
+  return amount === 0 || row.cadAmount === 0 ? 0 : Math.sign(amount) * Math.abs(row.cadAmount);
+}
+
+// The middleware's cadAmount has the opposite sign to the ledger amount on this line, so the CAD
+// equivalent shown and summed is not the figure as supplied. Used to disclose corrected lines.
+export function cadSignCorrected(row) {
+  return finite(row?.amount) && finite(row.cadAmount) && row.amount !== 0 && row.cadAmount !== 0 &&
+    Math.sign(row.amount) !== Math.sign(row.cadAmount);
 }
 
 function addTo(map, key, seed, amount) {
