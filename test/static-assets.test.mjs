@@ -90,11 +90,18 @@ test('no form can submit natively: buttons wait for the script, and every submit
   }
   assert.match(it, /<button class="btn" type="submit" id="connect-submit" disabled>/);
   assert.match(it, /<p class="connect-boot" id="connect-boot">/);
+  // The start-up diagnostics load first and import nothing, so they still run when a dashboard module fails.
+  assert.match(it, /<script type="module" src="\/it\/boot\.mjs"><\/script>\n<script type="module" src="\/it\/app\.mjs"><\/script>/);
+  assert.doesNotMatch(fs.readFileSync(path.join(PUBLIC, 'it/boot.mjs'), 'utf8'), /^\s*import\b/m);
   assert.match(it, /<div class="menu" id="views-menu" hidden>/, 'the saved-view form opens only through the script');
   assert.match(root, /<button class="btn" id="load" type="submit" disabled>/);
   const app = fs.readFileSync(path.join(PUBLIC, 'it/app.mjs'), 'utf8'), rootApp = fs.readFileSync(path.join(PUBLIC, 'app.js'), 'utf8');
   for (const js of [app, rootApp]) assert.match(js, /document\.addEventListener\('submit', event => event\.preventDefault\(\), true\);/);
-  assert.match(app, /\$\('connect'\)\.addEventListener\('submit', connect\);\n[^\n]*\n[^\n]*\n\$\('connect-submit'\)\.disabled = false;/);
+  // Connect is bound, then enabled, before any other start-up step, so a failing step cannot block login.
+  assert.match(app, /\$\('connect'\)\.addEventListener\('submit', connect\);\n\$\('connect-submit'\)\.disabled = false;/);
+  const start = app.indexOf('// ---------- start ----------');
+  assert.ok(start > 0 && app.indexOf("$('connect-submit').disabled = false;", start) < app.indexOf('fillFy]', start));
+  assert.match(app, /try \{ step\(\); \} catch \(error\) \{/, 'each later start-up step is guarded and reported');
   assert.match(rootApp, /\$\('controls'\)\.addEventListener\('submit'[^\n]*\n[^\n]*\n\$\('load'\)\.disabled = false;/);
   // The Financial Configuration forms prevent native submission first, before any await.
   const fc = fs.readFileSync(path.join(PUBLIC, 'it/finconfig.mjs'), 'utf8');
