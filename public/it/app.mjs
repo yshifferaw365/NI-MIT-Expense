@@ -1404,16 +1404,18 @@ async function start({ refresh = false } = {}) {
 }
 
 // ---------- start ----------
-fillFy();
-bindNav();
-bindFilters();
-bindExport();
-bindSavedViews();
-$('connect').addEventListener('submit', connect);
 // Connect is disabled in the page until this script has bound it, so pressing Enter before the page has loaded cannot
-// submit the form natively (which the Content Security Policy, form-action 'none', would block).
+// submit the form natively (which the Content Security Policy, form-action 'none', would block). It is bound first,
+// so login works even if a later start-up step fails; such a step is reported instead of stopping the page.
+$('connect').addEventListener('submit', connect);
 $('connect-submit').disabled = false;
 $('connect-boot')?.remove();
+for (const [part, step] of [['year list', fillFy], ['navigation', bindNav], ['filters', bindFilters], ['export', bindExport], ['saved views', bindSavedViews]]) {
+  try { step(); } catch (error) {
+    console.error(`Dashboard start-up: the ${part} did not start.`, error);
+    setStatus(`Part of the dashboard (${part}) did not start: ${error?.message ?? error}. Reload the page; if this stays, report this message.`, true);
+  }
+}
 $('more').addEventListener('click', () => { void load({ resume: true }); });
 // Refresh re-reads the current month's accounts (new, renamed or moved accounts) and every scope line.
 $('refresh').addEventListener('click', () => { void start({ refresh: true }); });

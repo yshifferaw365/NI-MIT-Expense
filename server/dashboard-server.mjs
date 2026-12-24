@@ -8,7 +8,7 @@
 import http from 'node:http';
 import { createHash, timingSafeEqual } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
-import { pathToFileURL } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { promisify } from 'node:util';
 import { gzip as gzipCb, gunzipSync } from 'node:zlib';
 import { CACHE_TTL_MS, CHAIN_GRACE_MS, chainKey, createResponseCache, linesTtl, pageKey } from './response-cache.mjs';
@@ -16,6 +16,7 @@ import { LINES_PATH, MiddlewareError, middlewareGet, readMiddlewareConfig } from
 import { MONTH_PATTERN, createDiscovery, isoToday } from './account-discovery.mjs';
 import { BUDGET_HEADERS_PATH, BUDGET_LINES_PATH, BUDGET_SCOPE, budgetLineSpan, normalizeBudgetHeader, normalizeBudgetLines, readBudgetPages, reconcileBudgetTotal } from '../lib/budget-source.mjs';
 import { createOwnershipService } from './budget-ownership.mjs';
+import { portHolders, portReleased, stopOlder } from './older-server.mjs';
 
 // Per middleware request; the browser pages with `cursor`. 1000 is the middleware's own maximum (larger values are capped
 // to it), so a closed month is read in half the requests of 500-line pages.
@@ -790,16 +791,39 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
     const handler = createDashboardHandler(process.env);
     const host = process.env.HOST || '127.0.0.1';
     const port = Number(process.env.PORT || 8080);
-    http.createServer((req, res) => {
+    const server = http.createServer((req, res) => {
       handler(req, res).catch(() => {
         if (!res.headersSent) send(res, 500, { error: 'Internal error.' });
         else res.destroy();
       });
-    }).listen(port, host, () => {
+    });
+    // The port is often still held by an older copy of this server: one started before the last update (in a
+    // codespace, by postAttachCommand), which keeps running the old code. It is stopped and replaced, so this command
+    // always starts the code on disk. Any other program on the port is left alone.
+    let retried = false;
+    server.on('error', async error => {
+      if (error.code === 'EADDRINUSE' && !retried) {
+        retried = true;
+        const { older, other } = portHolders(port, fileURLToPath(import.meta.url));
+        const stopped = older.length && !other ? await stopOlder(older) : [];
+        if (stopped.length === older.length && stopped.length && await portReleased(port)) {
+          console.log(`Stopped an older dashboard server (process ${stopped.join(', ')}) that was still using port ${port}; it was started before the last update. Starting the current code.`);
+          server.close();
+          server.listen(port, host);
+          return;
+        }
+      }
+      console.error('Dashboard not started: ' + (error.code === 'EADDRINUSE'
+        ? `port ${port} is already in use by another program. If it is an older dashboard server, stop it (Ctrl+C in its terminal) and run npm run dashboard again; otherwise stop that program, or start the dashboard on another port: PORT=8081 npm run dashboard.`
+        : error.message));
+      process.exitCode = 1;
+    });
+    server.listen(port, host, () => {
       console.log(`Read-only dashboard listening on http://${host}:${port}`);
       const { CODESPACE_NAME: codespace, GITHUB_CODESPACES_PORT_FORWARDING_DOMAIN: domain } = process.env;
       if (codespace && domain) {
         console.log(`Private preview: https://${codespace}-${port}.${domain}  (GitHub sign-in required; keep port visibility Private)`);
+        console.log(`IT dashboard: https://${codespace}-${port}.${domain}/it`);
       }
     });
   } catch (error) {
