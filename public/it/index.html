@@ -145,6 +145,10 @@ body:not(.is-connected) .top-actions .top-btn{display:none}
 .connect-row .btn{min-height:46px;padding:10px 24px;border-radius:8px}
 .connect-row input:focus{border-color:var(--carmine)}
 .connect-feedback{font-size:12.5px;color:var(--critical);background:#fff4f3;border:1px solid #f7c4be;padding:9px 12px;border-radius:8px;margin:0}
+/* Shown only if the page's script has not started after a few seconds (the script removes it when Connect is ready). */
+.connect-boot{font-size:12.5px;color:var(--warning);background:#fffaeb;border:0 solid #fedf89;border-radius:8px;margin:0;max-height:0;overflow:hidden;animation:connect-boot 0s linear 6s forwards}
+@keyframes connect-boot{to{max-height:14em;border-width:1px;padding:9px 12px}}
+.server-notice{font-size:12.5px;color:var(--warning);background:#fffaeb;border:1px solid #fedf89;padding:9px 12px;border-radius:8px;margin:0 0 10px}
 .connect-privacy{font-size:12px;color:var(--muted);line-height:1.5;margin:0}
 .connect-disclosure{border-top:1px solid var(--border-2);padding-top:12px;color:var(--muted);font-size:12.5px}
 .connect-disclosure summary{cursor:pointer;color:var(--bluegrey);font-weight:650}
@@ -759,6 +763,7 @@ td .link-btn{white-space:nowrap}
 
 <nav class="subnav" id="subnav" aria-label="Section views"></nav>
 
+<p class="server-notice" id="server-notice" role="alert" hidden></p>
 <div class="statusbar" role="status" aria-live="polite">
   <span id="status">Not connected.</span>
   <div id="progress" hidden><div id="progressBar"></div></div>
@@ -784,9 +789,10 @@ td .link-btn{white-space:nowrap}
     <label class="connect-token-label" for="token">Dashboard access token</label>
     <div class="connect-row">
       <input class="input" id="token" type="password" placeholder="Enter dashboard access token" autocomplete="off" spellcheck="false" required>
-      <button class="btn" type="submit" id="connect-submit">Connect <span aria-hidden="true">→</span></button>
+      <button class="btn" type="submit" id="connect-submit" disabled>Connect <span aria-hidden="true">→</span></button>
     </div>
     <p class="connect-feedback" id="connect-feedback" role="alert" hidden></p>
+    <p class="connect-boot" id="connect-boot">The dashboard is still loading, so Connect is not available yet. If this message stays, reload the page. If it still stays, the dashboard server is running older code than these files (it was not restarted after an update): stop it and run <code>npm run dashboard</code> again.</p>
     <p class="connect-privacy">Your token stays in this browser tab's memory and is sent only to this dashboard server. The server accesses NI middleware using authorized read-only requests.</p>
     <details class="connect-disclosure">
       <summary>How the data connection works</summary>

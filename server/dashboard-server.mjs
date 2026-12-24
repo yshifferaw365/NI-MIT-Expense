@@ -188,11 +188,26 @@ const STATIC_FILES = {
   '/executive.mjs': { file: new URL('../public/executive.mjs', import.meta.url), type: 'text/javascript; charset=utf-8' },
   // NI-MIT IT Budget & Transaction Dashboard
   '/it': { file: new URL('../public/it/index.html', import.meta.url), type: 'text/html; charset=utf-8' },
-  '/it/': { file: new URL('../public/it/index.html', import.meta.url), type: 'text/html; charset=utf-8' },
-  ...Object.fromEntries(['app', 'model', 'mapping', 'charts', 'ui', 'views', 'drill', 'workbook', 'report', 'payments', 'evidence', 'accounts', 'scope', 'budget', 'nav', 'requests', 'ownership', 'finconfig'].map(name => [
-    `/it/${name}.mjs`, { file: new URL(`../public/it/${name}.mjs`, import.meta.url), type: 'text/javascript; charset=utf-8' }
-  ]))
+  '/it/': { file: new URL('../public/it/index.html', import.meta.url), type: 'text/html; charset=utf-8' }
 };
+/**
+ * The IT dashboard's ES modules: every public/it/<name>.mjs, matched by a strict name pattern (lower-case letters,
+ * digits and hyphens; no dot, slash or other path segment), so a module added to public/it is served without a list
+ * to keep in step (an unlisted module answered 404 and stopped the whole page from loading). Nothing outside
+ * public/it can be named.
+ */
+const IT_MODULE = /^\/it\/([a-z][a-z0-9-]{0,63})\.mjs$/;
+const itModule = pathname => {
+  const m = IT_MODULE.exec(pathname);
+  return m ? { file: new URL(`../public/it/${m[1]}.mjs`, import.meta.url), type: 'text/javascript; charset=utf-8' } : null;
+};
+/**
+ * The version of the browser–server interface. /api/meta reports it, and the page compares it with its own: a
+ * server process started before the code was updated (the page and its modules are read from disk on every request,
+ * the routes only when the server starts) is reported with "restart the dashboard server" rather than failing
+ * request by request.
+ */
+export const DASHBOARD_API_VERSION = 2;
 
 // Segment values such as "----" mean "none" in the source.
 const segment = value => (typeof value?.name === 'string' && !/^-+$/.test(value.name.trim()) ? value.name : null);
@@ -516,9 +531,21 @@ export function createDashboardHandler(env, { fetchFn = fetch, readStatic = file
     if (url.pathname.startsWith(FINANCE_PREFIX)) return financeConfig(req, res, url);
     if (req.method !== 'GET') return send(res, 405, { error: 'Read-only: only GET is allowed.' }, { Allow: 'GET' });
 
-    const asset = STATIC_FILES[url.pathname];
+    // Browsers ask for /favicon.ico on their own: answered with no content (no 404 in the console). The page declares
+    // no icon, so the Content Security Policy needs no image source.
+    if (url.pathname === '/favicon.ico') {
+      const { 'Content-Type': _none, ...headers } = baseHeaders('', { 'Cache-Control': 'public, max-age=86400' });
+      res.writeHead(204, headers);
+      return res.end();
+    }
+    const asset = STATIC_FILES[url.pathname] ?? itModule(url.pathname);
     if (asset) {
-      const content = Buffer.from(await readStatic(asset.file));
+      let file;
+      try { file = await readStatic(asset.file); } catch (error) {
+        if (error?.code === 'ENOENT') return send(res, 404, { error: 'Not found.' });
+        throw error;
+      }
+      const content = Buffer.from(file);
       const etag = '"' + createHash('sha256').update(content).digest('base64url').slice(0, 27) + '"';
       const headers = { 'Content-Type': asset.type, 'Cache-Control': 'no-cache', ETag: etag };
       if (req.headers['if-none-match'] === etag) { res.writeHead(304, baseHeaders(asset.type, headers)); return res.end(); }
@@ -541,6 +568,7 @@ export function createDashboardHandler(env, { fetchFn = fetch, readStatic = file
 
     if (url.pathname === '/api/meta') {
       return send(res, 200, {
+        apiVersion: DASHBOARD_API_VERSION,
         readOnly: true,
         environment: env.CODESPACE_NAME ? 'GitHub Codespaces (private preview)' : 'Local server',
         user: env.GITHUB_USER || null,
