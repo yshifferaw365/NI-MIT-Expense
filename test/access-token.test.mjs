@@ -188,7 +188,7 @@ test('restarting keeps the accepted token; changing it takes --switch-token', { 
   const run = (token, args) => { const c = start(port, token, args); children.push(c); return c; };
   try {
     const first = run(TOKEN_A);
-    await until(() => /listening/.test(first.output));
+    await until(() => /listening/.test(first.output) && /Access token: .*\n/.test(first.output)); // printed in two writes
     assert.match(first.output, new RegExp(`Access token: DASHBOARD_ACCESS_TOKEN from this process's environment, 40 characters, check code ${checkCode(TOKEN_A)} `));
     assert.equal(await accepts(port, TOKEN_A), true);
 
