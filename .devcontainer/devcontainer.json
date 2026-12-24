@@ -16,13 +16,13 @@
       "description": "A private passphrase of at least 32 characters that you choose. You type it into the dashboard to load data."
     },
     "BUDGET_OWNERSHIP_LOG": {
-      "description": "Optional (Financial Configuration). Absolute path of the Finance approval log outside the repository, e.g. /workspaces/finance-config/budget-ownership.jsonl. Leave empty to keep the page read-only."
+      "description": "Optional pilot, disabled by default (Financial Configuration). Absolute path of the Finance approval log outside the repository, e.g. /workspaces/finance-config/budget-ownership.jsonl. Leave empty to keep the page read-only."
     },
     "BUDGET_OWNERSHIP_LOG_KEY": {
-      "description": "Optional (Financial Configuration). Random key of at least 32 characters that signs the approval log: npm run finance-user -- --log-key. Keep it unchanged."
+      "description": "Optional pilot, disabled by default (Financial Configuration). Random key of at least 32 characters that signs the approval log: npm run finance-user -- --log-key. Keep it unchanged."
     },
     "FINANCE_CONFIG_USERS": {
-      "description": "Optional (Financial Configuration). Finance users and roles, separated by ';', each from npm run finance-user -- --name \"Full Name\" --role editor|approver. Holds token digests only."
+      "description": "Optional pilot, disabled by default (Financial Configuration). Finance users and roles, separated by ';', each from npm run finance-user -- --name \"Full Name\" --role editor|approver. Holds token digests only."
     }
   },
 

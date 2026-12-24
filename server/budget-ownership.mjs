@@ -93,26 +93,60 @@ function realish(p) {
 }
 
 /**
- * The Financial Configuration settings from the environment: { enabled: true, file, key, users } or
- * { enabled: false, reason }. Disabled (read-only, no mapping applied) unless all three settings are present and safe.
+ * The Financial Configuration settings from the environment: { enabled: true, status: 'enabled', file, key, users } or
+ * { enabled: false, status, reason }. An optional pilot, disabled by default: nothing is recorded or applied unless all
+ * three settings are present and safe. status is 'disabled' (none set: the default) or 'misconfigured' (some set,
+ * or not valid).
  */
 export function ownershipConfig(env, { repoRoot = REPO_ROOT } = {}) {
   const file = env.BUDGET_OWNERSHIP_LOG?.trim();
   const key = env.BUDGET_OWNERSHIP_LOG_KEY?.trim();
   const usersText = env.FINANCE_CONFIG_USERS?.trim();
   const missing = [['BUDGET_OWNERSHIP_LOG', file], ['BUDGET_OWNERSHIP_LOG_KEY', key], ['FINANCE_CONFIG_USERS', usersText]].filter(([, v]) => !v).map(([k]) => k);
-  if (missing.length === 3) return { enabled: false, reason: 'Financial Configuration is not set up on this server: no Finance-confirmed mapping can be recorded or applied. The server operator sets BUDGET_OWNERSHIP_LOG, BUDGET_OWNERSHIP_LOG_KEY and FINANCE_CONFIG_USERS as private settings (see README).' };
-  if (missing.length) return { enabled: false, reason: `Financial Configuration is incomplete on this server (missing ${missing.join(', ')}): no Finance-confirmed mapping can be recorded or applied.` };
-  if (!path.isAbsolute(file)) return { enabled: false, reason: 'BUDGET_OWNERSHIP_LOG must be an absolute path outside the repository.' };
+  const off = reason => ({ enabled: false, status: 'misconfigured', reason });
+  if (missing.length === 3) return { enabled: false, status: 'disabled', reason: 'The Financial Configuration pilot is disabled (the default) and not set up on this server: no Finance-confirmed mapping can be recorded or applied. To run the pilot, the server operator sets BUDGET_OWNERSHIP_LOG, BUDGET_OWNERSHIP_LOG_KEY and FINANCE_CONFIG_USERS as private settings (see README).' };
+  if (missing.length) return off(`Financial Configuration is incomplete on this server (missing ${missing.join(', ')}): no Finance-confirmed mapping can be recorded or applied.`);
+  if (!path.isAbsolute(file)) return off('BUDGET_OWNERSHIP_LOG must be an absolute path outside the repository.');
   const resolved = path.resolve(file);
   const roots = [path.resolve(repoRoot), realish(path.resolve(repoRoot))];
-  if (roots.some(r => inside(resolved, r) || inside(realish(resolved), r))) return { enabled: false, reason: 'BUDGET_OWNERSHIP_LOG points inside the repository; the approval log must be kept outside it so it can never be committed.' };
-  if (key.length < MIN_KEY) return { enabled: false, reason: `BUDGET_OWNERSHIP_LOG_KEY must be at least ${MIN_KEY} characters.` };
+  if (roots.some(r => inside(resolved, r) || inside(realish(resolved), r))) return off('BUDGET_OWNERSHIP_LOG points inside the repository; the approval log must be kept outside it so it can never be committed.');
+  if (key.length < MIN_KEY) return off(`BUDGET_OWNERSHIP_LOG_KEY must be at least ${MIN_KEY} characters.`);
   const { users, errors } = parseFinanceUsers(usersText);
-  if (errors.length) return { enabled: false, reason: `FINANCE_CONFIG_USERS is not valid (${errors.join('; ')}).` };
-  if (!users.length) return { enabled: false, reason: 'FINANCE_CONFIG_USERS lists no user.' };
-  if (!users.some(u => u.roles.includes('approver'))) return { enabled: false, reason: 'FINANCE_CONFIG_USERS lists no approver.' };
-  return { enabled: true, file: resolved, key, users };
+  if (errors.length) return off(`FINANCE_CONFIG_USERS is not valid (${errors.join('; ')}).`);
+  if (!users.length) return off('FINANCE_CONFIG_USERS lists no user.');
+  if (!users.some(u => u.roles.includes('approver'))) return off('FINANCE_CONFIG_USERS lists no approver.');
+  return { enabled: true, status: 'enabled', file: resolved, key, users };
+}
+
+/** Which of the three pilot settings are present (true/false only: never a value, a path, a key or a token). */
+export const pilotSettings = env => Object.fromEntries(['BUDGET_OWNERSHIP_LOG', 'BUDGET_OWNERSHIP_LOG_KEY', 'FINANCE_CONFIG_USERS'].map(k => [k, Boolean(env[k]?.trim())]));
+
+/**
+ * The pilot's configuration status for Administration, safe to show to every dashboard user:
+ * - status: 'disabled' (the default: no setting), 'misconfigured' (incomplete or not valid: nothing recorded or
+ *   applied), 'blocked' (set up, but the approval log does not verify: nothing applied, changes refused) or 'active';
+ * - twoPersonReady: whether some approver can approve a proposal made by someone else (the four-eyes rule needs two
+ *   people, one of them an approver);
+ * - users: counts by role (names are not listed here); lastChangeAt: the latest verified log entry.
+ * The current sign-in (personal Finance tokens) and storage (a signed, append-only file on this server) are pilot
+ * mechanisms; docs/financial-configuration-pilot.md describes their replacement.
+ */
+export function pilotStatus(config, settings, current = null) {
+  const users = config.enabled ? config.users : [];
+  const approvers = users.filter(u => u.roles.includes('approver'));
+  const proposers = users.filter(u => u.roles.includes('editor') || u.roles.includes('approver'));
+  const verified = Boolean(current?.ok);
+  return {
+    mode: 'pilot',
+    status: !config.enabled ? config.status : verified ? 'active' : 'blocked',
+    reason: config.enabled ? null : config.reason,
+    settings,
+    users: config.enabled ? { total: users.length, editors: users.filter(u => u.roles.includes('editor')).length, approvers: approvers.length } : null,
+    twoPersonReady: config.enabled ? approvers.some(a => proposers.some(p => p.name !== a.name)) : null,
+    lastChangeAt: verified ? current.entries.at(-1)?.at ?? null : null,
+    signIn: 'personal Finance tokens (pilot)',
+    storage: 'signed, append-only file on this dashboard server, outside the repository (pilot)'
+  };
 }
 
 /**
@@ -275,6 +309,7 @@ const historyOf = (e, byId) => ({
  */
 export function createOwnershipService(env, { repoRoot = REPO_ROOT, now = () => new Date() } = {}) {
   const config = ownershipConfig(env, { repoRoot });
+  const settings = pilotSettings(env);
   const log = config.enabled ? createOwnershipLog({ file: config.file, key: config.key, now }) : null;
   const fail = (status, error) => Object.assign(new Error(error), { status });
   function current() {
@@ -283,11 +318,11 @@ export function createOwnershipService(env, { repoRoot = REPO_ROOT, now = () => 
     return { ...read, rules: ownershipRules(read.entries) };
   }
   function state() {
-    if (!config.enabled) return { configured: false, reason: config.reason, integrity: null, rules: [], history: [] };
+    if (!config.enabled) return { configured: false, reason: config.reason, pilot: pilotStatus(config, settings), integrity: null, rules: [], history: [] };
     const c = current();
     const byId = new Map(c.rules.map(r => [r.id, r]));
     return {
-      configured: true, reason: null,
+      configured: true, reason: null, pilot: pilotStatus(config, settings, c),
       integrity: { ok: c.ok, entries: c.entries.length, error: c.ok ? null : c.error },
       // A log that does not verify applies nothing: its rules are listed for review but marked unverified.
       rules: c.rules.map(r => ({ ...r, verified: c.ok })),
@@ -347,5 +382,5 @@ export function createOwnershipService(env, { repoRoot = REPO_ROOT, now = () => 
     const entry = log.append({ action, id, by: user.name, roles: user.roles, reference, note });
     return ownershipRules([...c.entries, entry]).find(r => r.id === id);
   }
-  return { config: { enabled: config.enabled, reason: config.reason ?? null }, state, userFor, propose, act };
+  return { config: { enabled: config.enabled, status: config.status, reason: config.reason ?? null }, state, userFor, propose, act };
 }

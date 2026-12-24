@@ -12,6 +12,7 @@ import {
 } from './model.mjs';
 import { budgetEntityEvidence, budgetFor, budgetOfAccounts, budgetReport } from './budget.mjs';
 import { RENDERERS, budgetReportOf, planningTotal } from './views.mjs';
+import { pilotIndicator } from './finconfig.mjs';
 import { applyPayments, commitmentWindow, documentsNeeded, paymentPosition, reconcileYear } from './payments.mjs';
 import { diagnoseMissingCad, diagnosisMemory } from './evidence.mjs';
 import { indexTransactions, readableLines, recordLabel } from './drill.mjs';
@@ -346,6 +347,7 @@ function entityEvidence(mapping) {
 /** Reads the mappings, their approvals and history from this server (never from the middleware). */
 async function loadOwnership() {
   state.ownership = { ...(state.ownership ?? {}), loading: true };
+  renderPilotIndicator();
   try {
     const r = await getJson('/api/finance-config/budget-ownership');
     state.ownership = { loading: false, error: null, ...r };
@@ -353,7 +355,21 @@ async function loadOwnership() {
     state.ownership = { loading: false, configured: Boolean(state.meta?.financeConfig), error: error.message, rules: [], history: [], integrity: null };
   }
   state.ownershipVersion += 1;
+  renderPilotIndicator();
   scheduleRender();
+}
+/** Administration: the pilot's configuration status on the sidebar's Financial Configuration link (text, not colour alone). */
+function renderPilotIndicator() {
+  const node = $('finconfig-status');
+  const link = node?.closest('a');
+  const ind = pilotIndicator(state.meta, state.ownership);
+  if (!node) return;
+  node.hidden = !ind;
+  if (!ind) return;
+  node.textContent = ind.label;
+  node.dataset.state = ind.state;
+  node.title = `Financial Configuration (optional pilot): ${ind.title}`;
+  if (link) link.title = `Financial Configuration — ${ind.title}`;
 }
 /**
  * What budgetFor receives: the mappings (only approved ones are applied), or a state that keeps an entity's budget
@@ -841,6 +857,7 @@ const ctx = {
   // user, and what the page needs from the data already loaded (no request of its own to the middleware).
   ownership: () => state.ownership,
   reloadOwnership: () => loadOwnership(),
+  financeStatus: () => pilotIndicator(state.meta, state.ownership),
   financeUser: () => (state.financeUser ? { name: state.financeUser.name, roles: [...state.financeUser.roles] } : null),
   financeSignIn: async token => {
     const response = await fetch('/api/finance-config/session', { headers: { Authorization: 'Bearer ' + state.token, 'X-Finance-Token': token, Accept: 'application/json' }, cache: 'no-store' });
@@ -858,8 +875,9 @@ const ctx = {
     const answer = await response.json().catch(() => ({}));
     if (response.status === 401 && /Finance token/.test(answer.error ?? '')) state.financeUser = null;
     if (!response.ok) throw new HttpError(answer.error || `The change was not accepted (HTTP ${response.status}).`, response.status, answer);
-    state.ownership = { loading: false, error: null, configured: answer.configured, reason: answer.reason, integrity: answer.integrity, rules: answer.rules, history: answer.history };
+    state.ownership = { loading: false, error: null, configured: answer.configured, reason: answer.reason, pilot: answer.pilot, integrity: answer.integrity, rules: answer.rules, history: answer.history };
     state.ownershipVersion += 1;
+    renderPilotIndicator();
     render();
     return answer.rule;
   },
@@ -1049,6 +1067,7 @@ function renderHeader() {
   const alerts = view.alerts.filter(a => a.severity === 'critical' || a.severity === 'warning').length;
   $('alert-count').textContent = alerts ? String(alerts) : '';
   $('alert-count').hidden = !alerts;
+  renderPilotIndicator();
 }
 
 // ---------- filters ----------

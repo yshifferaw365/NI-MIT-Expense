@@ -1,4 +1,5 @@
-// Administration → Financial Configuration: Finance-confirmed budget ownership mappings.
+// Administration → Financial Configuration: Finance-confirmed budget ownership mappings, an optional pilot that is
+// disabled by default (nothing is recorded or applied until the server operator sets it up).
 //
 // Everyone with the dashboard token sees the mappings, their approvals, the reconciliation with the consolidated
 // NetSuite budget and the change history. Changing them needs a Finance user's personal token (kept in this tab's
@@ -31,8 +32,67 @@ function scopeLines(data) {
   return { all, lines, accountOf };
 }
 
+const PILOT_DOC = 'docs/financial-configuration-pilot.md';
+/**
+ * The pilot's configuration status for Administration (the sidebar indicator and the status card), from the
+ * approval-log read when there is one, otherwise from /api/meta. state: disabled (the default), misconfigured,
+ * checking, active, not-ready (active, but no proposal can be approved: the four-eyes rule needs a second person),
+ * blocked (the log does not verify) or unknown (the status could not be read). Null before connecting.
+ */
+export function pilotIndicator(meta, o) {
+  if (!meta) return null;
+  const p = o?.pilot ?? null;
+  const rules = o?.rules ?? [];
+  const approved = rules.filter(r => r.status === 'approved' && r.verified !== false).length;
+  const pending = rules.filter(r => r.status === 'draft').length;
+  const state = p ? (p.status === 'active' && p.twoPersonReady === false ? 'not-ready' : p.status)
+    : o?.error ? 'unknown'
+      : meta.financeConfig || meta.financeConfigStatus === 'enabled' ? 'checking'
+        : meta.financeConfigStatus === 'misconfigured' ? 'misconfigured' : 'disabled';
+  const applied = `${approved} approved mapping${approved === 1 ? '' : 's'} applied · ${pending} awaiting approval (not applied).`;
+  const entityNa = 'With an entity filter, budgets show N/A until this is resolved; All subsidiaries is unaffected.';
+  const info = {
+    disabled: { label: 'Off', tone: 'na', title: 'Disabled (default)', text: 'The optional pilot is disabled on this server, as it is by default. No Finance-confirmed mapping is recorded or applied: budgets follow the NetSuite budget lines as held and the NetSuite-derived attribution.' },
+    misconfigured: { label: 'Check', tone: 'warning', title: 'Not active: settings incomplete or not valid', text: `${p?.reason ?? 'The pilot settings on this server are incomplete or not valid.'} Budgets follow the NetSuite budget lines as held until the server operator corrects the settings.` },
+    checking: { label: '…', tone: 'na', title: 'Checking the approval log', text: 'Reading and verifying the approval log. Entity budgets show Loading until it is verified.' },
+    unknown: { label: 'Check', tone: 'warning', title: 'Status could not be read', text: `The Financial Configuration status could not be read (${o?.error}). ${entityNa}` },
+    active: { label: 'Pilot', tone: 'info', title: 'Pilot active', text: `${applied} Only mappings approved by a second person are applied.` },
+    'not-ready': { label: 'Pilot', tone: 'warning', title: 'Pilot active: approvals need a second person', text: `${applied} No proposal can be approved yet: the four-eyes rule needs two Finance users, one of them an approver, and the settings list only one person who can approve someone else’s proposal.` },
+    blocked: { label: 'Blocked', tone: 'critical', title: 'Blocked: the approval log does not verify', text: `No Finance-confirmed mapping is applied and no change is accepted until the server operator restores the approval log. ${entityNa}` }
+  }[state];
+  return { state, ...info, approved, pending };
+}
+
+/** Administration status of the pilot: what is in force, whether approvals can happen, and what replaces the pilot. */
+function statusCard(o, ind) {
+  const p = o.pilot ?? null;
+  const users = p?.users;
+  const approval = users
+    ? `${p.twoPersonReady ? 'Ready' : 'Not ready'}: ${users.total} Finance user${users.total === 1 ? '' : 's'} (${users.editors} editor${users.editors === 1 ? '' : 's'}, ${users.approvers} approver${users.approvers === 1 ? '' : 's'}). A Finance editor or approver proposes; a different approver approves, with a Finance reference.`
+    : 'Two-person approval whenever the pilot is enabled: a Finance editor or approver proposes; a different approver approves, with a Finance reference.';
+  const log = ind.state === 'checking' ? 'Being read and verified…' : !o.configured ? 'Not in use.'
+    : o.integrity?.ok ? `Verified (${o.integrity.entries} entr${o.integrity.entries === 1 ? 'y' : 'ies'}${p?.lastChangeAt ? `; last change ${dateTime(p.lastChangeAt)}` : ''}). Every proposal, approval, rejection, withdrawal and revocation is kept, signed, in order.`
+      : o.integrity ? 'Does not verify: no mapping applied and no change accepted.' : '—';
+  const settings = p?.settings ? Object.entries(p.settings).map(([k, v]) => `${k}: ${v ? 'set' : 'not set'}`).join(' · ') : '—';
+  const rows = [
+    ['Status', el('span', {}, chip(ind.tone, ind.label), el('span', { text: ` ${ind.title}` }))],
+    ['Budget figures', ind.text],
+    ['Approval', approval],
+    ['Approval log', log],
+    ['Pilot settings', `${settings} (values are never shown). Removing a setting disables the pilot again.`],
+    ['Sign-in', 'Pilot: personal Finance tokens checked by this server; viewing needs only the dashboard passphrase. Planned: Microsoft Entra ID single sign-on, with Finance editor and approver app roles.'],
+    ['Storage', 'Pilot: a signed, append-only approval log on this dashboard server, outside the repository, holding mapping rules and approvals only. Planned: secure Azure storage, with the signing key in Azure Key Vault.'],
+    ['NetSuite data', 'Read-only: GET requests through the NI middleware. Transactions and budget lines are processed in memory (this browser tab and the dashboard server’s memory cache) and are never written to disk or to the approval log.'],
+    ['Migration plan', `${PILOT_DOC} in the repository.`]
+  ];
+  return el('section', { class: 'card', id: 'fc-status', 'data-state': ind.state, 'aria-label': 'Financial Configuration status' },
+    el('h3', { class: 'card-title' }, el('span', { text: 'Configuration status ' }), chip('info', 'Optional pilot')),
+    el('dl', { class: 'facts' }, ...rows.flatMap(([k, v]) => [el('dt', { text: k }), typeof v === 'string' ? el('dd', { text: v }) : el('dd', {}, v)])));
+}
+
 export function renderFinConfig(root, ctx) {
   const o = ctx.ownership() ?? { loading: true };
+  const ind = ctx.financeStatus();
   const user = ctx.financeUser();
   const data = ctx.financeData();
   const active = document.activeElement && root.contains(document.activeElement) ? document.activeElement.id : null;
@@ -41,7 +101,7 @@ export function renderFinConfig(root, ctx) {
   const can = role => Boolean(user?.roles?.includes(role));
   const canPropose = can('editor') || can('approver');
 
-  const nodes = [intro(o, rules)];
+  const nodes = [ind ? statusCard(o, ind) : null, intro(o, rules)].filter(Boolean);
   if (o.loading && !o.rules) nodes.push(el('p', { class: 'card empty', text: 'Reading the Finance-confirmed budget ownership mappings…' }));
   else if (o.error) nodes.push(el('section', { class: 'card', role: 'alert' }, el('h3', { class: 'card-title', text: 'Mappings could not be read' }), el('p', { text: o.error })));
   else if (!o.configured) nodes.push(setupCard(o));
@@ -79,9 +139,9 @@ function intro(o, rules) {
 
 function setupCard(o) {
   return el('section', { class: 'card', id: 'fc-setup' },
-    el('h3', { class: 'card-title', text: 'Not set up on this server' }),
+    el('h3', { class: 'card-title', text: o.pilot?.status === 'misconfigured' ? 'Pilot settings to correct' : 'How to enable the pilot' }),
     el('p', { text: o.reason ?? 'Financial Configuration is not set up.' }),
-    el('p', { class: 'muted', text: 'Until it is, no Finance-confirmed mapping can be recorded or applied, and budgets follow the NetSuite budget lines as held. The server operator sets three private settings (Codespace secrets), then restarts the dashboard:' }),
+    el('p', { class: 'muted', text: 'Until it is enabled, no Finance-confirmed mapping can be recorded or applied, and budgets follow the NetSuite budget lines as held. To run the pilot, the server operator sets three private settings (Codespace secrets), then restarts the dashboard:' }),
     el('ol', { class: 'bullets' },
       el('li', { text: 'BUDGET_OWNERSHIP_LOG: an absolute path outside the repository for the approval log (the server refuses a path inside it).' }),
       el('li', { text: 'BUDGET_OWNERSHIP_LOG_KEY: a random key of at least 32 characters (npm run finance-user -- --log-key).' }),

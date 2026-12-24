@@ -546,8 +546,11 @@ export function createDashboardHandler(env, { fetchFn = fetch, readStatic = file
         user: env.GITHUB_USER || null,
         // Optional deployment setting: the NetSuite parent (name path) used as the scope until a user chooses one.
         scopeRoot: env.NATURAL_ACCOUNT_SCOPE_ROOT?.trim() || null,
-        // Administration → Financial Configuration: whether Finance-confirmed budget ownership mappings can be recorded.
+        // Administration → Financial Configuration (optional pilot, disabled by default): whether Finance-confirmed
+        // budget ownership mappings can be recorded, and the configuration status ('disabled', 'misconfigured' or
+        // 'enabled'; the approval log's own check is in /api/finance-config/budget-ownership). Never a setting's value.
         financeConfig: ownership.config.enabled,
+        financeConfigStatus: ownership.config.status,
         serverTime: new Date().toISOString()
       });
     }

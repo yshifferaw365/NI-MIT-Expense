@@ -8,7 +8,7 @@ import fs from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
-import { REPO_ROOT, createOwnershipService, ownershipConfig, ownershipRules, parseFinanceUsers, proposalConflict, userForToken, validateProposal } from '../server/budget-ownership.mjs';
+import { REPO_ROOT, createOwnershipService, ownershipConfig, ownershipRules, parseFinanceUsers, pilotStatus, proposalConflict, userForToken, validateProposal } from '../server/budget-ownership.mjs';
 import { createDashboardHandler } from '../server/dashboard-server.mjs';
 import { financeUserEntry } from '../scripts/finance-user.mjs';
 
@@ -166,6 +166,37 @@ async function withServer(extraEnv, run) {
 const auth = (finance, extra = {}) => ({ Authorization: `Bearer ${TOKEN}`, ...(finance ? { 'X-Finance-Token': finance } : {}), ...extra });
 const post = (base, p, body, finance, headers = { 'Content-Type': 'application/json' }) => fetch(base + p, { method: 'POST', headers: auth(finance, headers), body: typeof body === 'string' ? body : JSON.stringify(body) });
 
+test('pilot status: disabled by default; misconfigured, active or blocked; two-person readiness; never a value', () => {
+  const off = createOwnershipService({}).state().pilot;
+  assert.equal(off.status, 'disabled');
+  assert.match(off.reason, /pilot is disabled \(the default\)/);
+  assert.deepEqual(off.settings, { BUDGET_OWNERSHIP_LOG: false, BUDGET_OWNERSHIP_LOG_KEY: false, FINANCE_CONFIG_USERS: false });
+  assert.deepEqual([off.users, off.twoPersonReady, off.lastChangeAt, off.mode], [null, null, null, 'pilot']);
+  const dir = tmp();
+  try {
+    const part = createOwnershipService({ BUDGET_OWNERSHIP_LOG: envFor(dir).BUDGET_OWNERSHIP_LOG, BUDGET_OWNERSHIP_LOG_KEY: 'short' }).state().pilot;
+    assert.equal(part.status, 'misconfigured');
+    assert.deepEqual(part.settings, { BUDGET_OWNERSHIP_LOG: true, BUDGET_OWNERSHIP_LOG_KEY: true, FINANCE_CONFIG_USERS: false });
+    assert.equal(createOwnershipService(envFor(dir, { BUDGET_OWNERSHIP_LOG_KEY: 'short' })).state().pilot.status, 'misconfigured');
+    // One person holding both roles cannot complete the four-eyes rule alone: active, but not ready.
+    const solo = createOwnershipService(envFor(dir, { FINANCE_CONFIG_USERS: `Syn Second|editor+approver|${hash(APPROVER2)}` })).state().pilot;
+    assert.deepEqual([solo.status, solo.twoPersonReady, solo.users], ['active', false, { total: 1, editors: 1, approvers: 1 }]);
+    const svc = createOwnershipService(envFor(dir), { now: () => new Date('2026-12-02T09:00:00Z') });
+    const empty = svc.state().pilot;
+    assert.deepEqual([empty.status, empty.twoPersonReady, empty.users, empty.lastChangeAt], ['active', true, { total: 3, editors: 2, approvers: 2 }, null]);
+    svc.propose(editor, PROPOSAL);
+    assert.equal(svc.state().pilot.lastChangeAt, '2026-12-02T09:00:00.000Z');
+    // The status never carries a setting's value: no path, key, token or token hash.
+    const text = JSON.stringify(svc.state().pilot);
+    for (const secret of [KEY, dir, EDITOR, APPROVER, hash(EDITOR), hash(APPROVER)]) assert.ok(!text.includes(secret));
+    const file = envFor(dir).BUDGET_OWNERSHIP_LOG;
+    fs.writeFileSync(file, fs.readFileSync(file, 'utf8').replace('"value":60', '"value":95'));
+    const blocked = svc.state().pilot;
+    assert.deepEqual([blocked.status, blocked.lastChangeAt], ['blocked', null]);
+    assert.equal(pilotStatus({ enabled: false, status: 'disabled', reason: 'x' }, {}).status, 'disabled');
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
 test('HTTP: reading needs the dashboard token; changing also needs a Finance token and the role; the middleware is never written', async () => {
   const dir = tmp();
   try {
@@ -196,7 +227,8 @@ test('HTTP: reading needs the dashboard token; changing also needs a Finance tok
       // Every other route stays read-only (GET only).
       assert.equal((await fetch(base + '/api/lines', { method: 'POST', headers: auth() })).status, 405);
       assert.equal((await fetch(base + '/api/budget', { method: 'PUT', headers: auth() })).status, 405);
-      assert.equal((await (await fetch(base + '/api/meta', { headers: auth() })).json()).financeConfig, true);
+      const meta = await (await fetch(base + '/api/meta', { headers: auth() })).json();
+      assert.deepEqual([meta.financeConfig, meta.financeConfigStatus], [true, 'enabled']);
     });
     assert.deepEqual(calls, [], 'no middleware request at all');
   } finally { fs.rmSync(dir, { recursive: true, force: true }); }
@@ -208,6 +240,8 @@ test('HTTP: without the settings, Financial Configuration is read-only and appli
     assert.deepEqual([read.configured, read.rules], [false, []]);
     assert.match(read.reason, /not set up on this server/);
     assert.equal((await post(base, '/api/finance-config/budget-ownership/proposals', PROPOSAL, EDITOR)).status, 503);
-    assert.equal((await (await fetch(base + '/api/meta', { headers: auth() })).json()).financeConfig, false);
+    assert.equal(read.pilot.status, 'disabled');
+    const meta = await (await fetch(base + '/api/meta', { headers: auth() })).json();
+    assert.deepEqual([meta.financeConfig, meta.financeConfigStatus], [false, 'disabled']);
   });
 });
