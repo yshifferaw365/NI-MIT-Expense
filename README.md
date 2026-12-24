@@ -341,6 +341,8 @@ The dashboard runs inside a codespace. The codespace's forwarded port is **priva
 
 Keep the port visibility **Private**: never switch it to Public or Organization. Stop the codespace when you are done; it also stops automatically when idle.
 
+**After pulling an update, restart the dashboard server.** The server reads page files from disk on each request, but its code and routes are loaded once at start. A server left running from before a `git pull` serves the new pages and answers HTTP 404 for code it does not yet know, so the dashboard cannot start. In the `dashboard` terminal press **Ctrl+C**, run `npm run dashboard` again, then reload the page. The page reports a server that was not restarted: `/it` shows a notice when the server's interface version (`apiVersion` in `/api/meta`, currently 2) differs from the one the page expects. If the dashboard's script cannot load at all, Connect stays disabled and a note says the same, so the browser never submits the form itself (which the Content Security Policy blocks).
+
 To run elsewhere, configure `MIDDLEWARE_BASE_URL`, `MIDDLEWARE_API_KEY` and `DASHBOARD_ACCESS_TOKEN` as hosted secrets and run `npm run dashboard` (`HOST`/`PORT` optional; default `127.0.0.1:8080`) behind the organization's SSO.
 
 IT totals cover the natural accounts under the NetSuite parent chosen in the dashboard (or `NATURAL_ACCOUNT_SCOPE_ROOT`); Finance should confirm that parent. Cost centre and expense category are read on every line and reported as not populated while they are empty.

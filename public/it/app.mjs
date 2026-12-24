@@ -700,6 +700,21 @@ function renderSource() {
     ? `Source: ${num(state.requests)} read-only GET requests via this server (${num(state.retries)} retried${reuse.length ? '; ' + reuse.join('; ') : ''}) · earliest response ${dateTime(state.firstFetchedAt)} · last response ${dateTime(state.lastFetchedAt)} · financial records held in this browser tab only (the browser keeps only natural-account discovery: account names and line counts per month).`
     : '';
 }
+/**
+ * Every form on this page is handled by script and sends its data with the authenticated request helpers; none may
+ * submit natively (the Content Security Policy has form-action 'none'). This listener runs before any form's own and
+ * stops a native submission even if a form's handler fails.
+ */
+document.addEventListener('submit', event => event.preventDefault(), true);
+/** The browser–server interface this page expects; the server reports its own in /api/meta (DASHBOARD_API_VERSION). */
+const SERVER_API_VERSION = 2;
+/** Tells the user to restart a dashboard server whose code is older (or newer) than the page it serves. */
+function showServerVersion(meta) {
+  const notice = $('server-notice');
+  const ok = meta?.apiVersion === SERVER_API_VERSION;
+  notice.hidden = ok;
+  notice.textContent = ok ? '' : `The dashboard server is running ${meta?.apiVersion ? `interface version ${meta.apiVersion}` : 'older code'}, while this page expects version ${SERVER_API_VERSION}: it was not restarted after an update. Some requests can fail (HTTP 404) until it is. Restart it: stop the dashboard server and run npm run dashboard again, then reload this page.`;
+}
 function setStatus(text, warn = false) {
   $('status').textContent = text;
   $('status').classList.toggle('warn', warn);
@@ -1316,6 +1331,7 @@ async function connect(event) {
   setStatus('Checking access…');
   try {
     state.meta = await getJson('/api/meta');
+    showServerVersion(state.meta);
   } catch (error) {
     state.token = '';
     feedback.textContent = error.message;
@@ -1394,6 +1410,10 @@ bindFilters();
 bindExport();
 bindSavedViews();
 $('connect').addEventListener('submit', connect);
+// Connect is disabled in the page until this script has bound it, so pressing Enter before the page has loaded cannot
+// submit the form natively (which the Content Security Policy, form-action 'none', would block).
+$('connect-submit').disabled = false;
+$('connect-boot')?.remove();
 $('more').addEventListener('click', () => { void load({ resume: true }); });
 // Refresh re-reads the current month's accounts (new, renamed or moved accounts) and every scope line.
 $('refresh').addEventListener('click', () => { void start({ refresh: true }); });

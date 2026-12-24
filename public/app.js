@@ -182,7 +182,11 @@ async function load({ resume }) {
   }
 }
 
+// Every form here is handled by script (the Content Security Policy forbids native form submission, form-action 'none').
+document.addEventListener('submit', event => event.preventDefault(), true);
 $('controls').addEventListener('submit', event => { event.preventDefault(); void load({ resume: false }); });
+// "Load live data" is disabled in the page until this script has bound it (no native submission before then).
+$('load').disabled = false;
 $('more').addEventListener('click', () => { void load({ resume: true }); });
 
 // ---------- rendering (throttled while data streams in) ----------
