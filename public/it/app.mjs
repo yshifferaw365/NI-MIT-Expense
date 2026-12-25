@@ -11,7 +11,7 @@ import {
   itAccountIds, itAccounts, currentMapping, loadPlan, periodOptions, periodRange, stageOf, vendorOf, formatDate, fiscalMonths, fiscalRange, monthLabel, na
 } from './model.mjs';
 import { budgetEntityEvidence, budgetFor, budgetOfAccounts, budgetReport } from './budget.mjs';
-import { RENDERERS, budgetReportOf, planningTotal } from './views.mjs';
+import { RENDERERS, budgetReportOf, hqReportOf, kpiExportRows, planningTotal } from './views.mjs';
 import { pilotIndicator } from './finconfig.mjs';
 import { applyPayments, commitmentWindow, documentsNeeded, paymentPosition, reconcileYear } from './payments.mjs';
 import { diagnoseMissingCad, diagnosisMemory } from './evidence.mjs';
@@ -816,9 +816,11 @@ const ctx = {
    * The budget report model behind a budget figure: 'annual' = the full-year approved budget against actuals of the
    * fiscal year to date (the Budget Report page's model); 'period' = the selected period's own budget lines.
    */
-  budgetReport: basis => (basis === 'period'
+  budgetReport: (basis, scope = null) => (basis === 'period'
     ? budgetReport(view, { result: view.budget, total: view.payments?.position?.budget, basis: 'period', poRows: state.poRows, documents: state.documents, vendors: state.vendors, filters: state.filters, poLoaded: view.payments?.poLoaded })
-    : budgetReportOf(ctx)),
+    // The HQ / Consolidated Budget KPI (KPI 1) opens the report of its own scope: All subsidiaries, same year and filters.
+    // Never the selected entity's report in its place (nor the reverse): null until it has loaded.
+    : scope === 'hq' ? hqReportOf(ctx) : budgetReportOf(ctx)),
   openTransaction: row => ctx.openReport({ kind: 'transaction', transactionId: String(row.transactionId), label: `${row.tranId ?? 'Transaction'} · ${recordLabel(row.recordType)}` }),
   fetchTransaction,
   loadDocuments,
@@ -909,14 +911,6 @@ const ctx = {
     return { fy: { label: fyLabel(state.fy), from, to }, fyNumber: state.fy, budget: b, accounts, entities, netsuite, version: state.budgetVersion };
   },
   setBudgetVersion: version => { state.budgetVersion = version || null; render(); },
-  // Explicit navigation from a different-entity budget reference. This does not allocate a HQ budget
-  // to the selected subsidiary: it switches to the source's all-subsidiaries reporting basis.
-  showBudgetHoldingEntity: () => {
-    state.filters = { ...state.filters, subsidiary: '', currency: '', project: '', region: '', source: '', search: '' };
-    state.explorer.page = 0;
-    if (location.hash === '#budgetreport') render();
-    else location.hash = '#budgetreport';
-  },
   /** Chooses a reporting period of the selected year (e.g. the full fiscal year that contains an annual budget). */
   /** Sets one filter (e.g. clears the entity filter to compare the budget on its own scope) and redraws. */
   setFilter: (key, value) => { if (!(key in state.filters)) return; state.filters[key] = String(value ?? ''); state.explorer.page = 0; render(); },
@@ -1007,23 +1001,16 @@ function fullYearView(filters = state.filters) {
   return full;
 }
 /**
- * With an entity filter whose budget is held at another entity and is not verified as that entity's alone, the budget's
- * own scope: the same full fiscal year without the entity filter (the budget counted once, against every entity it
- * covers). Shown beside the entity's N/A, labelled as the consolidated comparison; never as the entity's own figure.
+ * KPI 1, the HQ / Consolidated Budget: the full-year approved budget of all subsidiaries (each budget line counted once)
+ * for the selected fiscal year, ledger currency and natural account scope, whatever entity is selected. It is the same
+ * full-year view as All subsidiaries: the entity filter is the only filter it ignores, and it is never shown as, or used
+ * to calculate, a selected entity's figure. full: the full-year view of the current filters, when built.
  */
-function consolidatedOf(full) {
-  // Not allocated to the entity (not-applicable, finance-blocked), or the entity is the only holder with no IT postings
-  // or open POs of its own (own + holderOnly): its own Budget Available is N/A, the consolidated one is not.
-  const m = full?.budget?.entity, holderOnly = m?.state === 'own' && m.holderOnly === true;
-  if (!state.filters.subsidiary || !(['not-applicable', 'finance-blocked'].includes(m?.state) || holderOnly)) return null;
+function hqBudgetOf(v, full) {
   const filters = { ...state.filters, subsidiary: '' };
-  const all = fullYearView(filters);
-  const pos = all.payments.position;
-  // view, payments and filters: the consolidated scope itself, for the HQ / Consolidated columns of the Natural Account
-  // Financial Summary and the Budget Report (views.mjs), on the same fiscal year, natural accounts and filters.
-  return typeof pos.budget === 'number' ? { budget: pos.budget, available: pos.available, availablePct: pos.availablePct, remaining: pos.remaining, totalForecast: pos.totalForecast,
-    label: all.budget?.entity?.label ?? null, entities: all.budget?.entity?.entities ?? null, holders: all.budget?.entity?.holders ?? null,
-    entity: state.filters.subsidiary, holderOnly, view: all, payments: all.payments, filters } : null;
+  const all = state.filters.subsidiary ? fullYearView(filters) : full ?? (v.range.period === 'full' ? v : fullYearView(filters));
+  return { budget: all.payments.position.budget, result: all.budget, holders: all.budget?.entity?.holders ?? null, label: all.budget?.entity?.label ?? null,
+    from: all.range.from, to: all.range.nominalTo, view: all, payments: all.payments, filters };
 }
 /**
  * The budget basis of the view. The period's own budget when NetSuite states one for it exactly (the full fiscal year, or
@@ -1054,8 +1041,9 @@ function render({ keepFocus } = {}) {
   applyPayments(view, paymentPosition(view, { headers: state.vendors, documents: state.documents, poRows: state.poRows, filters: state.filters, planning: planningTotal(ctx), budget: b.budget, basis: b.basis }));
   const full = b.full ?? view;
   view.annual = { view: full, sameWindow: b.sameWindow, basis: b.basis, fy: full.fy, from: full.range.from, to: full.range.nominalTo, actualsTo: full.range.to,
-    budget: full.payments.position.budget, result: full.budget, position: full.payments.position, payments: full.payments, actual: full.actual.cad,
-    consolidated: consolidatedOf(b.full ?? (view.range.period === 'full' ? view : null)) };
+    budget: full.payments.position.budget, result: full.budget, position: full.payments.position, payments: full.payments, actual: full.actual.cad };
+  // KPI 1 only (HQ / Consolidated Budget): every other figure is the selected entity's own, or All subsidiaries'.
+  view.hq = hqBudgetOf(view, b.full);
   noteYearCheck();
   // The prior-year comparison state (not loaded, loading, available, unavailable) is on the page for styling and
   // tests; an open report follows it when it changes.
@@ -1269,7 +1257,8 @@ function bindExport() {
 function runExport(action) {
   if (!view) return;
   if (action === 'ledger') ctx.exportLedger(view.inPeriod);
-  if (action === 'kpis') downloadCsv(`ni-mit-it-kpis-${TODAY}.csv`, ['KPI', 'Value (CAD)', 'Status', 'Formula'], view.kpis.map(k => [k.label, isNA(k.value) ? '' : k.value, isNA(k.value) ? `${NA_LABEL}: ${k.value.reason}` : 'Live', k.formula]));
+  // The figures of the cards as shown (views.mjs kpiExportRows): KPI 1 HQ / Consolidated, the six others the selected entity’s.
+  if (action === 'kpis') { const k = kpiExportRows(ctx); downloadCsv(`ni-mit-it-kpis-${TODAY}.csv`, k.headers, k.rows); }
   if (action === 'alerts') downloadCsv(`ni-mit-it-alerts-${TODAY}.csv`, ['Severity', 'Alert', 'Detail', 'Records'], view.alerts.map(a => [a.severity, a.title, a.detail, a.lineKeys.length]));
   if (action === 'print') print();
 }

@@ -3,6 +3,8 @@
 import { bindTip, el, pct, svg } from './ui.mjs';
 
 const INK = '#1d2a35', MUTED = '#5d6b78', GRID = '#e6eaee', CARMINE = '#9D2130', CONTEXT = '#8a9bab';
+// Approved budget in Charcoal (#17374b) beside actual expenditure in Carmine, in every budget chart.
+const BUDGET = '#17374b';
 const compact = v => new Intl.NumberFormat('en-CA', { notation: 'compact', maximumFractionDigits: 1 }).format(v);
 
 export function niceTicks(min, max, count = 4) {
@@ -448,7 +450,13 @@ export function gauge({ value, label, naText }) {
  * items: [{ key, label, sub, budget: number|NA, actual: number|null, utilization, variance, period }]
  * Rows arrive sorted; `limit` rows are shown unless `expanded`. onToggle(expanded) flips Show all.
  */
-export function groupedBars({ items, format, limit = 8, expanded = false, onToggle = null, onSelect = null, naText = 'N/A — Data Required' }) {
+/**
+ * Budget vs actual per group: approved budget (Charcoal) and actual expenditure (Carmine) bars, with Budget Available,
+ * utilization and variance beside them; negative values in red. Labels name the scope of each series (e.g. the HQ /
+ * Consolidated budget beside an entity's own expenditure), so two scopes are never shown under one name.
+ */
+export function groupedBars({ items, format, limit = 8, expanded = false, onToggle = null, onSelect = null, naText = 'N/A — Data Required',
+  budgetLabel = 'Approved budget', actualLabel = 'Actual expenditure', budgetNaTitle = 'Approved budget by natural account is not available from the middleware.' }) {
   if (!items.length) return empty('No posted IT expenditure in the current scope.');
   const shown = expanded ? items : items.slice(0, limit);
   const values = shown.flatMap(i => [i.actual, typeof i.budget === 'number' ? i.budget : null]).filter(v => typeof v === 'number' && Number.isFinite(v));
@@ -457,22 +465,24 @@ export function groupedBars({ items, format, limit = 8, expanded = false, onTogg
   const width = v => `calc((100% - 96px) * ${(Math.abs(v) / max).toFixed(4)})`;
   const measure = (value, kind) => {
     if (typeof value !== 'number') {
-      return el('div', { class: 'gb-track' }, el('span', { class: 'gb-na', title: kind === 'budget' ? 'Approved budget by natural account is not available from the middleware.' : 'No CAD equivalent.', text: naText }));
+      return el('div', { class: 'gb-track' }, el('span', { class: 'gb-na', title: kind === 'budget' ? (value?.reason ?? budgetNaTitle) : 'No CAD equivalent.', text: value?.loading ? 'Loading…' : naText }));
     }
     return el('div', { class: 'gb-track' }, el('i', { class: 'gb-bar ' + kind + (value < 0 ? ' neg' : ''), style: `width:${width(value)}` }), el('span', { class: 'gb-value', text: format(value) }));
   };
   const rows = shown.map(item => {
     const ratio = v => (typeof v === 'number' && Number.isFinite(v) ? v : null);
-    const util = ratio(item.utilization), variance = ratio(item.variance);
+    const util = ratio(item.utilization), variance = ratio(item.variance), available = ratio(item.available);
+    const neg = x => (x !== null && x < 0 ? 'negative' : null);
     const row = el('div', { class: 'gb-row', role: 'listitem', tabindex: 0,
-      'aria-label': `${item.label}: actual ${typeof item.actual === 'number' ? format(item.actual) : 'N/A'}, budget ${typeof item.budget === 'number' ? format(item.budget) : naText}` },
+      'aria-label': `${item.label}: ${actualLabel} ${typeof item.actual === 'number' ? format(item.actual) : 'N/A'}, ${budgetLabel} ${typeof item.budget === 'number' ? format(item.budget) : naText}` },
       el('div', { class: 'gb-label' }, el('strong', { text: item.label }), item.sub ? el('span', { class: 'muted', text: item.sub }) : null),
       el('div', { class: 'gb-bars' }, measure(item.budget, 'budget'), measure(item.actual, 'actual')),
       el('dl', { class: 'gb-meta' },
-        el('dt', { text: 'Utilization' }), el('dd', { text: util === null ? 'N/A' : pct(util, 1) }),
-        el('dt', { text: 'Variance' }), el('dd', { text: variance === null ? 'N/A' : format(variance) })));
-    bindTip(row, () => hinted([item.label, `Actual: ${typeof item.actual === 'number' ? format(item.actual) : 'N/A'}`, `Approved budget: ${typeof item.budget === 'number' ? format(item.budget) : naText}`,
-      `Utilization: ${util === null ? 'N/A' : pct(util, 1)} · Variance: ${variance === null ? 'N/A' : format(variance)}`, item.share !== undefined && item.share !== null ? `${pct(item.share, 1)} of IT actual` : null, item.period ?? null], Boolean(onSelect)));
+        el('dt', { text: 'Available' }), el('dd', { class: neg(available), text: available === null ? 'N/A' : format(available), title: available === null ? item.availableNa ?? null : 'Budget Available = budget − Total Forecast' }),
+        el('dt', { text: 'Utilization' }), el('dd', { text: util === null ? 'N/A' : pct(util, 1), title: util === null ? item.utilizationNa ?? null : 'Actuals ÷ budget' }),
+        el('dt', { text: 'Variance' }), el('dd', { class: neg(variance), text: variance === null ? 'N/A' : format(variance), title: variance === null ? null : 'Remaining = budget − actuals' })));
+    bindTip(row, () => hinted([item.label, `${actualLabel}: ${typeof item.actual === 'number' ? format(item.actual) : 'N/A'}`, `${budgetLabel}: ${typeof item.budget === 'number' ? format(item.budget) : naText}`,
+      `Budget Available: ${available === null ? 'N/A' : format(available)} · Utilization: ${util === null ? 'N/A' : pct(util, 1)} · Variance: ${variance === null ? 'N/A' : format(variance)}`, item.share !== undefined && item.share !== null ? `${pct(item.share, 1)} of IT actual` : null, item.period ?? null], Boolean(onSelect)));
     return selectable(row, onSelect ? () => onSelect(item) : null);
   });
   const rest = items.length - shown.length;
@@ -480,8 +490,8 @@ export function groupedBars({ items, format, limit = 8, expanded = false, onTogg
     el('p', { class: 'caption', text: rest > 0 ? `Top ${shown.length} of ${items.length} by actual expenditure.` : `All ${items.length} shown, sorted by actual expenditure.` }),
     onToggle && items.length > limit ? el('button', { type: 'button', class: 'link-btn', 'aria-expanded': String(expanded), text: expanded ? `Show top ${limit}` : `Show all ${items.length}`, onclick: () => onToggle(!expanded) }) : null);
   return el('div', { class: 'chart gbars' },
-    legend([{ label: anyBudget ? 'Approved budget' : 'Approved budget — N/A, data required', color: '#253746', na: !anyBudget }, { label: 'Actual expenditure', color: CARMINE }]),
+    legend([{ label: anyBudget ? budgetLabel : `${budgetLabel} — N/A, data required`, color: BUDGET, na: !anyBudget }, { label: actualLabel, color: CARMINE }]),
     el('div', { class: 'gb-list', role: 'list' }, ...rows), foot);
 }
 
-export const COLORS = { CARMINE, CONTEXT, INK, MUTED };
+export const COLORS = { CARMINE, CONTEXT, INK, MUTED, BUDGET };

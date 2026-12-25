@@ -14,10 +14,11 @@ import {
   COLORS, allocationBar, columnChart, donut, dotMap, gauge, groupedBars, hbarList, heatmapChart, lineChart, paretoChart, smallMultiples, sparkline, treemap
 } from './charts.mjs';
 import { anomalyEvidence, diagnoseMissingCad, duplicateEvidence, missingCadCause, missingCadEvidence, pendingEvidence } from './evidence.mjs';
-import { PAYMENT_STATUS, PERIOD_UTILIZATION_NA, SCHEDULED_NA, budgetPosition, commitmentDisplay, commitmentStatus, outsideFyText, paymentKpis, poCommitments } from './payments.mjs';
-import { BUDGET_CONFIGURATION, SEGMENT_LABELS, budgetOfAccounts, budgetProgressText, budgetReport, otherEntityBudgetReference, hqHeldBudgetKpi, budgetReportCardKpi, hqHeldAvailabilityPrompt, consolidatedBudgetKpi, consolidatedWording } from './budget.mjs';
-import { cad, chip, dataTable, dateTime, downloadCsv, el, icon, kpiCard, meter, money, naBlock, num, overBudgetChip, panel, pct, signedPct } from './ui.mjs';
+import { PAYMENT_STATUS, SCHEDULED_NA, budgetPosition, commitmentDisplay, commitmentStatus, outsideFyText, paymentKpis, poCommitments } from './payments.mjs';
+import { BUDGET_CONFIGURATION, SEGMENT_LABELS, budgetOfAccounts, budgetProgressText, budgetReport } from './budget.mjs';
+import { cad, chip, dataTable, dateTime, downloadCsv, el, icon, kpiCard, meter, money, naBlock, num, overBudgetChip, panel, pct, scopeChip, signedPct } from './ui.mjs';
 import { renderFinConfig } from './finconfig.mjs';
+import { ALL_ENTITIES, BUDGET_COLORS, HQ_LABEL, budgetSeriesLabels, reconcileBudget, resolveBudgetRow, resolveBudgetScope, scopeName } from './budget-scope.mjs';
 
 const C = v => cad(v, true);
 const NO_MAP = 'This analysis has no geographic dimension. Use “Spend by region” in Vendors › Spend Analysis for the map.';
@@ -312,13 +313,14 @@ function forecastSpec(ctx, kpi = null) {
 function forecastCard(ctx) {
   const v = ctx.view;
   const proj = v.projection;
-  // The full-year approved budget (the annual reference), whatever the reporting period; N/A or Loading with its reason.
+  // The full-year approved budget of the selection (the annual reference), whatever the reporting period: the selected
+  // entity's own verified budget, or All subsidiaries'; N/A or Loading with its reason.
   const annualBudget = v.annual?.budget ?? v.payments?.position?.budget ?? BUDGET_NA;
   const variance = na('Needs an approved year-end forecast; none is available from the middleware. The run-rate projection is arithmetic, not a forecast, and is never compared with the budget as a variance.', FORECAST_NA.needs);
   return el('section', { class: 'card side-card' },
-    el('h3', { class: 'side-title' }, icon('forecast', 18), el('span', { text: 'IT Forecast & Budget Status' })),
+    el('h3', { class: 'side-title' }, icon('forecast', 18), el('span', { text: 'IT Forecast & Budget Status' }), scopeChip(ctx)),
     el('dl', { class: 'facts' },
-      el('dt', { text: `Approved Budget (full year ${fyLabel(v.fy)})` }), el('dd', {}, typeof annualBudget === 'number'
+      el('dt', { text: `Approved Budget (full year ${fyLabel(v.fy)}) · ${scopeName(v)}` }), el('dd', { 'data-scope': resolveBudgetScope(v).kind }, typeof annualBudget === 'number'
         ? el('button', { type: 'button', class: 'link-btn cell-link strong', id: 'forecast-annual-budget', text: C(annualBudget), title: 'Open the NetSuite budget lines behind this figure', onclick: () => ctx.openReport(budgetDrillSpec(ctx, { title: 'Approved Budget (full year)' })) })
         : annualBudget.loading ? el('span', { class: 'muted', text: 'Loading…', title: annualBudget.reason }) : naBlock(annualBudget, true)),
       el('dt', { text: 'Forecast (Year-End)' }), el('dd', {}, naBlock(FORECAST_NA, true)),
@@ -358,12 +360,13 @@ function budgetSpec(ctx, kpi, entriesOnly = false) {
     empty: `No budget transactions on IT accounts in the loaded year. ${typeof b === 'number' ? 'The approved budget comes from the budget lines, not from transactions.' : `Approved budget: ${NA_LABEL}.`}` });
 }
 function utilizationCard(ctx) {
+  // The selection's own position (the selected entity, or All subsidiaries): never another scope's.
   const pos = ctx.view.payments?.position;
   const util = typeof pos?.utilization === 'number' ? pos.utilization : isNA(pos?.budget) ? pos.budget : BUDGET_NA;
   const reason = isNA(util) ? `${util.reason}${util.needs ? ' ' + util.needs : ''}${pos?.basis === 'annual' && typeof pos.available === 'number' ? ` Full-year Budget Available: ${cad(pos.available)} (${pct(pos.availablePct, 1)} of the full-year budget ${cad(pos.budget)}).` : ''}`
     : `Posted actuals ${cad(ctx.view.actual.cad ?? 0)} ÷ approved budget ${cad(pos.budget)} (authorised budget lines).`;
   return el('section', { class: 'card side-card' },
-    el('h3', { class: 'side-title' }, icon('gauge', 18), el('span', { text: 'Overall Budget Utilization' })),
+    el('h3', { class: 'side-title' }, icon('gauge', 18), el('span', { text: 'Overall Budget Utilization' }), scopeChip(ctx)),
     el('div', { class: 'gauge-wrap' }, gauge({ value: util, label: 'Overall budget utilization', naText: pos?.basis === 'annual' ? 'Period budget required' : 'Budget data required' }),
       el('ul', { class: 'thresholds' }, ...[['ok', '< 70%', 'Normal'], ['warning', '70–89%', 'Monitor'], ['serious', '90–99%', 'Critical'], ['critical', '≥ 100%', 'Exceeded']]
         .map(([cls, range, label]) => el('li', {}, el('i', { class: 'dot ' + cls }), el('span', { text: range }), el('span', { class: 'muted', text: label }))))),
@@ -387,8 +390,10 @@ export function ledgerTable(ctx, rows) {
 // Account Financial Summary, summary.open its expanded rows (null = parent and groups open) and summary.more the
 // rows shown beyond the first page of a level.
 const ui = { groupsExpanded: false, summary: { q: '', status: '', sort: 'actual', dir: 'desc', by: 'account', open: null, more: {} } };
-// The NetSuite budget-vs-actual report structure: Budget, Actuals, Hard Commitments, Total Forecast, Budget Available,
-// Budget Available %. Each card is the same calculation as Budget & Payments (payments.mjs), never recomputed here.
+// The seven Executive Overview cards. KPI 1, the HQ / Consolidated Budget (hqBudgetKpi), ignores the entity filter. The six
+// others follow the NetSuite budget-vs-actual report structure (Budget, Actuals, Hard Commitments, Total Forecast, Budget
+// Available, Budget Available %) for the selected entity alone, or for All subsidiaries. Each is the same calculation as
+// Budget & Payments (payments.mjs), never recomputed here, and never replaced by another scope's figure.
 const PRIMARY = { budget: 'Budget', actual: 'Actuals', commitments: 'Hard Commitments', totalForecast: 'Total Forecast', available: 'Budget Available', availablePct: 'Budget Available %' };
 const ANNUAL_LABEL = { budget: 'Budget (full year)', available: 'Budget Available (annual)', availablePct: 'Budget Available % (annual)' };
 const BUDGET_SIDE = ['budget', 'available', 'availablePct'];
@@ -482,10 +487,13 @@ function primaryKpis(ctx) {
     available: annual ? 'Budget Available = full-year budget − Total Forecast' : 'Budget Available = Budget − Total Forecast',
     availablePct: annual ? 'Budget Available ÷ full-year budget × 100' : 'Budget Available ÷ Budget × 100'
   };
-  return Object.keys(PRIMARY).map(id => {
+  const line = entityLine(v);
+  const cards = Object.keys(PRIMARY).map(id => {
     const k = list.find(x => x.id === id);
     if (!k) return null;
-    const out = { ...k, label: annual ? ANNUAL_LABEL[id] ?? PRIMARY[id] : PRIMARY[id], note: NOTE[id] ?? k.note, icon: KPI_ICONS[id] ?? k.icon, basis: cardBasis(v, id) };
+    const label = annual ? ANNUAL_LABEL[id] ?? PRIMARY[id] : PRIMARY[id];
+    // KPI 2 is always the selection's own budget: “Selected Entity Budget” (all subsidiaries when none is selected).
+    const out = { ...k, label: id === 'budget' ? `Selected Entity ${label}` : label, note: NOTE[id] ?? k.note, icon: KPI_ICONS[id] ?? k.icon, basis: cardBasis(v, id), entity: line };
     if (annual && id === 'budget' && typeof k.value === 'number') {
       out.status = dataStatus('complete', `Full-year approved budget${budgetNames(v.budget) ? ` (${budgetNames(v.budget)})` : ''}: NetSuite budget lines, read completely and reconciled.${budgetSourceText(v.budget) ? ' ' + budgetSourceText(v.budget) : ''}`);
     }
@@ -495,33 +503,50 @@ function primaryKpis(ctx) {
     if ((id === 'available' || id === 'availablePct') && typeof k.value === 'number' && k.value < 0) Object.assign(out, { over: true, overText: overText(annual) });
     const why = BUDGET_SIDE.includes(id) && isNA(k.value) && !k.value.loading ? periodBudgetNa(v, id) : null;
     if (why) Object.assign(out, { value: why, status: dataStatus('unavailable', why.reason), note: null });
-    // An entity filter whose budget is held centrally, with no allocation to the entity: the calculated HQ / Consolidated
-    // figure (the whole budget against every entity's Total Forecast, one scope) is the card's value, labelled as such,
-    // and the entity's own allocation stays N/A beside it (likewise the balances of the only holder without IT postings
-    // or open POs of its own, whose budget covers the other entities). Year to date and the full year only: a shorter period has no
-    // budget of its own (never phased), as with All subsidiaries.
-    const consKpi = consolidatedCard(ctx, out, id);
-    if (consKpi) return consKpi;
-    if (isNA(out.value) && !out.value.loading && (id === 'budget' || id === 'available' || id === 'availablePct')) {
-      const other = otherEntityBudgetForView(ctx);
-      if (other) {
-        if (id === 'budget') Object.assign(out, hqHeldBudgetKpi(out, other));
-        else Object.assign(out, hqHeldAvailabilityPrompt(out, other));
-      }
-    }
-    // An entity filter whose budget is held at another entity and not verified as its own: N/A for the entity, with the
-    // budget's own scope (All subsidiaries, the budget counted once) beside it, labelled as the consolidated comparison.
-    // (The Budget card already shows the HQ-held amount as a labelled reference, so it gets no second copy.)
-    const cons = v.annual?.consolidated;
-    if (cons && BUDGET_SIDE.includes(id) && isNA(out.value) && !out.value.loading) {
-      const x = id === 'budget' ? cons.budget : id === 'available' ? cons.available : cons.availablePct;
-      if (typeof x === 'number') {
-        out.secondary = { label: 'All subsidiaries (consolidated)', ...(id === 'availablePct' ? { text: pct(x, 1) } : { value: x }), negative: id !== 'budget' && x < 0,
-          title: `Consolidated comparison, not the filtered entity’s figure: the whole approved budget (${cad(cons.budget)}) against the Total Forecast of every entity it covers${typeof cons.totalForecast === 'number' ? ` (${cad(cons.totalForecast)})` : ''}. ${cons.label ?? ''}` };
-      }
-    }
     return out;
   }).filter(Boolean);
+  return v.payments ? [hqBudgetKpi(ctx), ...cards] : cards;
+}
+/** The scope line of a card (its subtitle): the selected entity, or All subsidiaries. */
+function entityLine(v) {
+  const entity = resolveBudgetScope(v).entity;
+  return entity ? { scope: 'entity', text: `Entity: ${entity}`, title: `Filtered to the selected entity “${entity}”: its own figure.` }
+    : { scope: 'all', text: `${ALL_ENTITIES} (consolidated)`, title: 'Every entity, each budget line counted once.' };
+}
+/**
+ * KPI 1, the HQ / Consolidated Budget (app.mjs hqBudgetOf): the full-year approved budget of all subsidiaries, each budget
+ * line counted once, for the selected fiscal year, ledger currency and natural account scope. Switching the entity does
+ * not change it, and it never enters the selected entity's figures. N/A or Loading with its reason, never a zero.
+ */
+export function hqBudgetKpi(ctx) {
+  const v = ctx.view, hq = v.hq ?? null;
+  const value = hq?.budget ?? BUDGET_NA;
+  const names = budgetNames(hq?.result), held = budgetHeld(hq?.result);
+  const status = typeof value === 'number'
+    ? dataStatus('complete', `Full-year approved budget${names ? ` (${names})` : ''}: NetSuite budget lines of all subsidiaries, read completely and reconciled, each counted once.`)
+    : value.loading ? dataStatus('loading', value.reason) : dataStatus('unavailable', value.reason);
+  return {
+    id: 'hqBudget', label: `${HQ_LABEL} Budget`, value, format: 'cad', icon: 'budget', consolidated: true,
+    entity: { scope: 'independent', text: `${ALL_ENTITIES} · not filtered by entity`, title: 'The same figure whichever entity is selected: it follows the fiscal year, ledger currency and natural account scope only.' },
+    basis: { tag: 'Full-year budget', text: `${fyLabel(v.fy)}${hq?.from ? ` · ${formatDate(hq.from)} – ${formatDate(hq.to)}` : ''} · annual, not phased` },
+    status,
+    note: `Approved IT budget of all subsidiaries for the natural accounts in scope${held ? ` · ${held}` : ''}. Not an entity’s allocation, and never used in the selected entity’s figures.`,
+    formula: 'HQ / Consolidated Budget = Σ approved full-year NetSuite budget lines (CAD) of all subsidiaries on the natural accounts in scope, each line counted once. It follows the fiscal year, ledger currency and natural account scope; the entity filter does not change it.'
+  };
+}
+/**
+ * The KPI export (Reports & Export and the Export menu): the Executive Overview cards as shown, from the shared budget
+ * resolution, so the CSV states the same figures and scope as the screen. N/A stays N/A with its reason, never zero.
+ */
+export function kpiExportRows(ctx) {
+  const v = ctx.view;
+  const headers = ['KPI', 'Value', 'Unit', 'Scope', 'Basis', 'Status', 'Formula'];
+  const list = v.payments ? primaryKpis(ctx) : v.kpis;
+  const scopeOf = k => (k.id === 'hqBudget' ? `${HQ_LABEL} (all subsidiaries; not filtered by entity)` : ctx.state?.filters?.subsidiary ? `Entity: ${ctx.state.filters.subsidiary}` : 'All subsidiaries');
+  const statusOf = k => (typeof k.value === 'number' ? (k.over ? 'Over budget' : 'Live') : k.value?.loading ? 'Loading' : `${NA_LABEL}: ${k.value?.reason ?? ''}`);
+  const rows = list.map(k => [k.label, typeof k.value === 'number' ? Math.round(k.value * (k.format === 'pct' ? 10000 : 100)) / 100 : '', k.format === 'pct' ? '%' : 'CAD', scopeOf(k),
+    k.basis ? [k.basis.tag, k.basis.text].filter(Boolean).join(' · ') : '', statusOf(k), k.formula ?? '']);
+  return { headers, rows };
 }
 // Card icons (display only): wallet, receipt, clipboard, forecast line, piggy bank, percent.
 const KPI_ICONS = { budget: 'wallet', actual: 'receipt', commitments: 'clipboard', totalForecast: 'forecast', available: 'piggy', availablePct: 'percent' };
@@ -582,41 +607,48 @@ function naturalGroups(ctx, basis = ctx.view.budgetBasis) {
   memoOf.set(basis ?? '', out);
   return out;
 }
-/** The budget-based measures of a summary row (natural account, group or the parent). */
-const budgetMeasures = x => ({ budget: x.budget, available: x.available, availablePct: x.availablePct, remaining: x.remaining, utilization: x.utilization, variance: x.remaining });
 /**
- * HQ / Consolidated budget columns of the Natural Account Financial Summary: with an entity filter whose approved budget
- * is held centrally and not allocated to the entity (the condition of the HQ / Consolidated KPI cards, app.mjs
- * consolidatedOf), the budget-based measures of All subsidiaries for the same fiscal year, natural accounts and filters:
- * per natural account, per group and for the parent, each the consolidated budget against the actuals and open POs of
- * every entity (budget and expenditure on one scope). Null otherwise, or for a period shorter than the fiscal year
- * (the budget is never phased), as for All subsidiaries.
+ * The budget rows of a view: natural account groups, their natural accounts and the parent, each with its expenditure
+ * (Actuals, Hard Commitments, Total Forecast) and its budget measures (Budget, Budget Available, %, Remaining or
+ * variance, Utilization), for the view's own scope only: the selected entity, or All subsidiaries (budget-scope.mjs).
+ * Every budget table, chart and export of the Overview, the Budget vs. Actual page, Management Attention and the
+ * Natural Account Financial Summary reads these rows, so one scope gives one set of figures everywhere. A row budget is
+ * N/A wherever the parent's is (no verified budget for the entity, or a filter the budget lines cannot carry), so groups
+ * never show a budget that the Budget KPI does not. reconciliation: Σ group budgets against the parent and the Budget KPI.
  */
-function consolidatedSummary(ctx) {
-  const v = ctx.view, a = v.annual, cons = a?.consolidated;
-  const own = v.payments?.position?.budget, ownAvail = v.payments?.position?.available;
-  if (!cons?.view || !a.sameWindow) return null;
-  // The entity's own budget N/A (not allocated to it), or, for the only holder without IT postings or open POs of its
-  // own (holderOnly), its own Budget Available N/A (no Total Forecast of its own).
-  if (!((isNA(own) && !own.loading) || (cons.holderOnly && isNA(ownAvail) && !ownAvail.loading))) return null;
-  // The basis All subsidiaries would use for this period: annual for Year to date, the period's own for the full year.
-  const basis = v.range.period === 'full' ? 'period' : 'annual';
-  const list = naturalGroups({ ...ctx, view: cons.view, state: { ...ctx.state, filters: cons.filters } }, basis);
-  const pos = cons.payments.position;
-  const holders = (cons.holders ?? []).filter(Boolean);
-  return {
-    entity: cons.entity ?? ctx.state?.filters?.subsidiary ?? '', holderOnly: Boolean(cons.holderOnly), holders, held: holders.length === 1 ? `held at “${holders[0]}”` : holders.length ? `held at ${holders.map(h => `“${h}”`).join(', ')}` : 'held centrally',
-    root: { ...budgetMeasures(pos), utilization: basis === 'annual' ? PERIOD_UTILIZATION_NA : pos.utilization },
-    groups: new Map(list.map(g => [g.key, budgetMeasures(g)])),
-    accounts: new Map(list.flatMap(g => g.accounts).map(x => [x.id, budgetMeasures(x)]))
-  };
+const rowsMemo = new WeakMap();
+function rootRowOf(view) {
+  const p = view.payments, pos = p?.position ?? {};
+  return { accounts: view.mapping.accounts.length, actual: view.actual.cad ?? 0, commitments: { cm: p?.commitments, status: p?.commitmentStatus },
+    forecast: typeof pos.totalForecast === 'number' ? pos.totalForecast : null, forecastLow: pos.totalForecastLow ?? null,
+    budget: pos.budget ?? BUDGET_NA, available: pos.available ?? BUDGET_NA, availablePct: pos.availablePct ?? BUDGET_NA, remaining: pos.remaining ?? BUDGET_NA, utilization: pos.utilization ?? BUDGET_NA, variance: pos.remaining ?? BUDGET_NA };
 }
-/**
- * A row with the HQ / Consolidated budget measures in place of its N/A ones (copies: the view's rows are unchanged):
- * where its budget is N/A, or (holder: the only holder, without postings of its own) where its Budget Available is.
- */
-const naNotLoading = x => isNA(x) && !x.loading;
-const withConsolidated = (x, c, holder = false) => (c && (naNotLoading(x.budget) || (holder && naNotLoading(x.available))) ? { ...x, ...c, consolidated: true } : x);
+export function budgetRows(ctx) {
+  const v = ctx.view, p = v.payments;
+  if (rowsMemo.has(v)) return rowsMemo.get(v);
+  const scope = resolveBudgetScope(v);
+  const rootBudget = p?.position?.budget ?? BUDGET_NA;
+  const groups = naturalGroups(ctx).map(g => ({ ...resolveBudgetRow(g, rootBudget), accounts: g.accounts.map(x => resolveBudgetRow(x, rootBudget)) }));
+  const root = rootRowOf(v);
+  const accounts = new Map(groups.flatMap(g => g.accounts).map(x => [String(x.id), x]));
+  const out = { scope, groups, root, accounts, ctx, view: v, labels: budgetSeriesLabels(scope), reconciliation: reconcileBudget({ groups, root: root.budget, kpi: rootBudget }) };
+  rowsMemo.set(v, out);
+  return out;
+}
+/** Σ group budgets against the parent and the Budget KPI, as a caption (figures at run time only). */
+function reconciliationText(rows) {
+  const r = rows.reconciliation;
+  if (r.state === 'reconciled') return `Σ natural account group budgets ${cad(r.groupsSum)} = approved budget KPI ${cad(r.kpi)} ✓ (${rows.scope.name})`;
+  if (r.state === 'loading') return 'Approved budget loading…';
+  if (r.state === 'na') return `Approved budget: ${NA_LABEL} for ${rows.scope.entity ? `“${rows.scope.entity}”` : 'this scope'}; no group budget is shown.`;
+  return `Σ natural account group budgets ${r.groupsSum === null ? NA_LABEL : cad(r.groupsSum)} · approved budget KPI ${r.kpi === null ? NA_LABEL : cad(r.kpi)}${r.difference ? ` · difference ${cad(r.difference)}` : ''} — check`;
+}
+function budgetScopeBar(ctx, rows, id) {
+  const r = rows.reconciliation;
+  return el('div', { class: 'scope-bar', id, 'data-scope': rows.scope.kind, 'data-entity': rows.scope.entity ?? 'all', 'data-recon': r.state },
+    el('span', { class: 'scope-recon' + (r.state === 'difference' ? ' bad' : ''), id: id + '-recon', text: reconciliationText(rows) }),
+    rows.labels.scopeNote ? el('p', { class: 'cons-note', role: 'note', id: id + '-note', text: rows.labels.scopeNote }) : null);
+}
 const GROUP_PATH = ['category', 'account', 'vendor', 'product', 'transaction'];
 /** A group opens at its natural accounts; a group of one account opens directly at that account. */
 function openGroup(ctx, g, title = 'Budget vs Actual by Natural Account Group') {
@@ -644,8 +676,11 @@ function accountEvidence(ctx) {
  * lines, with the six report measures. On the annual basis (the full-year budget against actuals to date) unless the
  * reporting period has an exact budget of its own. start: [{ bud: 'group'|'account', key, label }].
  */
-export function budgetDrillSpec(ctx, { start = [], title = 'NetSuite budget lines' } = {}) {
+export function budgetDrillSpec(ctx, { start = [], title = 'NetSuite budget lines', hq = false } = {}) {
   const v = ctx.view;
+  // hq: the HQ / Consolidated Budget card (KPI 1) opens the full-year budget lines of All subsidiaries (app.mjs
+  // hqBudgetOf), labelled as such; every other budget figure opens the selection's own budget lines.
+  if (hq) return { kind: 'budget', title, basis: 'annual', start, compare: null, budgetScope: 'hq', scopeLabel: HQ_LABEL };
   const basis = v.budgetBasis === 'period' && typeof v.payments?.position?.budget === 'number' ? 'period' : 'annual';
   return { kind: 'budget', title, basis, start, compare: null };
 }
@@ -660,6 +695,7 @@ function primarySpec(ctx, k) {
   const v = ctx.view;
   // Budget, Budget Available and Budget Available % open the budget report: groups → natural accounts → budget lines,
   // with actuals and commitments beside each budget and their own drill-downs from there.
+  if (k.id === 'hqBudget') return budgetDrillSpec(ctx, { title: k.label, hq: true });
   if (BUDGET_SIDE.includes(k.id)) return budgetDrillSpec(ctx, { title: k.label });
   // Hard commitments open the commitment report (open POs → GL accounts → transactions).
   if (k.id === 'commitments') return { ...paymentSpec(ctx, 'commitments'), title: k.label };
@@ -679,30 +715,43 @@ function primarySpec(ctx, k) {
 }
 function groupBudgetPanel(ctx) {
   const v = ctx.view;
-  const groups = naturalGroups(ctx);
+  // One shared resolution (budgetRows): the same budget figures as the KPI cards, the summary and the Budget Report.
+  const rows = budgetRows(ctx);
+  const { groups, scope, labels } = rows;
+  const rv = rows.view, rctx = rows.ctx;
+  const annual = v.budgetBasis === 'annual';
+  const utilNa = g => (isNA(g.utilization) ? g.utilization.reason : null);
   const items = groups.map(g => ({ key: g.key, label: g.label, sub: `${g.accounts.length} natural account${g.accounts.length === 1 ? '' : 's'} · ${g.share === null ? '—' : pct(g.share, 1)} of actual`,
-    budget: g.budget, actual: g.actual, utilization: typeof g.utilization === 'number' ? g.utilization : null, variance: typeof g.remaining === 'number' ? g.remaining : null, share: g.share, period: periodText(v), g }));
-  const select = item => openGroup(ctx, item.g);
+    budget: g.budget, actual: g.actual, available: typeof g.available === 'number' ? g.available : null, availableNa: isNA(g.available) ? g.available.reason : null,
+    utilization: typeof g.utilization === 'number' ? g.utilization : null, utilizationNa: utilNa(g), variance: typeof g.variance === 'number' ? g.variance : null, share: g.share, period: periodText(v), g }));
+  const select = item => openGroup(rctx, item.g);
+  const neg = x => (typeof x === 'number' && x < 0 ? 'negative' : '');
+  const m = (x, fmt = cad) => ({ ...measure(x, fmt), cls: neg(x) });
+  const scopeText = ` · ${scope.entity ? `entity “${scope.entity}”: its own budget and expenditure` : 'all subsidiaries'}`;
   return panel(ctx, {
     id: 'group-bva', icon: 'chart', title: 'Budget vs Actual by Natural Account Group',
-    subtitle: `${periodText(v)}${v.budgetBasis === 'annual' ? ' · budget: full year (annual basis, not phased)' : ''} · CAD equivalent · groups from the NetSuite account hierarchy, sorted by actual · select a group for its accounts, vendors and transactions; a budget figure for its budget lines`,
-    chart: (c, body) => groupedBars({ items, format: C, limit: 8, expanded: ui.groupsExpanded, onSelect: select,
+    subtitle: `${periodText(v)}${annual ? ' · budget: full year (annual basis, not phased)' : ''}${scopeText} · CAD equivalent · groups from the NetSuite account hierarchy, sorted by actual · select a group for its accounts, vendors and transactions; a budget figure for its budget lines`,
+    lead: () => budgetScopeBar(ctx, rows, 'group-bva-scope'),
+    chart: (c, body) => groupedBars({ items, format: C, limit: 8, expanded: ui.groupsExpanded, onSelect: select, budgetLabel: labels.budget, actualLabel: labels.actual,
+      budgetNaTitle: isNA(rows.root.budget) ? rows.root.budget.reason : undefined,
       onToggle: expanded => { ui.groupsExpanded = expanded; body.parentElement.redraw(); } }),
     table: () => ({
-      headers: ['Natural account group', 'Natural accounts', v.budgetBasis === 'annual' ? 'Budget (full year)' : 'Budget', 'Actuals (CAD)', 'Hard Commitments', 'Total Forecast', v.budgetBasis === 'annual' ? 'Budget Available (annual)' : 'Budget Available', 'Budget Available %', 'Remaining', 'Utilization', 'Share', 'Same period last year', 'Change'], numeric: [2, 3, 4, 5, 6, 7, 8, 10, 11, 12],
+      headers: ['Natural account group', 'Natural accounts', annual ? 'Budget (full year)' : 'Budget', labels.actualShort + ' (CAD)', 'Hard Commitments', 'Total Forecast', (annual ? 'Budget Available (annual)' : 'Budget Available'), 'Budget Available %', 'Remaining (variance)', 'Utilization', 'Share', 'Same period last year', 'Change'], numeric: [2, 3, 4, 5, 6, 7, 8, 10, 11, 12],
       rows: groups.map(g => {
         const cm = commitmentDisplay(g.commitments.cm, cad, g.commitments.status);
         const forecast = g.forecast === null ? (cm.status.state === 'loading' ? 'Loading…' : NA_LABEL)
           : { text: g.forecastLow !== null && g.forecastLow !== g.forecast ? `${cad(g.forecastLow)} – ${cad(g.forecast)}` : cad(g.forecast), value: g.forecast };
+        const prior = priorCell(g.prior, v.prior.state);
+        const change = g.prior === null ? priorChange(null, null, v.prior.state) : g.change === null ? '—' : signedPct(g.change);
         return Object.assign([g.label, g.accounts.map(a => a.label).join('; '), budgetCell(ctx, g.budget, [{ bud: 'group', key: g.key, label: g.label }]), { text: cad(g.actual), value: g.actual }, { text: cm.text, value: cm.value, title: cm.status.text }, forecast,
-          measure(g.available), measure(g.availablePct, x => pct(x, 1)), measure(g.remaining), measure(g.utilization, x => pct(x, 1)), g.share === null ? '—' : pct(g.share, 1), priorCell(g.prior, v.prior.state), g.prior === null ? priorChange(null, null, v.prior.state) : g.change === null ? '—' : signedPct(g.change)], { g });
+          m(g.available), m(g.availablePct, x => pct(x, 1)), m(g.variance), measure(g.utilization, x => pct(x, 1)), g.share === null ? '—' : pct(g.share, 1), prior, change], { g });
       }),
-      onRow: cells => openGroup(ctx, cells.g)
+      onRow: cells => openGroup(rctx, cells.g)
     }),
-    trend: (c, body) => multiples(c, body, groups.map(g => ({ key: g.key, label: g.label, cad: g.actual, color: catColor(g.slot), g })), r => itAccount(r, v.mapping).category, item => openGroup(c, item.g)),
-    details: c => detailsSpec(c, { title: 'Budget vs Actual by Natural Account Group', path: GROUP_PATH, ...accountEvidence(c),
-      formula: 'Per group: Actuals = Σ CAD equivalent (ledger sign) of posted GL lines on its natural accounts; Hard Commitments = unbilled amount of approved, open POs on them; Total Forecast = Actuals + Hard Commitments. Budget, Budget Available (= Budget − Total Forecast), Budget Available %, remaining and utilization need approved budgets by natural account (N/A).',
-      explain: [budgetCheckText(v), `Groups are the NetSuite hierarchy level below “${v.mapping.parent}”; vendor names are never used to classify spend.`] })
+    trend: (c, body) => multiples(rctx, body, groups.map(g => ({ key: g.key, label: g.label, cad: g.actual, color: catColor(g.slot), g })), r => itAccount(r, rv.mapping).category, item => openGroup(rctx, item.g)),
+    details: c => detailsSpec(rctx, { title: 'Budget vs Actual by Natural Account Group', path: GROUP_PATH, ...accountEvidence(rctx),
+      formula: 'Per group: Actuals = Σ CAD equivalent (ledger sign) of posted GL lines on its natural accounts; Hard Commitments = unbilled amount of approved, open POs on them; Total Forecast = Actuals + Hard Commitments; Budget = Σ approved budget lines of its natural accounts; Budget Available = Budget − Total Forecast; Budget Available % = Budget Available ÷ Budget; Remaining (variance) = Budget − Actuals; Utilization = Actuals ÷ Budget (N/A on the annual basis: the budget is never phased). Budget-based measures are N/A, never zero, where no approved budget applies.',
+      explain: [budgetCheckText(v), reconciliationText(rows), ...(labels.scopeNote ? [labels.scopeNote] : []), `Groups are the NetSuite hierarchy level below “${rv.mapping.parent}”; vendor names are never used to classify spend.`] })
   });
 }
 function monthlyTrendPanel(ctx) {
@@ -720,6 +769,14 @@ function monthlyTrendPanel(ctx) {
       onRow: cells => openMonth(ctx, cells.month, 'Monthly Budget vs Actual Trend')
     }),
     trend: ALREADY_TREND,
+    // The selection's own full-year approved budget (the entity's, or All subsidiaries'), named but never phased into months.
+    footer: () => {
+      const fy = v.annual?.budget ?? BUDGET_NA;
+      const scope = resolveBudgetScope(v);
+      return el('p', { class: 'caption', id: 'trend-bva-budget', 'data-scope': scope.kind, text: typeof fy === 'number'
+        ? `Approved monthly budget: ${NA_LABEL}. The ${fyLabel(v.fy)} approved budget of ${scope.entity ? `“${scope.entity}”` : 'all subsidiaries'} is one full-year amount per natural account, ${cad(fy)} for the scope; the dashboard never phases or estimates it by month.`
+        : `Approved monthly budget: ${NA_LABEL}. ${fy?.loading ? 'The approved budget is loading.' : fy?.reason ?? ''}` });
+    },
     details: c => detailsSpec(c, { title: 'Monthly Budget vs Actual Trend', supporting: v.fyActualRows, path: ['quarter', 'month', 'category', 'account', 'transaction'], compare: fyCompare, scope: fyScope(v), rules: ['anomaly', 'load', 'yoy'],
       formula: 'Actual = Σ CAD equivalent of posted IT GL lines per fiscal month. Monthly budget needs approved monthly phasing from the budget source (N/A).', explain: FORECAST_ASSUMPTIONS.slice(2) })
   });
@@ -731,14 +788,18 @@ function attentionPanel(ctx) {
   const items = [];
   const add = (key, tone, title, detail, onOpen) => items.push({ key, tone, title, detail, onOpen });
   const budgetKpi = primaryKpis(ctx).find(k => k.id === 'budget');
-  const budget = v.payments?.position?.budget ?? BUDGET_NA;
+  // The shared budget rows (budgetRows): the same budget, and the same over-budget groups, as the cards and the Budget
+  // vs Actual chart, all of the selected entity alone (or of all subsidiaries when none is selected).
+  const rows = budgetRows(ctx);
+  const budget = rows.root.budget ?? BUDGET_NA;
+  const who = ` · ${rows.scope.name}`;
   if (typeof budget !== 'number') {
-    add('budget', budget.loading ? 'info' : 'warning', budget.loading ? 'Approved budget loading…' : 'Approved budget unavailable', `${budget.reason} Budget Available and Budget Available % are N/A, not zero.`, () => ctx.openReport(primarySpec(ctx, budgetKpi)));
-    add('overBudget', 'na', 'Over-budget accounts: not determinable', 'Needs approved budgets by natural account; no account is reported as over or under budget.', () => ctx.openReport(primarySpec(ctx, { ...budgetKpi, label: 'Over-budget natural accounts' })));
+    add('budget', budget.loading ? 'info' : 'warning', budget.loading ? `Approved budget loading…${who}` : `Approved budget unavailable${who}`, `${budget.reason} Budget Available and Budget Available % are N/A, not zero.`, () => ctx.openReport(primarySpec(ctx, budgetKpi)));
+    add('overBudget', 'na', `Over-budget accounts: not determinable${who}`, 'Needs approved budgets by natural account; no account is reported as over or under budget.', () => ctx.openReport(primarySpec(ctx, { ...budgetKpi, label: 'Over-budget natural accounts' })));
   } else {
-    const over = naturalGroups(ctx).filter(g => typeof g.available === 'number' && g.available < 0);
-    add('overBudget', over.length ? 'critical' : 'ok', over.length ? `${over.length} natural account group(s) over budget` : 'No natural account group over budget',
-      over.length ? over.slice(0, 3).map(g => `${g.label}: ${cad(g.available)} available`).join(' · ') : 'Total forecast (actuals + hard commitments) is within the approved budget for every group in scope.',
+    const over = rows.groups.filter(g => typeof g.available === 'number' && g.available < 0);
+    add('overBudget', over.length ? 'critical' : 'ok', over.length ? `${over.length} natural account group(s) over budget${who}` : `No natural account group over budget${who}`,
+      over.length ? over.slice(0, 3).map(g => `${g.label}: ${cad(g.available)} available`).join(' · ') : `Total forecast (actuals + hard commitments of ${rows.scope.name}) is within ${rows.scope.name}’s approved budget for every group in scope.`,
       () => ctx.openReport(primarySpec(ctx, { ...budgetKpi, label: 'Budget by natural account group' })));
   }
   const unmapped = h.mapping.mismatched.length, idDiff = h.mapping.idMismatch.length;
@@ -766,7 +827,7 @@ function attentionPanel(ctx) {
   const order = { critical: 0, warning: 1, info: 2, na: 3, ok: 4 };
   items.sort((a, b) => order[a.tone] - order[b.tone]);
   return el('section', { class: 'card panel attention' },
-    el('div', { class: 'panel-head' }, el('div', { class: 'panel-titles' }, el('h3', { class: 'panel-title' }, icon('alert', 16), el('span', { text: 'Management Attention & Data Health' })),
+    el('div', { class: 'panel-head' }, el('div', { class: 'panel-titles' }, el('h3', { class: 'panel-title' }, icon('alert', 16), el('span', { text: 'Management Attention & Data Health' }), scopeChip(ctx)),
       el('p', { class: 'panel-sub', text: `${periodText(v)} · select an item for its evidence` }))),
     el('ul', { class: 'att-list' }, ...items.map(i => el('li', {}, el('button', { type: 'button', class: 'att-item', 'data-rule': i.key, title: 'Open the evidence for this item', onclick: i.onOpen },
       chip(i.tone), el('span', {}, el('strong', { text: i.title }), el('span', { class: 'muted', text: i.detail })), el('span', { class: 'att-go', text: 'Details →' }))))),
@@ -818,14 +879,10 @@ async function downloadXlsx(filename, sheets) {
  */
 function categorySummary(ctx) {
   const v = ctx.view, st = ui.summary;
-  // With an entity filter whose budget is held centrally and not allocated to it: the budget-based columns of the
-  // parent, group and natural-account rows are the HQ / Consolidated figures, labelled (columns, cells and note);
-  // Actuals, Hard Commitments and Total Forecast stay the entity's own.
-  const cons = consolidatedSummary(ctx);
-  const groups = cons ? naturalGroups(ctx).map(g => ({ ...withConsolidated(g, cons.groups.get(g.key), cons.holderOnly), accounts: g.accounts.map(x => withConsolidated(x, cons.accounts.get(x.id), cons.holderOnly)) })) : naturalGroups(ctx);
-  const consWords = cons ? consolidatedWording(cons) : null;
-  // Column headings say HQ / Cons. (spelled out in their tooltip, the note above the table and the export).
-  const consLabel = (label, short = false) => (cons ? `${label} (${short ? 'HQ / Cons.' : 'HQ / Consolidated'})` : label);
+  // The shared budget rows (budgetRows): every level is the selected entity's own (budget, records and measures), or
+  // all subsidiaries' when no entity is selected. A budget the entity does not own stays N/A with its reason.
+  const summaryRows = budgetRows(ctx);
+  const groups = summaryRows.groups;
   const p = v.payments;
   // Over budget when actuals reach the budget or the Total Forecast exceeds it (Budget Available < 0). On the annual
   // basis period utilization is N/A, so the near-limit test uses Budget Available % (under 10%) instead.
@@ -859,8 +916,6 @@ function categorySummary(ctx) {
     { key: 'utilization', label: 'Utilization %', get: r => numOrNull(r.utilization), num: true },
     { key: 'status', label: 'Status', get: statusOf }
   ];
-  // HQ / Consolidated: the budget-based column headings say so.
-  if (cons) for (const c of COLS) if (['budget', 'available', 'availablePct', 'remaining', 'utilization'].includes(c.key)) Object.assign(c, { label: consLabel(c.label, true), title: `${consLabel(c.label)}: all subsidiaries, the budget ${cons.held}; ${consWords.notOwn}.` });
   const compare = (x, y) => {
     if (x === null && y === null) return 0;
     if (x === null) return 1;
@@ -876,15 +931,10 @@ function categorySummary(ctx) {
   const openAccount = (a, title) => open(ctx, { title, start: [crumb('category', a.category, a.category), crumb('account', a.key, a.label)], path: GROUP_PATH, formula: 'Σ CAD equivalent (ledger sign) of posted GL lines on the natural account.', ...accountEvidence(ctx) });
   const rootForecast = () => ({ forecast: typeof p.position.totalForecast === 'number' ? p.position.totalForecast : null, forecastLow: p.position.totalForecastLow ?? null });
   // The parent row: the scope as a whole, with the same budget measures as the KPI cards (payments position).
-  const rootRow = () => withConsolidated({ accounts: v.mapping.accounts.length, actual: v.actual.cad ?? 0, commitments: { cm: p.commitments, status: p.commitmentStatus }, ...rootForecast(), share: null,
-    budget: p.position.budget, available: p.position.available, availablePct: p.position.availablePct, remaining: p.position.remaining, utilization: p.position.utilization }, cons?.root, cons?.holderOnly);
+  const rootRow = () => ({ ...summaryRows.root, ...rootForecast(), share: null });
   const parentName = v.mapping.parent?.split(' : ').at(-1) ?? 'Scope';
   const summarySpec = () => detailsSpec(ctx, { title: SUMMARY_TITLE, path: GROUP_PATH, ...accountEvidence(ctx),
-    formula: 'Per row: Actuals = Σ CAD equivalent (ledger sign) of posted lines on its natural accounts; Hard Commitments = unbilled amount of approved, open POs on them; Total Forecast = Actuals + Hard Commitments; Budget Available = Budget − Total Forecast; Budget Available % = Budget Available ÷ Budget; Remaining (variance) = Budget − Actuals; Utilization = Actuals ÷ Budget. Budget-based columns are N/A while the budget source is unreadable.', explain: [budgetCheckText(v), ...(cons ? [consNoteText()] : [])] });
-  // What the HQ / Consolidated columns are, and are not (shown above the table, in the details and in the export).
-  function consNoteText() {
-    return `HQ / Consolidated budget columns: ${consWords.why}, so ${consWords.ownNa} are ${NA_LABEL}. The Budget, Budget Available, Budget Available %, Remaining and Utilization columns of the parent, group and natural-account rows show the HQ / Consolidated figures: the approved budget ${cons.held} against the actuals and open purchase orders of all subsidiaries (the budget counted once), for the same fiscal year, natural accounts and filters. They are ${consWords.notOwn}. Actuals, Hard Commitments and Total Forecast are “${cons.entity}”’s own.`;
-  }
+    formula: 'Per row: Actuals = Σ CAD equivalent (ledger sign) of posted lines on its natural accounts; Hard Commitments = unbilled amount of approved, open POs on them; Total Forecast = Actuals + Hard Commitments; Budget Available = Budget − Total Forecast; Budget Available % = Budget Available ÷ Budget; Remaining (variance) = Budget − Actuals; Utilization = Actuals ÷ Budget. Budget-based columns are N/A while the budget source is unreadable.', explain: [budgetCheckText(v), `Scope: ${summaryRows.scope.name}. ${summaryRows.labels.scopeNote}`] });
   const commitmentsSpec = slices => ({ ...paymentSpec(ctx, 'commitments'), title: 'Hard Commitments', start: [PAY_START.commitments, ...slices.map(s => ({ pay: 'slice', ...s }))] });
   const openRecord = r => ctx.openTransaction({ transactionId: r.transactionId, tranId: r.tranId, recordType: r.recordType });
 
@@ -1016,10 +1066,7 @@ function categorySummary(ctx) {
     : d.kind === 'account' ? [{ bud: 'group', key: d.g.key, label: d.g.label }, { bud: 'account', key: d.r.id, label: d.r.label }] : null);
   const measureTds = d => {
     const r = d.r, start = budgetStartOf(d);
-    const consTd = (x, fmt) => el('td', { class: 'num cons-cell' + (x < 0 ? ' negative' : '') }, el('button', { type: 'button', class: 'link-btn cell-link', text: fmt(x), 'data-act': 'consolidated',
-      title: `HQ / Consolidated (all subsidiaries): the approved budget ${cons.held} against every entity’s actuals and open POs. Not “${cons.entity}”’s allocation (${NA_LABEL}). Open the consolidated Budget Report.` }));
-    const bcell = (x, fmt, fallback) => (r.consolidated && isNum(x) ? consTd(x, fmt)
-      : isNum(x) && start ? linkTd('num' + (x < 0 ? ' negative' : ''), fmt(x), 'Open the NetSuite budget lines behind this figure', 'budget') : measureCell(x, fmt, fallback));
+    const bcell = (x, fmt, fallback) => (isNum(x) && start ? linkTd('num' + (x < 0 ? ' negative' : ''), fmt(x), 'Open the NetSuite budget lines behind this figure', 'budget') : measureCell(x, fmt, fallback));
     const actual = actualOf(r);
     const share = r.share === null || r.share === undefined ? '' : `${pct(r.share, 1)} of posted actuals in scope`;
     const missing = r.missingCad ? ` Excludes ${num(r.missingCad)} line(s) without a CAD equivalent.` : '';
@@ -1073,7 +1120,7 @@ function categorySummary(ctx) {
       td('num', num(countOf(d.r))),
       ...measureTds(d),
       d.kind === 'record' ? td('na-cell', 'Budget N/A', BUDGET_NA_BELOW.record)
-        : el('td', { title: d.r.consolidated ? 'Status against the HQ / Consolidated budget (all subsidiaries), not an allocation to the filtered entity.' : null }, statusChip(d.r), d.r.consolidated ? el('span', { class: 'cons-tag', text: 'HQ / Cons.' }) : null),
+        : el('td', {}, statusChip(d.r)),
       el('td', {}, el('button', { type: 'button', class: 'link-btn', text: 'View details', 'data-act': 'details' })));
     return tr;
   };
@@ -1095,7 +1142,6 @@ function categorySummary(ctx) {
     if (what === 'record') return openRecord(d.r);
     if (what === 'commitments') return ctx.openReport(commitmentsSpec(sliceOf(d)));
     if (what === 'budget') return ctx.openReport(budgetDrillSpec(ctx, { start: budgetStartOf(d) ?? [] }));
-    if (what === 'consolidated') return ctx.showBudgetHoldingEntity();
   };
 
   // ----- drawing: the tree's rows in batches as the table scrolls (all rows remain reachable and exportable)
@@ -1181,7 +1227,7 @@ function categorySummary(ctx) {
     rendered = 0;
     const focusIndex = focusId ? flat.findIndex(d => d.id === focusId) : -1;
     renderMore(Math.max(before, ROW_BATCH, focusIndex + 1));
-    body.replaceChildren(...(cons ? [el('p', { class: 'cons-note', id: 'summary-cons-note', role: 'note', text: consNoteText() })] : []), scroll, el('p', { class: 'caption', text: captionText(list) }));
+    body.replaceChildren(scroll, el('p', { class: 'caption', text: captionText(list) }));
     scroll.scrollTop = keepScroll;
     if (focusIndex >= 0) tbody.querySelector(`tr[data-i="${focusIndex}"]`)?.focus({ preventScroll: true });
   };
@@ -1190,8 +1236,7 @@ function categorySummary(ctx) {
   const CSV_HEADERS = ['Level', 'Natural account', 'Accounts', 'Budget', 'Actuals (CAD)', 'Hard Commitments (CAD)', 'Hard Commitments, lower bound (CAD)', 'Total Forecast (CAD)', 'Total Forecast, lower bound (CAD)',
     'Budget Available', 'Budget Available %', 'Remaining (variance)', 'Utilization %', 'Status', 'Commitments data state',
     'Breakdown', 'Tree level', 'Natural account group', 'Record ID', 'Record type', 'Date', 'Vendor', 'Entity', 'Lines', 'Notes'];
-  // HQ / Consolidated: the budget-based export columns say so (the same columns, in the same order).
-  const exportHeaders = () => (cons ? CSV_HEADERS.map(h => (['Budget', 'Budget Available', 'Budget Available %', 'Remaining (variance)', 'Utilization %'].includes(h) ? consLabel(h) : h)) : CSV_HEADERS);
+  const exportHeaders = () => CSV_HEADERS;
   const exportRows = () => {
     const out = [];
     const r2 = x => Math.round(x * 100) / 100;
@@ -1227,8 +1272,8 @@ function categorySummary(ctx) {
   const exportCsv = () => downloadCsv(`${fileBase()}.csv`, exportHeaders(), exportRows());
   const exportExcel = () => downloadXlsx(`${fileBase()}.xlsx`, [
     { name: 'Summary', rows: [exportHeaders(), ...exportRows()] },
-    { name: 'Scope', rows: [['Field', 'Value'], ['Report', SUMMARY_TITLE], ['Period', periodText(v)], ['Parent', v.mapping.parent ?? ''], ['Level 3 breakdown', b.label], ['Search', st.q.trim() || '—'], ['Status filter', st.status || 'All statuses'],
-      ['Data', v.loadComplete ? 'All months loaded' : 'Still loading: figures are partial'], ['Budget', cons ? consNoteText() : v.budget?.state === 'ok' ? 'Authorised NetSuite budget lines, per natural account' : NA_LABEL],
+    { name: 'Scope', rows: [['Field', 'Value'], ['Report', SUMMARY_TITLE], ['Period', periodText(v)], ['Entity', scopeName(v)], ['Parent', v.mapping.parent ?? ''], ['Level 3 breakdown', b.label], ['Search', st.q.trim() || '—'], ['Status filter', st.status || 'All statuses'],
+      ['Data', v.loadComplete ? 'All months loaded' : 'Still loading: figures are partial'], ['Budget', typeof summaryRows.root.budget === 'number' ? `Authorised NetSuite budget lines of ${summaryRows.scope.name}, per natural account` : `${NA_LABEL}: ${summaryRows.root.budget?.reason ?? 'no approved budget'}`],
       ['Budget below the natural account', byAccount ? BUDGET_NA_BELOW.record : BUDGET_NA_BELOW[b.key]], ['Unavailable values', 'Written as N/A or Loading…, never as zero; — means not applicable (a purchase order has no actuals, a posted transaction no open commitment).'],
       ['Commitments', 'Exact where a row holds all of a PO’s open lines; otherwise the low–high range is kept (lower-bound columns).'], ['Generated', dateTime(new Date())]] }
   ]);
@@ -1260,8 +1305,8 @@ function categorySummary(ctx) {
   draw();
   return el('section', { class: 'card panel', id: 'panel-category-summary' },
     el('div', { class: 'panel-head' },
-      el('div', { class: 'panel-titles' }, el('h3', { class: 'panel-title' }, icon('table', 16), el('span', { text: SUMMARY_TITLE })),
-        el('p', { class: 'panel-sub', text: `${periodText(v)} · NetSuite parent “${v.mapping.parent}” → groups → ${byAccount ? 'natural accounts' : b.plural} → records · responds to year, period, entity and currency filters · ${cons ? `budget columns HQ / Consolidated (all subsidiaries; budget ${cons.held}): ${consWords.why}` : v.budget?.state === 'ok' ? `budget from the authorised budget lines (matched by natural account, period, entity, currency and version)${budgetHeld(v.budget) ? ` · ${budgetHeld(v.budget)}` : ''}` : `budget columns N/A: ${(isNA(p.position.budget) ? p.position.budget.reason : 'budget not matched').replace(/\.$/, '')}`}` })),
+      el('div', { class: 'panel-titles' }, el('h3', { class: 'panel-title' }, icon('table', 16), el('span', { text: SUMMARY_TITLE }), scopeChip(ctx)),
+        el('p', { class: 'panel-sub', text: `${periodText(v)} · NetSuite parent “${v.mapping.parent}” → groups → ${byAccount ? 'natural accounts' : b.plural} → records · responds to year, period, entity and currency filters · ${summaryRows.scope.name} · ${v.budget?.state === 'ok' ? `budget from the authorised budget lines (matched by natural account, period, entity, currency and version)${budgetHeld(v.budget) ? ` · ${budgetHeld(v.budget)}` : ''}` : `budget columns N/A: ${(isNA(p.position.budget) ? p.position.budget.reason : 'budget not matched').replace(/\.$/, '')}`}` })),
       el('div', { class: 'panel-tools' },
         el('button', { type: 'button', class: 'tool', title: 'Export this table as CSV (every level and record for the selected breakdown)', 'aria-label': 'Export Natural Account Financial Summary as CSV', onclick: exportCsv }, icon('download', 14), el('span', { class: 'tool-label', text: 'Export' })),
         el('button', { type: 'button', class: 'tool', title: 'Export this table as Excel (every level and record for the selected breakdown)', 'aria-label': 'Export Natural Account Financial Summary as Excel', onclick: exportExcel }, icon('download', 14), el('span', { class: 'tool-label', text: 'Excel' })),
@@ -1327,9 +1372,9 @@ export function budgetStatusLine(ctx, { id = 'budget-status', annual = false } =
     text = `Approved budget: ${read}${scope}.${annualBasis && typeof total === 'number' ? ` Shown as the full-year budget (annual basis): NetSuite holds it as one amount per natural account for ${yearSpan(ctx.view)}, compared with ${a ? 'fiscal year to date' : ctx.view.range.label.toLowerCase()} actuals and never phased.` : typeof total === 'number' ? '' : ` Budget ${NA_LABEL} for ${a ? 'the full fiscal year' : 'this view'}: ${total?.reason ?? ''}`}${typeof total === 'number' && budgetSourceText(r) ? ' ' + budgetSourceText(r) : ''}`;
     const full = !annualBasis && r?.spans?.length === 1 && ctx.state?.period !== 'full' && ctx.setPeriod;
     if (full) action = el('button', { type: 'button', class: 'link-btn', id: id + '-full', text: 'Show the full fiscal year', title: `The approved budget is held for ${r.spans[0].from} – ${r.spans[0].to}; the full fiscal year contains it.`, onclick: () => ctx.setPeriod('full') });
-    // The budget is held at another entity and is not verified as the filtered entity's own: compare it on its own scope.
-    // Only where the HQ-held budget notice (with its own link to the source budget) is not already shown.
-    if (r?.entity?.state === 'not-applicable' && ctx.state?.filters?.subsidiary && ctx.setFilter && !otherEntityBudgetForView(ctx)) {
+    // The budget is held at another entity and is not verified as the filtered entity's own: the entity's budget stays
+    // N/A; the user may choose to compare the budget on its own scope (this clears the entity filter, visibly).
+    if (r?.entity?.state === 'not-applicable' && ctx.state?.filters?.subsidiary && ctx.setFilter) {
       action = el('button', { type: 'button', class: 'link-btn', id: id + '-all', text: 'Compare on All subsidiaries (the budget’s own scope)', title: 'Clears the entity filter: the whole approved budget, counted once, against every entity it covers.', onclick: () => ctx.setFilter('subsidiary', '') });
     }
   }
@@ -1341,49 +1386,6 @@ export function budgetStatusLine(ctx, { id = 'budget-status', annual = false } =
  * annual budget = budget − actuals; Budget Available = budget − (actuals + hard commitments). Each figure opens its
  * source: the budget lines, the posted GL lines, or the open purchase orders. Never a phased or pro-rated budget.
  */
-/** The real approved annual budget may be held centrally rather than on the selected subsidiary. */
-function otherEntityBudgetForView(ctx) {
-  const v = ctx.view, annual = v.annual;
-  if (!annual) return null;
-  // The verified budget-to-entity mapping decides first: a budget confirmed as the entity's own (or applied to it in
-  // full), or a mapping still being verified, is not shown as a reference to another entity's budget.
-  // Finance-confirmed mappings (applied, or not reconciling) decide too: their reason is shown instead.
-  if (['own', 'applied', 'attributed', 'verifying', 'finance', 'finance-blocked'].includes(annual.result?.entity?.state)) return null;
-  return otherEntityBudgetReference(ctx.budgetSource?.(), {
-    accounts: annual.view.mapping.accounts, range: annual.view.range,
-    filters: ctx.state.filters, version: ctx.budgetVersion?.(), root: annual.view.mapping.parent
-  });
-}
-/**
- * The HQ / Consolidated card (budget.mjs consolidatedBudgetKpi) for an entity filter whose approved budget is held
- * centrally with no allocation to the entity (app.mjs consolidatedOf), or null. The Overview uses it where the period's
- * window is the fiscal year's (Year to date or the full year), as All subsidiaries does; the Budget Report (anyPeriod) is
- * always on the annual basis. The figure is the consolidated calculation (whole budget − every entity's Total Forecast).
- */
-const consStatusMemo = new WeakMap();
-function consolidatedCard(ctx, card, id, { anyPeriod = false } = {}) {
-  const a = ctx.view.annual, cons = a?.consolidated;
-  if (!cons || !BUDGET_SIDE.includes(id) || (!anyPeriod && !a.sameWindow)) return null;
-  if (!consStatusMemo.has(cons)) consStatusMemo.set(cons, cons.payments ? Object.fromEntries(paymentKpis(cons.payments).map(k => [k.id, k.status])) : {});
-  const out = consolidatedBudgetKpi(card, { id, consolidated: cons, entity: cons.entity ?? ctx.state?.filters?.subsidiary, status: consStatusMemo.get(cons)[id] ?? null });
-  return out === card ? null : out;
-}
-/** An independently labelled reference: never used to calculate selected-entity availability. */
-function otherEntityBudgetNotice(ctx, id) {
-  const ref = otherEntityBudgetForView(ctx);
-  if (!ref) return null;
-  const isHq = /global|consolidat|head.?office|\bhq\b/i.test(ref.holder);
-  return el('section', { class: 'card hq-budget-notice', id, role: 'note' },
-    el('div', { class: 'hq-budget-copy' },
-      el('strong', { text: (isHq ? 'HQ-held approved budget' : 'Other-entity approved budget') + ' — ' + ref.holder }),
-      el('p', { text: 'Selected entity: ' + ref.selectedEntity + '. NetSuite holds this budget under ' + ref.holder + ', not as a separate allocation to ' + ref.selectedEntity + '. The selected entity’s actuals and commitments remain filtered. Where the consolidated balance is calculated, the budget cards show it labelled HQ / Consolidated: this budget against the Total Forecast of all subsidiaries, never ' + ref.selectedEntity + '’s figure. ' + ref.selectedEntity + '’s own Budget Available and Budget Available % remain N/A until an approved allocation exists.' }),
-      el('span', { class: 'muted', text: fyLabel(ctx.view.fy) + ' · full-year source reference · ' + num(ref.lineCount) + ' budget lines' + (ref.version ? ' · ' + ref.version : '') })),
-    el('div', { class: 'hq-budget-side' },
-      el('strong', { class: 'hq-budget-amount', text: cad(ref.amount) }),
-      el('span', { class: 'muted', text: 'Annual reference · CAD · not a ' + ref.selectedEntity + ' allocation' }),
-      el('button', { type: 'button', class: 'btn ghost small', text: 'Open source budget (All subsidiaries) →', onclick: () => ctx.showBudgetHoldingEntity() })));
-}
-
 export function annualReferencePanel(ctx) {
   const v = ctx.view, a = v.annual;
   if (!a) return null;
@@ -1391,16 +1393,10 @@ export function annualReferencePanel(ctx) {
   const kp = Object.fromEntries(paymentKpis(a.payments).map(k => [k.id, k]));
   const actualsSpan = `${formatDate(a.view.range.from)} – ${formatDate(a.actualsTo)}`;
   const drill = () => ctx.openReport(budgetDrillSpec(ctx, { title: 'Annual Budget Reference' }));
-  // The entity's own budget unavailable (held centrally, not allocated to it): the budget-based tiles show the
-  // HQ / Consolidated figures, labelled, as the cards above do; the actuals and commitments tiles stay the entity's.
-  // The same for the only holder without IT postings or open POs of its own: its own budget stays, its N/A balances
-  // (no Total Forecast of its own) show the HQ / Consolidated ones.
-  const cons = a.consolidated && ((isNA(pos.budget) && !pos.budget.loading) || (a.consolidated.holderOnly && isNA(pos.available) && !pos.available.loading)) ? a.consolidated : null;
-  const consDrill = () => ctx.showBudgetHoldingEntity();
-  const tileWords = cons ? consolidatedWording(cons).tile : '';
-  const ct = (id, label, own, basis, open) => (cons && isNA(own) && !own.loading && (typeof cons[id] === 'number' || cons[id]?.loading)
-    ? { id, label: `${label} · HQ / Consolidated`, value: cons[id], basis: `${basis} · ${tileWords}`, open: consDrill, consolidated: true }
-    : { id, label, value: own, basis, open });
+  // Every tile is the selected entity's own (or all subsidiaries' when none is selected): a budget the entity does not
+  // own is N/A with its reason, never replaced by the HQ / Consolidated figure.
+  const name = scopeName(v);
+  const ct = (id, label, own, basis, open) => ({ id, label, value: own, basis, open });
   const items = [
     ct('budget', 'Full-year approved budget', kp.budget.value, `${yearSpan(v)} · not phased`, drill),
     { id: 'actual', label: 'Actuals to date', value: kp.actual.value, basis: `posted ${actualsSpan}`, open: () => ctx.openReport(detailsSpec(ctx, { title: 'Actuals to date (annual basis)', supporting: a.view.actualRows, compare: null, scope: `${fyLabel(v.fy)} · ${actualsSpan} (fiscal year to date)`, path: GROUP_PATH, formula: 'Σ CAD equivalent (ledger sign) of posted GL lines on the natural accounts in scope, dated in the fiscal year to date.' })) },
@@ -1411,15 +1407,15 @@ export function annualReferencePanel(ctx) {
     { ...ct('availablePct', 'Budget Available % (annual)', pos.availablePct, 'Budget Available ÷ full-year budget', drill), pct: true }
   ];
   const valueText = i => (typeof i.value === 'number' ? (i.pct ? pct(i.value, 1) : cad(i.value)) : i.value?.loading ? 'Loading…' : NA_LABEL);
-  const state = isNA(pos.budget) ? (pos.budget.loading ? 'loading' : cons ? 'partial' : 'unavailable') : kp.totalForecast.status?.state === 'complete' && kp.actual.status?.state === 'complete' ? 'complete' : kp.totalForecast.status?.state === 'loading' ? 'loading' : 'partial';
+  const state = isNA(pos.budget) ? (pos.budget.loading ? 'loading' : 'unavailable') : kp.totalForecast.status?.state === 'complete' && kp.actual.status?.state === 'complete' ? 'complete' : kp.totalForecast.status?.state === 'loading' ? 'loading' : 'partial';
   const tiles = () => el('div', { class: 'report-strip annual-strip' }, ...items.map(i => {
     const over = (i.id === 'available' || i.id === 'availablePct' || i.id === 'remaining') && typeof i.value === 'number' && i.value < 0;
-    const tile = el('button', { type: 'button', class: 'strip-item strip-link' + (typeof i.value === 'number' && i.value < 0 ? ' negative' : '') + (i.consolidated ? ' cons-cell' : ''), 'data-annual': i.id, 'data-over': over ? 'true' : null, 'data-scope': i.consolidated ? 'consolidated' : null, title: isNA(i.value) ? i.value.reason : `${i.label}: ${valueText(i)}${over ? ' — over budget' : ''} — open its source` , onclick: i.open },
+    const tile = el('button', { type: 'button', class: 'strip-item strip-link' + (typeof i.value === 'number' && i.value < 0 ? ' negative' : ''), 'data-annual': i.id, 'data-over': over ? 'true' : null, 'data-scope': resolveBudgetScope(v).kind, title: isNA(i.value) ? i.value.reason : `${i.label}: ${valueText(i)}${over ? ' — over budget' : ''} — open its source` , onclick: i.open },
       el('span', { class: 'kpi-label', text: i.label }), el('strong', { text: valueText(i) }), over ? overBudgetChip() : null, el('span', { class: 'muted', text: i.basis }));
     return tile;
   }));
   const allocation = () => {
-    if (typeof pos.budget !== 'number') return el('p', { class: 'na-reason', text: `${cons ? `Full-year approved budget of “${cons.entity}” (local allocation)` : 'Full-year approved budget'}: ${NA_LABEL}. ${pos.budget?.reason ?? ''}${pos.budget?.needs ? ' ' + pos.budget.needs : ''}${cons ? ' The tiles marked HQ / Consolidated are the consolidated balances of all subsidiaries, not an allocation to this entity.' : ''}` });
+    if (typeof pos.budget !== 'number') return el('p', { class: 'na-reason', text: `Full-year approved budget (${name}): ${NA_LABEL}. ${pos.budget?.reason ?? ''}${pos.budget?.needs ? ' ' + pos.budget.needs : ''}` });
     const act = typeof kp.actual.value === 'number' ? kp.actual.value : null, com = typeof kp.commitments.value === 'number' ? kp.commitments.value : null;
     const over = typeof pos.available === 'number' && pos.available < 0;
     return allocationBar({ format: C, segments: [
@@ -1438,10 +1434,13 @@ export function annualReferencePanel(ctx) {
         typeof i.value === 'number' ? 'Complete' : i.value?.loading ? 'Loading' : `N/A: ${i.value?.reason ?? ''}`], { i })), onRow: cells => cells.i.open() }),
     trend: (c, body) => {
       const s = a.view.series;
-      const budgetLine = typeof pos.budget === 'number' ? s.map(() => pos.budget) : s.map(() => null);
+      // The selection's own full-year budget, drawn as a level: never phased.
+      const level = typeof pos.budget === 'number' ? pos.budget : null;
+      const budgetLine = s.map(() => level);
       return lineChart({ width: body.clientWidth, labels: s.map(p => monthShort(p.month)), format: C,
-        series: [{ name: 'Cumulative actuals to date', color: COLORS.CARMINE, values: s.map(p => p.cumulative) }, { name: 'Full-year approved budget (a level, not phased)', color: COLORS.CONTEXT, values: budgetLine, dashed: true }],
-        naSeries: typeof pos.budget === 'number' ? [] : ['Full-year approved budget — N/A'], onSelect: i => openMonth(c, s[i].month, 'Cumulative actuals against the full-year budget') });
+        series: [{ name: `Cumulative actuals to date (${name})`, color: BUDGET_COLORS.actual, values: s.map(p => p.cumulative) },
+          { name: `Full-year approved budget (${name}; a level, not phased)`, color: BUDGET_COLORS.budget, values: budgetLine, dashed: true }],
+        naSeries: level !== null ? [] : [`Full-year approved budget (${name}) — N/A`], onSelect: i => openMonth(c, s[i].month, 'Cumulative actuals against the full-year budget') });
     },
     details: () => budgetDrillSpec(ctx, { title: 'Annual Budget Reference' }),
     footer: () => el('div', { class: 'panel-foot' }, budgetStatusLine(ctx, { annual: true }),
@@ -1452,15 +1451,14 @@ export function renderOverview(root, ctx) {
   const v = ctx.view;
   const sparkValues = v.series.filter(p => !p.future).map(p => p.cad);
   const cards = primaryKpis(ctx).map(k => kpiCard(k, { spark: k.id === 'actual' ? sparkline(sparkValues) : null,
-    // On a missing subsidiary allocation, navigate to the accurately scoped consolidated
-    // report rather than an empty local drill-down. Never change the entity's value.
-    onDetails: () => k.reference || k.hqBalanceLink ? ctx.showBudgetHoldingEntity() : ctx.openReport(primarySpec(ctx, k)),
+    // Every card opens its own source (KPI 1: the budget lines of all subsidiaries; the others: the selection's own),
+    // without changing the entity filter.
+    onDetails: () => ctx.openReport(primarySpec(ctx, k)),
     detailsLabel: k.detailsLabel
   }));
   const recon = forecastReconciliation(v);
   root.replaceChildren(
-    el('div', { class: 'kpi-grid six' }, ...cards),
-    otherEntityBudgetNotice(ctx, 'hq-budget-overview'),
+    el('div', { class: 'kpi-grid ' + (cards.length === 7 ? 'seven' : 'six'), id: 'overview-kpis', 'data-entity': ctx.state?.filters?.subsidiary || 'all' }, ...cards),
     v.priorFy?.state === 'notLoaded' || v.priorFy?.state === 'loading' ? priorControl(ctx, { compact: true }) : null,
     recon ? el('p', { class: 'caption forecast-recon', id: 'forecast-recon' }, stateChip(recon.state, recon.agrees ? 'reconciled' : recon.state === 'error' ? 'does not reconcile' : ''), el('span', { text: ' ' + recon.text })) : null,
     annualReferencePanel(ctx),
@@ -1537,10 +1535,11 @@ function allocationParts(ctx) {
     !commitmentDisplay(c, C, p.commitmentStatus).drawable ? null : { key: 'commitments', label: (c.range ? 'Outstanding PO commitments (upper bound)' : 'Outstanding PO commitments') + (c.unresolved ? ` — partial, ${c.resolvedCount} of ${c.total} POs` : ''), value: c.high, color: PAY_COLORS.commitments, onSelect: go('commitments') },
     typeof pos.available === 'number' ? { key: 'available', label: pos.available < 0 ? 'Over budget' : 'Available budget', value: pos.available, color: PAY_COLORS.available, onSelect: go('available') } : null
   ].filter(Boolean);
+  const name = scopeName(ctx.view);
   const naSegments = [!commitmentDisplay(c, C, p.commitmentStatus).drawable ? { label: 'Outstanding PO commitments', reason: p.commitmentStatus.text } : null, typeof pos.available === 'number' ? null : { label: 'Available budget', reason: pos.available.reason }].filter(Boolean);
   const caption = ['Components sit end to end and never overlap: paid + unpaid + other posted = posted actuals; payments in process are drawn inside unpaid.',
     c.range ? `Commitments at the upper bound, as in Total Forecast; ${c.boundedCount} bounded PO${c.boundedCount === 1 ? '' : 's'} could resolve up to ${C(c.range)} lower.` : null,
-    typeof pos.available === 'number' ? null : 'Approved budget is N/A, so there is no budget frame and available budget is not drawn.'].filter(Boolean).join(' ');
+    typeof pos.available === 'number' ? null : `Approved budget of ${name} is N/A, so there is no budget frame and available budget is not drawn.`].filter(Boolean).join(' ');
   return { segments, naSegments, caption };
 }
 function paymentMonitoring(ctx) {
@@ -1717,6 +1716,12 @@ export function renderBudget(root, ctx) {
   const priorAcc = v.prior.summary?.accounts ?? [];
   const ref = ctx.state.workbook?.reference;
   const plan = planningTotal(ctx);
+  // The shared budget rows (budgetRows): budget measures per natural account resolved as on the Overview, all of the
+  // selected entity alone (or of all subsidiaries when none is selected); a budget it does not own stays N/A.
+  const compare = budgetRows(ctx);
+  const name = compare.scope.name;
+  const bAnnual = v.budgetBasis === 'annual';
+  const pick = r => ({ budget: r.budget, available: r.available, availablePct: r.availablePct, remaining: r.remaining, utilization: r.utilization });
   const accounts = v.mapping.accounts.map(a => {
     const found = v.actual.accounts.find(x => x.key === a.number);
     // Each account's in-scope PO lines, bounded against everything else on the same PO (see poCommitments).
@@ -1725,10 +1730,17 @@ export function renderBudget(root, ctx) {
     const commit = known ? cm.high : null, commitLow = known ? cm.low : null, commitOpen = cm.total; // upper bound, as in Total Forecast
     const planned = plan ? ref.lines.filter(l => l.account === a.number).reduce((s, l) => s + (l.values[plan.key] ?? 0), 0) : null;
     // Budget measures per natural account from the authorised budget lines (budget.mjs); N/A with the reason otherwise.
-    const position = budgetPosition({ budget: v.budget ? budgetOfAccounts(v.budget, [a.id]) : BUDGET_NA, actual: found?.cad ?? 0, commitments: known ? cm : { low: null, high: null }, basis: v.budgetBasis });
+    const own = budgetPosition({ budget: v.budget ? budgetOfAccounts(v.budget, [a.id]) : BUDGET_NA, actual: found?.cad ?? 0, commitments: known ? cm : { low: null, high: null }, basis: v.budgetBasis });
+    const re = compare.accounts.get(String(a.id));
+    const position = re ? { ...own, ...pick(re) } : resolveBudgetRow(own, pos?.budget ?? BUDGET_NA);
     return { ...a, actual: found?.cad ?? 0, lines: found?.lines ?? 0, commit, commitLow, commitOpen, commitUnresolved: cm.unresolved, cm, commitStatus, planned, position, prior: v.prior.state === 'available' ? (priorAcc.find(x => x.key === a.number)?.cad ?? 0) : null };
   });
-  const budgetReadable = typeof pos?.budget === 'number';
+  // The resolved parent (the KPI's budget): what the banner, the waterfall and the gauge show.
+  const wpos = compare.root;
+  const budgetReadable = typeof wpos.budget === 'number';
+  // Expenditure of the selection (the entity's own, or all subsidiaries').
+  // Posted actuals as the Actuals card states them: 0 once every month has loaded with no posted lines (never while loading).
+  const wpc = v.payments?.commitments ?? null, wStatus = v.payments?.commitmentStatus, wActual = v.actual.cad ?? (v.payments?.ledger?.state === 'zero' ? 0 : null);
   const openAccount = a => open(ctx, { title: 'IT Budget Lines', start: [crumb('account', accountKey(v, a.number), a.label)], path: ['account', 'product', 'vendor', 'transaction'],
     formula: 'Per IT account: Actual = Σ posted CAD (ledger sign); Outstanding commitments = unbilled amount of approved, open IT POs on the account (bounded where a PO is mixed and partly billed); Remaining = Budget − Actual; Available = Remaining − Commitments' + (budgetReadable ? ' (budget from the authorised budget lines).' : ' (budget N/A).') });
   const linesRead = ctx.budgetSource?.();
@@ -1745,16 +1757,17 @@ export function renderBudget(root, ctx) {
         : el('p', { text: (budget ? `Live check of ${budget.path}: ${budget.httpStatus ? 'HTTP ' + budget.httpStatus + ' — ' : ''}${budget.reason} ` : '') + BUDGET_NA.needs + ` The transaction feed carries ${v.budgetEntries.list.length} IT budget transaction${v.budgetEntries.list.length === 1 ? '' : 's'} (${v.budgetEntries.approved} approved), listed below but not used. Until an approved budget is available, budget, remaining budget, utilization and budget alerts stay N/A; actuals and commitments are live.` }),
       budgetStatusLine(ctx, { id: 'budget-status-page' })));
   const lines = panel(ctx, {
-    id: 'budget-lines', icon: 'table', title: 'IT Budget Lines', subtitle: 'One line per natural account in scope (named from NetSuite) · CAD equivalent · select an account to drill down',
+    id: 'budget-lines', icon: 'table', title: 'IT Budget Lines', subtitle: `One line per natural account in scope (named from NetSuite) · CAD equivalent · budget and actuals of ${name} · select an account to drill down`,
+    lead: () => budgetScopeBar(ctx, compare, 'budget-lines-scope'),
     chart: (cx, body) => columnChart({ width: body.clientWidth, labels: accounts.map(a => a.number), format: C,
-      series: [...(budgetReadable ? [{ name: 'Approved budget', color: COLORS.CONTEXT, values: accounts.map(a => (typeof a.position.budget === 'number' ? a.position.budget : null)) }] : []),
-        { name: 'Actual', color: COLORS.CARMINE, values: accounts.map(a => a.actual) }, { name: 'Outstanding commitments (upper bound where bounded)', color: '#257de0', values: accounts.map(a => a.commit) }], naSeries: budgetReadable ? [] : ['Budget — N/A'],
+      series: [...(budgetReadable ? [{ name: compare.labels.budget, color: BUDGET_COLORS.budget, values: accounts.map(a => (typeof a.position.budget === 'number' ? a.position.budget : null)) }] : []),
+        { name: compare.labels.actual, color: BUDGET_COLORS.actual, values: accounts.map(a => a.actual) }, { name: 'Outstanding commitments (upper bound where bounded)', color: '#257de0', values: accounts.map(a => a.commit) }], naSeries: budgetReadable ? [] : ['Budget — N/A'],
       onSelect: i => openAccount(accounts[i]) }),
     table: () => ({
-      headers: ['Natural account', 'Group', annual ? 'Approved budget (full year)' : 'Approved budget', ...(plan ? [`Planning ref. ${plan.label} (unverified)`] : []), 'Actual', 'Outstanding commitments', annual ? 'Remaining (annual)' : 'Remaining', 'Utilization', 'Same period last year', 'Change'], numeric: plan ? [2, 3, 4, 5, 6, 8, 9] : [2, 3, 4, 5, 7, 8],
-      rows: [...accounts.map(a => Object.assign([a.label, a.category, budgetCell(ctx, a.position.budget, [{ bud: 'account', key: a.id, label: a.label }]), ...(plan ? [a.planned ? { text: cad(a.planned), value: a.planned } : '—'] : []), { text: cad(a.actual), value: a.actual }, commitCell(a.cm, a.commitStatus), measure(a.position.remaining), measure(a.position.utilization, x => pct(x, 1)),
+      headers: ['Natural account', 'Group', bAnnual ? 'Approved budget (full year)' : 'Approved budget', ...(plan ? [`Planning ref. ${plan.label} (unverified)`] : []), compare.labels.actualShort, 'Outstanding commitments', bAnnual ? 'Remaining (annual)' : 'Remaining', 'Utilization', 'Same period last year', 'Change'], numeric: plan ? [2, 3, 4, 5, 6, 8, 9] : [2, 3, 4, 5, 7, 8],
+      rows: [...accounts.map(a => Object.assign([a.label, a.category, budgetCell(ctx, a.position.budget, [{ bud: 'account', key: a.id, label: a.label }]), ...(plan ? [a.planned ? { text: cad(a.planned), value: a.planned } : '—'] : []), { text: cad(a.actual), value: a.actual }, commitCell(a.cm, a.commitStatus), { ...measure(a.position.remaining), cls: typeof a.position.remaining === 'number' && a.position.remaining < 0 ? 'negative' : '' }, measure(a.position.utilization, x => pct(x, 1)),
         priorCell(a.prior, v.prior.state), a.prior === null ? priorChange(null, null, v.prior.state) : a.prior ? signedPct((a.actual - a.prior) / Math.abs(a.prior)) : '—'], { a })),
-      ['Total', '', budgetCell(ctx, pos?.budget ?? BUDGET_NA), ...(plan ? [{ text: cad(plan.value), value: plan.value, title: 'All workbook lines, including those without a GL account' }] : []), { text: cad(v.actual.cad), value: v.actual.cad }, pc ? commitCell(pc, v.payments.commitmentStatus) : NA_LABEL, measure(pos?.remaining ?? BUDGET_NA), measure(pos?.utilization ?? BUDGET_NA, x => pct(x, 1)),
+      ['Total', '', budgetCell(ctx, wpos.budget ?? BUDGET_NA), ...(plan ? [{ text: cad(plan.value), value: plan.value, title: 'All workbook lines, including those without a GL account' }] : []), { text: cad(wActual), value: wActual }, wpc ? commitCell(wpc, wStatus) : NA_LABEL, { ...measure(wpos.remaining ?? BUDGET_NA), cls: typeof wpos.remaining === 'number' && wpos.remaining < 0 ? 'negative' : '' }, measure(wpos.utilization ?? BUDGET_NA, x => pct(x, 1)),
         priorCell(v.prior.state === 'available' ? v.prior.summary.cad : null, v.prior.state), v.prior.state === 'available' ? signedPct(v.change) : priorChange(null, null, v.prior.state)]],
       onRow: cells => (cells.a ? openAccount(cells.a) : open(ctx, { title: 'IT Budget Lines', formula: 'All natural accounts in scope.' }))
     }),
@@ -1765,29 +1778,29 @@ export function renderBudget(root, ctx) {
   });
   const commitSpec = () => paymentSpec(ctx, 'commitments');
   // Unresolved commitments stay Loading…/N/A here: never 0, and committed spend is not computed from an unknown.
-  const pcDisplay = pc ? commitmentDisplay(pc, C, v.payments.commitmentStatus) : { text: 'Loading…', value: null, drawable: false };
+  const pcDisplay = wpc ? commitmentDisplay(wpc, C, wStatus) : { text: 'Loading…', value: null, drawable: false };
   // Drawn at the upper bound, the figure Total Forecast uses, so the waterfall ends on the Total Forecast.
-  const low = pcDisplay.drawable ? pc.high : null, committed = low === null || typeof v.actual.cad !== 'number' ? null : Math.round((v.actual.cad + low) * 100) / 100;
-  const naOr = (value, label) => (typeof value === 'number' ? { text: cad(value), value } : label);
+  const low = pcDisplay.drawable ? wpc.high : null, committed = low === null || typeof wActual !== 'number' ? null : Math.round((wActual + low) * 100) / 100;
+  const naOr = (value, label) => (typeof value === 'number' ? { text: cad(value), value, cls: value < 0 ? 'negative' : '' } : label);
   const waterfall = panel(ctx, {
-    id: 'commit-waterfall', icon: 'chart', title: 'Commitments Waterfall', subtitle: 'Posted actuals + outstanding PO commitments = committed spend · available balance needs a budget',
+    id: 'commit-waterfall', icon: 'chart', title: 'Commitments Waterfall', subtitle: `Posted actuals + outstanding PO commitments = committed spend of ${name} · available balance needs ${name}’s approved budget`,
     chart: () => {
       const items = [
-        { label: 'Posted actuals', cad: v.actual.cad ?? 0, share: undefined, go: () => ctx.openReport(paymentSpec(ctx, 'actual')) },
-        low === null ? null : { label: '+ Outstanding PO commitments' + (pc?.range ? ' (upper bound)' : '') + (pc?.unresolved ? ' — partial' : ''), cad: low, color: '#257de0', go: () => ctx.openReport(commitSpec()) },
+        { label: 'Posted actuals', cad: wActual ?? 0, share: undefined, go: () => ctx.openReport(paymentSpec(ctx, 'actual')) },
+        low === null ? null : { label: '+ Outstanding PO commitments' + (wpc?.range ? ' (upper bound)' : '') + (wpc?.unresolved ? ' — partial' : ''), cad: low, color: '#257de0', go: () => ctx.openReport(commitSpec()) },
         committed === null ? null : { label: '= Total Forecast (committed spend)', cad: committed, color: COLORS.INK, noSelect: true }
       ].filter(Boolean);
-      const notes = [pc?.range ? `Lower bound of commitments: ${C(pc.low)}, Total Forecast ${C(Math.round(((v.actual.cad ?? 0) + pc.low) * 100) / 100)} (${pc.boundedCount} bounded PO${pc.boundedCount === 1 ? '' : 's'}).` : null,
-        pc?.unresolved ? `${pc.unresolved} open PO${pc.unresolved === 1 ? '' : 's'} loading or unavailable, not counted.` : null,
-        low === null ? `Outstanding PO commitments: ${pcDisplay.text} — ${pcDisplay.status?.text ?? 'purchase orders still loading'} Committed spend is not computed until they are read.` : null, pc?.pendingApproval.length ? `${pc.pendingApproval.length} PO${pc.pendingApproval.length === 1 ? '' : 's'} awaiting approval are not commitments.` : null].filter(Boolean);
+      const notes = [wpc?.range ? `Lower bound of commitments: ${C(wpc.low)}, Total Forecast ${C(Math.round(((wActual ?? 0) + wpc.low) * 100) / 100)} (${wpc.boundedCount} bounded PO${wpc.boundedCount === 1 ? '' : 's'}).` : null,
+        wpc?.unresolved ? `${wpc.unresolved} open PO${wpc.unresolved === 1 ? '' : 's'} loading or unavailable, not counted.` : null,
+        low === null ? `Outstanding PO commitments: ${pcDisplay.text} — ${pcDisplay.status?.text ?? 'purchase orders still loading'} Committed spend is not computed until they are read.` : null, wpc?.pendingApproval.length ? `${wpc.pendingApproval.length} PO${wpc.pendingApproval.length === 1 ? '' : 's'} awaiting approval are not commitments.` : null].filter(Boolean);
       return el('div', {}, hbarList({ items, format: C, caption: notes.join(' ') || null, onSelect: i => i.go() }),
         low === null ? el('div', { class: 'na-row' }, el('span', { text: 'Outstanding PO commitments' }), pcDisplay.text === 'Loading…' ? el('strong', { text: 'Loading…' }) : naBlock(na(pcDisplay.status?.text ?? 'Not read', 'Retry the load when the middleware answers.'), true)) : null,
-        el('div', { class: 'na-row' }, el('span', { text: annual ? 'Approved budget (full year)' : 'Approved budget' }), typeof pos?.budget === 'number' ? el('strong', { text: cad(pos.budget) }) : naBlock(periodWhy ?? pos?.budget ?? BUDGET_NA, true)),
-        el('div', { class: 'na-row' }, el('span', { text: annual ? 'Available balance (annual)' : 'Available balance' }), typeof pos?.available === 'number' ? el('strong', { text: cad(pos.available) }) : naBlock(periodBudgetNa(v, 'available') ?? pos?.available ?? BUDGET_NA, true)));
+        el('div', { class: 'na-row' }, el('span', { text: bAnnual ? 'Approved budget (full year)' : 'Approved budget' }), typeof wpos.budget === 'number' ? el('strong', { text: cad(wpos.budget) }) : naBlock(periodWhy ?? wpos.budget ?? BUDGET_NA, true)),
+        el('div', { class: 'na-row' }, el('span', { text: bAnnual ? 'Available balance (annual)' : 'Available balance' }), typeof wpos.available === 'number' ? el('strong', { class: wpos.available < 0 ? 'negative' : null, text: cad(wpos.available) }) : naBlock(periodBudgetNa(v, 'available') ?? wpos.available ?? BUDGET_NA, true)));
     },
-    table: () => ({ headers: ['Step', 'CAD equivalent'], numeric: [1], rows: [['Posted actuals', { text: cad(v.actual.cad), value: v.actual.cad }], ['Outstanding PO commitments' + (pc?.range ? ' (upper bound)' : ''), low === null ? { text: pcDisplay.text, value: null, title: pcDisplay.status?.text } : { text: cad(low), value: low }],
-      ...(pc?.range ? [['Outstanding PO commitments (lower bound)', { text: cad(pc.low), value: pc.low }]] : []), ['Total Forecast (committed spend)', committed === null ? { text: low === null ? 'Not computed: commitments unresolved' : NA_LABEL, value: null } : { text: cad(committed), value: committed }],
-      [annual ? 'Approved budget (full year)' : 'Approved budget', naOr(pos?.budget, NA_LABEL)], ['Remaining = approved budget − posted actuals', naOr(pos?.remaining, NA_LABEL)], ['Available = remaining − commitments', naOr(pos?.available, NA_LABEL)]] }),
+    table: () => ({ headers: ['Step', 'CAD equivalent'], numeric: [1], rows: [['Posted actuals', { text: cad(wActual), value: wActual }], ['Outstanding PO commitments' + (wpc?.range ? ' (upper bound)' : ''), low === null ? { text: pcDisplay.text, value: null, title: pcDisplay.status?.text } : { text: cad(low), value: low }],
+      ...(wpc?.range ? [['Outstanding PO commitments (lower bound)', { text: cad(wpc.low), value: wpc.low }]] : []), ['Total Forecast (committed spend)', committed === null ? { text: low === null ? 'Not computed: commitments unresolved' : NA_LABEL, value: null } : { text: cad(committed), value: committed }],
+      [bAnnual ? 'Approved budget (full year)' : 'Approved budget', naOr(wpos.budget, NA_LABEL)], ['Remaining = approved budget − posted actuals', naOr(wpos.remaining, NA_LABEL)], ['Available = remaining − commitments', naOr(wpos.available, NA_LABEL)]] }),
     trend: 'Commitments are a point-in-time balance; no monthly history is available.', map: NO_MAP,
     details: () => commitSpec()
   });
@@ -1822,13 +1835,15 @@ export function renderBudget(root, ctx) {
     footer: () => el('p', { class: 'caption', text: be.list.length ? `${be.list.length} transaction${be.list.length === 1 ? '' : 's'} · ${num(be.lines)} IT lines · ${be.approved} approved, ${be.pending} pending. Approved Budget stays ${NA_LABEL} until an approved budget source is confirmed.` : 'Approved Budget stays N/A until an approved budget source is available.' }),
     details: () => budgetSpec(ctx, { label: 'Budget transactions', formula: 'Budget records (record type containing “budget”) on the natural accounts in scope, grouped by transaction. They are not GL postings, never count as spend and are not summed across transactions.' }, true)
   });
-  const gaugeCard = el('section', { class: 'card panel' }, el('div', { class: 'panel-head' }, el('h3', { class: 'panel-title' }, icon('gauge', 16), el('span', { text: 'Available Balance' }))),
-    el('div', { class: 'gauge-wrap center' }, gauge({ value: typeof pos?.utilization === 'number' ? pos.utilization : isNA(pos?.utilization) ? pos.utilization : BUDGET_NA, label: typeof pos?.utilization === 'number' ? 'Budget utilization (posted actuals)' : 'Available budget balance', naText: annual ? 'Period budget required' : 'Budget data required' })),
-    el('p', { class: 'na-reason', text: 'Available balance = approved budget − posted actuals − outstanding PO commitments. ' + (annual && typeof pos?.available === 'number'
-      ? `Utilization of ${v.range.label.toLowerCase()} is N/A: ${pos.utilization?.reason ?? ''} Annual basis: ${cad(pos.available)} available of the full-year budget ${cad(pos.budget)}${typeof pos.availablePct === 'number' ? ` (${pct(pos.availablePct, 1)})` : ''}.`
-      : typeof pos?.available === 'number' ? '' : (periodBudgetNa(v, 'available') ?? pos?.available ?? BUDGET_NA).needs ?? '') }),
+  // The resolved parent (budgetRows): the gauge reads the same budget, available balance and utilization as the KPI cards.
+  const gAnnual = bAnnual;
+  const gaugeCard = el('section', { class: 'card panel', id: 'budget-gauge', 'data-scope': compare.scope.kind, 'data-entity': compare.scope.entity ?? 'all' }, el('div', { class: 'panel-head' }, el('h3', { class: 'panel-title' }, icon('gauge', 16), el('span', { text: 'Available Balance' }), scopeChip(ctx))),
+    el('div', { class: 'gauge-wrap center' }, gauge({ value: typeof wpos.utilization === 'number' ? wpos.utilization : isNA(wpos.utilization) ? wpos.utilization : BUDGET_NA, label: typeof wpos.utilization === 'number' ? 'Budget utilization (posted actuals)' : 'Available budget balance', naText: gAnnual ? 'Period budget required' : 'Budget data required' })),
+    el('p', { class: 'na-reason', text: `Available balance = approved budget − posted actuals − outstanding PO commitments, all of ${name}. ` + (gAnnual && typeof wpos.available === 'number'
+      ? `Utilization of ${v.range.label.toLowerCase()} is N/A: ${wpos.utilization?.reason ?? ''} Annual basis: ${cad(wpos.available)} available of the full-year budget ${cad(wpos.budget)}${typeof wpos.availablePct === 'number' ? ` (${pct(wpos.availablePct, 1)})` : ''}.`
+      : typeof wpos.available === 'number' ? (typeof wpos.utilization === 'number' ? `${cad(wpos.available)} available of the budget ${cad(wpos.budget)}${typeof wpos.availablePct === 'number' ? ` (${pct(wpos.availablePct, 1)})` : ''}.` : '') : (periodBudgetNa(v, 'available') ?? wpos.available ?? BUDGET_NA).needs ?? '') }),
     el('button', { type: 'button', class: 'link-btn', text: 'View details →', onclick: () => ctx.openReport(paymentSpec(ctx, 'available')) }));
-  root.replaceChildren(otherEntityBudgetNotice(ctx, 'hq-budget-bva'), ...(budgetReadable ? [] : [banner]), ...(v.payments ? [paymentMonitoring(ctx)] : []), workbookCard(ctx), ...(ref ? [planningPanel(ctx)] : []), el('div', { class: 'row two-one' }, lines, el('div', { class: 'stack' }, waterfall, gaugeCard)), heatPanel(ctx, 'account'), poPanel, entriesPanel);
+  root.replaceChildren(...(budgetReadable ? [] : [banner]), ...(v.payments ? [paymentMonitoring(ctx)] : []), workbookCard(ctx), ...(ref ? [planningPanel(ctx)] : []), el('div', { class: 'row two-one' }, lines, el('div', { class: 'stack' }, waterfall, gaugeCard)), heatPanel(ctx, 'account'), poPanel, entriesPanel);
 }
 
 // ---------- Budget Report (the NetSuite budget report, on the annual basis) ----------
@@ -1861,21 +1876,20 @@ function rowState(x, ledger) {
   return { state: 'complete', text: 'Budget, actuals and commitments read completely.' };
 }
 const cellOf = (x, fmt = cad) => (typeof x === 'number' ? { text: fmt(x), value: x } : { text: x?.loading ? 'Loading…' : NA_LABEL, value: null, title: x?.reason ?? '' });
+const hqReportMemo = new WeakMap();
 /**
- * The Budget Report of the consolidated scope (All subsidiaries, the same fiscal year, natural accounts and filters):
- * the HQ / Consolidated budget columns where the entity's own budget is held centrally and not allocated to it
- * (app.mjs consolidatedOf). Null otherwise.
+ * The Budget Report of KPI 1, HQ / Consolidated (app.mjs hqBudgetOf): All subsidiaries, the same fiscal year, currency,
+ * natural accounts and other filters, full year, whatever the entity filter. Null while it has no budget result.
  */
-const consReportMemo = new WeakMap();
-function consolidatedReportOf(ctx) {
-  const cons = ctx.view.annual?.consolidated;
-  if (!cons?.view?.budget) return null;
-  const key = JSON.stringify(cons.filters);
-  const memo = consReportMemo.get(cons.view);
+export function hqReportOf(ctx) {
+  const hq = ctx.view.hq;
+  if (!hq?.view?.budget) return null;
+  const key = JSON.stringify(hq.filters);
+  const memo = hqReportMemo.get(hq.view);
   if (memo?.key === key) return memo.report;
-  const report = budgetReport(cons.view, { result: cons.view.budget, total: cons.budget, basis: 'annual', poRows: ctx.state.poRows, documents: ctx.state.documents, vendors: ctx.state.vendors,
-    filters: cons.filters, poLoaded: cons.payments?.poLoaded ?? true });
-  consReportMemo.set(cons.view, { key, report });
+  const report = budgetReport(hq.view, { result: hq.view.budget, total: hq.budget, basis: 'annual', poRows: ctx.state.poRows, documents: ctx.state.documents, vendors: ctx.state.vendors,
+    filters: hq.filters, poLoaded: hq.payments?.poLoaded ?? true });
+  hqReportMemo.set(hq.view, { key, report });
   return report;
 }
 const segmentText = r => Object.entries(r.segments ?? {}).map(([k, v]) => `${SEGMENT_LABELS[k] ?? k}: ${v}`).join(' · ');
@@ -1890,26 +1904,9 @@ export function renderBudgetReport(root, ctx) {
   const actualsSpan = `${formatDate(a.view.range.from)} – ${formatDate(a.actualsTo)}`;
   const periodCol = !a.sameWindow; // a quarter or a month: its own actuals beside the annual figures
   const periodActual = acc => { const f = v.actual.accounts.find(x => x.key === acc.number); return f?.cad ?? 0; };
-  // ---- HQ / Consolidated budget columns: the entity's own budget unavailable (held centrally, not allocated to it). The
-  // budget-based columns of each group, natural account and the total are those of the consolidated report (All
-  // subsidiaries), labelled; Actuals, Hard Commitments and Total Forecast stay the entity's own.
-  const consHolderOnly = Boolean(a.consolidated?.holderOnly);
-  const consRep = (isNA(t.budget) && !t.budget.loading) || (consHolderOnly && isNA(t.available) && !t.available.loading) ? consolidatedReportOf(ctx) : null;
-  const consWords = consolidatedWording({ entity: a.consolidated?.entity ?? ctx.state.filters.subsidiary, holderOnly: consHolderOnly });
-  const consEntity = a.consolidated?.entity ?? ctx.state.filters.subsidiary;
-  const consHolders = (a.consolidated?.holders ?? []).filter(Boolean);
-  const consHeld = consHolders.length === 1 ? `held at “${consHolders[0]}”` : consHolders.length ? `held at ${consHolders.map(h => `“${h}”`).join(', ')}` : 'held centrally';
-  const consRowOf = (level, x) => (!consRep ? null : level === 'total' ? consRep.total : level === 'group' ? consRep.groups.find(g => g.key === x.key) ?? null : consRep.accounts.find(c => String(c.id) === String(x.id)) ?? null);
-  /** The row with the HQ / Consolidated budget measures in place of its N/A ones (or the row itself), and whether they are. */
-  const withConsRow = (level, x) => {
-    const c = consRowOf(level, x);
-    const ownNa = (isNA(x.budget) && !x.budget.loading) || (consHolderOnly && isNA(x.available) && !x.available.loading);
-    if (!c || !ownNa || typeof c.budget !== 'number') return { y: x, cons: null };
-    return { y: { ...x, budget: c.budget, remaining: c.remaining, available: c.available, availablePct: c.availablePct }, cons: c };
-  };
-  // Table headings say HQ / Cons. (spelled out in their tooltip, the note above the table and the export).
-  const consHead = (h, short = false) => (consRep ? `${h} · ${short ? 'HQ / Cons.' : 'HQ / Consolidated'}` : h);
-  const consNote = () => `HQ / Consolidated budget columns: ${consWords.why}, so ${consWords.ownNa} are ${NA_LABEL}. Budget lines, Budget, Remaining, Budget Available and Budget Available % show the HQ / Consolidated figures: the approved budget ${consHeld} against the actuals and open purchase orders of all subsidiaries (the budget counted once). They are ${consWords.notOwn}. Actuals, Hard Commitments and Total Forecast are “${consEntity}”’s own. Select a consolidated figure to open the consolidated Budget Report (All subsidiaries).`;
+  // ---- every column is the selected entity's own (or all subsidiaries' when none is selected): a budget the entity
+  // does not own is N/A with its reason, never the HQ / Consolidated figure (that is KPI 1 on the Executive Overview).
+  const name = scopeName(v);
   // ---- state of the whole report and its reconciliation checks
   const fs = rowState(t, ledger);
   const recon = forecastReconciliation(a.view);
@@ -1925,10 +1922,7 @@ export function renderBudgetReport(root, ctx) {
     check('Budget Available = Budget − Total Forecast', typeof t.available === 'number' && typeof t.totalForecast === 'number' && typeof t.budget === 'number' ? Math.abs(t.budget - t.totalForecast - t.available) < 0.005 : null)
   ];
   const failed = checkChips.some(c => c.classList.contains('critical'));
-  const hqReference = otherEntityBudgetForView(ctx);
-  // A complete HQ budget source is available, but the selected subsidiary's allocation
-  // is not established: Partial is more informative than saying all budget data is unavailable.
-  const reportState = failed ? 'error' : hqReference && fs.state === 'unavailable' ? 'partial' : fs.state;
+  const reportState = failed ? 'error' : fs.state;
   const entities = [...new Set(t.budgetLines.map(r => r.subsidiary).filter(Boolean))];
   const currencies = [...new Set(t.budgetLines.map(r => r.currency).filter(Boolean))];
   const versions = a.result?.versions ?? [];
@@ -1976,11 +1970,11 @@ export function renderBudgetReport(root, ctx) {
   });
   const head = el('section', { class: 'card br-head', id: 'budget-report-head', 'data-state': reportState },
     el('div', { class: 'br-title' },
-      el('h2', { text: `NetSuite Budget Report — ${fyLabel(v.fy)}` }),
+      el('h2', { text: `NetSuite Budget Report — ${fyLabel(v.fy)}` }), scopeChip(ctx),
       stateChip(reportState, reportState === 'error' ? 'does not reconcile' : ''),
       toggleDetails),
     el('p', { class: 'caption br-head-summary',
-      text: `${consRep ? `The selected entity ${consWords.why} (its own Budget Available: ${NA_LABEL}). The budget cards and columns show the HQ / Consolidated figures: the approved budget ${consHeld} against the actuals and open purchase orders of all subsidiaries, labelled as such.` : hqReference ? `The full-year IT budget at ${hqReference.holder} is verified. The selected entity ${hqReference.selectedEntity} has no separately identified approved allocation; its Budget Available remains N/A.` : reportState === 'complete' ? 'Every figure is read completely.' : fs.text} · ${passedChecks} of ${checkChips.length} reconciliation checks passed. Expand for source, period, version and detailed checks.` }),
+      text: `${name}: ${reportState === 'complete' ? 'every figure is read completely.' : fs.text} · ${passedChecks} of ${checkChips.length} reconciliation checks passed. Expand for source, period, version and detailed checks.` }),
     reportDetails);
   // ---- the six report measures (annual basis), each opening its source
   const annualVcard = { ...v, budgetBasis: 'annual' };
@@ -1988,24 +1982,18 @@ export function renderBudgetReport(root, ctx) {
   const actualsReport = (start = [], title = 'Actuals (fiscal year to date)') => detailsSpec(ctx, { title, start, supporting: a.view.actualRows, compare: null, path: GROUP_PATH, scope: `${fyLabel(v.fy)} · ${actualsSpan} (fiscal year to date)`,
     formula: 'Σ CAD equivalent (ledger sign) of posted GL lines on the natural accounts, dated in the fiscal year to date.' });
   const cards = Object.keys(LABEL).map(id => {
-    // The Budget Report previously skipped the HQ-reference fallback used by the Overview.
-    // Show a separately labelled source value, never a fictitious NI Canada budget allocation.
-    // The entity's own budget unavailable (held centrally, no allocation): the calculated HQ / Consolidated figure is the
-    // card's value, labelled, as on the Executive Overview; otherwise the HQ reference and prompt as before.
-    const k = consolidatedCard(ctx, kp[id], id, { anyPeriod: true }) ?? (id === 'budget' ? budgetReportCardKpi(kp[id], hqReference)
-      : id === 'available' || id === 'availablePct' ? hqHeldAvailabilityPrompt(kp[id], hqReference) : kp[id]);
-    const isHqReference = Boolean(k.reference), isConsolidated = Boolean(k.consolidated);
-    const basis = isHqReference || isConsolidated ? k.basis : id === 'actual' || id === 'totalForecast'
+    // The selection's own figure (annual basis); N/A with its reason where the entity has no verified budget.
+    const k = kp[id];
+    const basis = id === 'actual' || id === 'totalForecast'
       ? { tag: 'Fiscal year to date', text: id === 'actual' ? actualsSpan : 'actuals + open POs' }
       : cardBasis(annualVcard, id);
     return kpiCard({
-      ...k, id: 'br-' + id, label: isHqReference || isConsolidated ? k.label : LABEL[id],
-      icon: KPI_ICONS[id], basis, note: isHqReference || isConsolidated || k.hqBalanceLink ? k.note : null,
-      ...(['budget', 'available', 'availablePct'].includes(id) && typeof k.value === 'number' && !isConsolidated && budgetOwnershipSource(a.result) ? { source: budgetOwnershipSource(a.result) } : {}),
+      ...k, id: 'br-' + id, label: id === 'budget' ? `Selected Entity ${LABEL[id]}` : LABEL[id],
+      icon: KPI_ICONS[id], basis, note: null, entity: entityLine(v),
+      ...(['budget', 'available', 'availablePct'].includes(id) && typeof k.value === 'number' && budgetOwnershipSource(a.result) ? { source: budgetOwnershipSource(a.result) } : {}),
       // A negative Budget Available (or %): red, with the Over Budget indicator, as on the Executive Overview.
-      ...((id === 'available' || id === 'availablePct') && typeof k.value === 'number' && k.value < 0 ? { over: true, overText: isConsolidated ? k.overText : overText(true) } : {})
-    }, { onDetails: () => isHqReference || k.hqBalanceLink ? ctx.showBudgetHoldingEntity() :
-      ctx.openReport(id === 'actual' ? actualsReport() : id === 'commitments' ? paymentSpec(ctx, 'commitments') : budgetDrillSpec(ctx, { title: LABEL[id] })),
+      ...((id === 'available' || id === 'availablePct') && typeof k.value === 'number' && k.value < 0 ? { over: true, overText: overText(true) } : {})
+    }, { onDetails: () => ctx.openReport(id === 'actual' ? actualsReport() : id === 'commitments' ? paymentSpec(ctx, 'commitments') : budgetDrillSpec(ctx, { title: LABEL[id] })),
       detailsLabel: k.detailsLabel });
   });
   // ---- the report table: groups → natural accounts → budget lines. Amounts are CAD (stated in the headers), so the
@@ -2019,30 +2007,25 @@ export function renderBudgetReport(root, ctx) {
   const amountNode = (x, go, title) => (typeof x === 'number' && go ? button(amt(x), title + ` (${cad(x)})`, go) : el('span', { text: typeof x === 'number' ? amt(x) : x?.loading ? 'Loading…' : NA_LABEL, title: typeof x === 'number' ? cad(x) : x?.reason ?? '' }));
   const commitText = x => commitmentDisplay(x.commitments, amt, x.commitmentStatus);
   const measureCells = (row, level, start, glStart) => {
-    // y: the row with the HQ / Consolidated budget measures where its own are N/A (c: the consolidated row); x: its own.
-    const { y, cons: c } = withConsRow(level, row);
-    const x = row;
+    const x = row, y = row;
     const st = rowState(y, ledger);
     const cm = commitText(x);
-    const cc = cls => cls + (c ? ' cons-cell' : '');
-    const consTitle = `HQ / Consolidated (all subsidiaries; budget ${consHeld}): ${consWords.notOwn}. Open the consolidated Budget Report`;
     const neg = n => (typeof n === 'number' && n < 0 ? ' negative' : '');
     return [
-      el('td', { class: cc('num') }, c ? button(num(c.budgetLines.length), consTitle, () => ctx.showBudgetHoldingEntity())
-        : isNA(x.budget) ? el('span', { text: '—', title: `No budget lines read: ${x.budget.reason}` }) : x.budgetLines.length ? button(num(x.budgetLines.length), 'Open these budget lines', () => ctx.openReport(budgetDrillSpec(ctx, { start }))) : el('span', { text: '0', title: 'No approved budget line on this natural account for the fiscal year (budget 0).' })),
-      el('td', { class: cc('num') }, amountNode(y.budget, () => (c ? ctx.showBudgetHoldingEntity() : ctx.openReport(budgetDrillSpec(ctx, { start }))), c ? consTitle : 'Open the budget lines behind this figure')),
+      el('td', { class: 'num' }, isNA(x.budget) ? el('span', { text: '—', title: `No budget lines read: ${x.budget.reason}` }) : x.budgetLines.length ? button(num(x.budgetLines.length), 'Open these budget lines', () => ctx.openReport(budgetDrillSpec(ctx, { start }))) : el('span', { text: '0', title: 'No approved budget line on this natural account for the fiscal year (budget 0).' })),
+      el('td', { class: 'num' }, amountNode(y.budget, () => ctx.openReport(budgetDrillSpec(ctx, { start })), 'Open the budget lines behind this figure')),
       el('td', { class: 'num' }, amountNode(x.actual, () => ctx.openReport(actualsReport(glStart)), 'Open the posted GL lines behind this figure')),
       ...(periodCol ? [el('td', { class: 'num', text: level === 'total' ? amt(v.actual.cad ?? 0) : amt(level === 'group' ? x.accounts.reduce((s2, acc) => s2 + periodActual(acc), 0) : periodActual(x)) })] : []),
       el('td', { class: 'num' }, cm.value === null ? el('span', { text: cm.text, title: cm.status.text }) : button(cm.text, 'Open the open purchase orders', () => ctx.openReport(paymentSpec(ctx, 'commitments')))),
       el('td', { class: 'num' }, amountNode(x.totalForecast)),
-      el('td', { class: cc('num' + neg(y.remaining)), title: c ? consTitle : null }, amountNode(y.remaining)),
-      el('td', { class: cc('num' + neg(y.available)), title: c ? consTitle : null }, amountNode(y.available)),
-      el('td', { class: cc('num' + neg(y.availablePct)), text: typeof y.availablePct === 'number' ? pct(y.availablePct, 1) : y.availablePct?.loading ? 'Loading…' : NA_LABEL, title: c ? consTitle : y.availablePct?.reason ?? '' }),
-      el('td', {}, stateChip(st.state), typeof y.available === 'number' && y.available < 0 ? overBudgetChip('▲ Over') : null, c ? el('span', { class: 'cons-tag', text: 'HQ / Cons.' }) : null,
-        el('span', { class: 'sr', text: st.text + (typeof y.available === 'number' && y.available < 0 ? (c ? ' Over budget: the Total Forecast of all subsidiaries exceeds the HQ / Consolidated budget.' : ' Over budget: Total Forecast exceeds the budget.') : '') }))
+      el('td', { class: 'num' + neg(y.remaining) }, amountNode(y.remaining)),
+      el('td', { class: 'num' + neg(y.available) }, amountNode(y.available)),
+      el('td', { class: 'num' + neg(y.availablePct), text: typeof y.availablePct === 'number' ? pct(y.availablePct, 1) : y.availablePct?.loading ? 'Loading…' : NA_LABEL, title: y.availablePct?.reason ?? '' }),
+      el('td', {}, stateChip(st.state), typeof y.available === 'number' && y.available < 0 ? overBudgetChip('▲ Over') : null,
+        el('span', { class: 'sr', text: st.text + (typeof y.available === 'number' && y.available < 0 ? ' Over budget: Total Forecast exceeds the budget.' : '') }))
     ];
   };
-  const headers = ['Natural account group / natural account', consHead('Budget lines', true), consHead('Budget (full year, CAD)', true), 'Actuals (FY to date, CAD)', ...(periodCol ? [`Actuals · ${v.range.label} (CAD)`] : []), 'Hard Commitments (CAD)', 'Total Forecast (CAD)', consHead('Remaining (annual, CAD)', true), consHead('Budget Available (CAD)', true), consHead('Budget Available %', true), 'Status'];
+  const headers = ['Natural account group / natural account', 'Budget lines', 'Budget (full year, CAD)', 'Actuals (FY to date, CAD)', ...(periodCol ? [`Actuals · ${v.range.label} (CAD)`] : []), 'Hard Commitments (CAD)', 'Total Forecast (CAD)', 'Remaining (annual, CAD)', 'Budget Available (CAD)', 'Budget Available %', 'Status'];
   const tree = () => {
     const rows = [];
     for (const g of rep.groups) {
@@ -2074,26 +2057,25 @@ export function renderBudgetReport(root, ctx) {
         if (all) { br.groups.clear(); br.accounts.clear(); } else rep.groups.forEach(g => br.groups.add(g.key));
         document.getElementById('panel-budget-report')?.redraw();
       } })),
-      consRep ? el('p', { class: 'cons-note', id: 'budget-report-cons-note', role: 'note', text: consNote() }) : null,
       el('div', { class: 'table-scroll' }, el('table', { class: 'br-tree', id: 'budget-report-table' },
-        el('thead', {}, el('tr', {}, ...headers.map((h, i) => el('th', { scope: 'col', class: i === 0 || i === headers.length - 1 ? '' : 'num', text: h, title: /HQ \/ Cons\.$/.test(h) ? `${h.replace(/HQ \/ Cons\.$/, 'HQ / Consolidated')}: all subsidiaries, the budget ${consHeld}; ${consWords.notOwn}.` : null })))),
+        el('thead', {}, el('tr', {}, ...headers.map((h, i) => el('th', { scope: 'col', class: i === 0 || i === headers.length - 1 ? '' : 'num', text: h })))),
         el('tbody', {}, ...rows))),
       el('p', { class: 'caption', text: `Select a group or a natural account to expand it, and any figure for its source: budget figures open the NetSuite budget lines, actuals the posted GL lines, commitments the open purchase orders. Budget lines are counted once each (by line id), on one natural account; a group is the sum of its accounts, never a separate figure added on top.` }));
   };
   const flat = () => {
     const out = [];
     const rowOf = (level, group, account, row, pa, kind) => {
-      const { y: x, cons: c } = withConsRow(kind, row);
+      const x = row;
       const cm = commitText(row);
-      return [level, group, account, c ? c.budgetLines.length : row.budgetLines.length, cellOf(x.budget), { text: cad(row.actual ?? 0), value: row.actual }, ...(periodCol ? [{ text: cad(pa), value: pa }] : []), { text: cm.text, value: cm.value },
-        cellOf(row.totalForecast), cellOf(x.remaining), cellOf(x.available), cellOf(x.availablePct, y => pct(y, 1)), STATES[rowState(x, ledger).state].label + (c ? ' (HQ / Consolidated)' : '')];
+      return [level, group, account, row.budgetLines.length, cellOf(x.budget), { text: cad(row.actual ?? 0), value: row.actual }, ...(periodCol ? [{ text: cad(pa), value: pa }] : []), { text: cm.text, value: cm.value },
+        cellOf(row.totalForecast), cellOf(x.remaining), cellOf(x.available), cellOf(x.availablePct, y => pct(y, 1)), STATES[rowState(x, ledger).state].label, name];
     };
     for (const g of rep.groups) {
       out.push(rowOf('Group', g.label, '', g, g.accounts.reduce((s2, acc) => s2 + periodActual(acc), 0), 'group'));
       for (const acc of g.accounts) out.push(rowOf('Natural account', g.label, acc.label, acc, periodActual(acc), 'account'));
     }
     out.push(rowOf('Total', '', '', t, v.actual.cad ?? 0, 'total'));
-    return { headers: ['Level', 'Natural account group', 'Natural account', consHead('Budget lines'), consHead('Budget (full year)'), 'Actuals (FY to date)', ...(periodCol ? [`Actuals · ${v.range.label}`] : []), 'Hard Commitments', 'Total Forecast', consHead('Remaining (annual)'), consHead('Budget Available'), consHead('Budget Available %'), 'Status'],
+    return { headers: ['Level', 'Natural account group', 'Natural account', 'Budget lines', 'Budget (full year)', 'Actuals (FY to date)', ...(periodCol ? [`Actuals · ${v.range.label}`] : []), 'Hard Commitments', 'Total Forecast', 'Remaining (annual)', 'Budget Available', 'Budget Available %', 'Status', 'Entity'],
       numeric: [3, 4, 5, 6, 7, 8, 9, 10, ...(periodCol ? [11] : [])], rows: out };
   };
   if (!ctx.panelModes.has('budget-report')) ctx.panelModes.set('budget-report', 'table');
@@ -2102,11 +2084,10 @@ export function renderBudgetReport(root, ctx) {
     subtitle: `${fyLabel(v.fy)} · full-year approved budget against actuals posted ${actualsSpan} and open purchase orders · CAD · groups from the NetSuite account hierarchy`,
     tableView: tree, table: flat,
     chart: (c, body) => columnChart({ width: body.clientWidth, labels: rep.groups.map(g => g.label), format: C,
-      series: [consRep ? { name: 'Budget (full year) · HQ / Consolidated, all subsidiaries', color: COLORS.CONTEXT, values: rep.groups.map(g => { const c = withConsRow('group', g).y.budget; return typeof c === 'number' ? c : null; }) }
-        : { name: 'Budget (full year)', color: COLORS.CONTEXT, values: rep.groups.map(g => (typeof g.budget === 'number' ? g.budget : null)) },
-        { name: 'Actuals (FY to date)', color: COLORS.CARMINE, values: rep.groups.map(g => g.actual) },
+      series: [{ name: `Budget (full year) · ${name}`, color: BUDGET_COLORS.budget, values: rep.groups.map(g => (typeof g.budget === 'number' ? g.budget : null)) },
+        { name: `Actuals (FY to date) · ${name}`, color: BUDGET_COLORS.actual, values: rep.groups.map(g => g.actual) },
         { name: 'Hard Commitments', color: '#257de0', values: rep.groups.map(g => g.commitment) }],
-      naSeries: typeof t.budget === 'number' || typeof withConsRow('total', t).y.budget === 'number' ? [] : ['Budget — N/A'], onSelect: i => ctx.openReport(budgetDrillSpec(ctx, { start: [{ bud: 'group', key: rep.groups[i].key, label: rep.groups[i].label }] })) }),
+      naSeries: typeof t.budget === 'number' ? [] : [`Budget (${name}) — N/A`], onSelect: i => ctx.openReport(budgetDrillSpec(ctx, { start: [{ bud: 'group', key: rep.groups[i].key, label: rep.groups[i].label }] })) }),
     trend: (c, body) => {
       const months = a.view.range.months;
       if (!months.length) return el('p', { class: 'empty', text: 'The fiscal year has not started.' });
@@ -2117,7 +2098,7 @@ export function renderBudgetReport(root, ctx) {
     },
     details: () => budgetDrillSpec(ctx)
   });
-  root.replaceChildren(head, otherEntityBudgetNotice(ctx, 'hq-budget-report'), el('div', { class: 'kpi-grid six' }, ...cards), reportPanel);
+  root.replaceChildren(head, el('div', { class: 'kpi-grid six', id: 'budget-report-kpis', 'data-entity': v.filters?.subsidiary || 'all' }, ...cards), reportPanel);
 }
 
 // ---------- 3. Transaction Explorer ----------
@@ -2160,7 +2141,7 @@ export function renderTransactions(root, ctx) {
   const exportBtn = el('button', { type: 'button', class: 'btn ghost', onclick: () => ctx.exportLedger(result.all) }, icon('download', 14), el('span', { text: `Export ${num(result.total)} rows (CSV)` }));
   const analyse = el('button', { type: 'button', class: 'btn ghost', onclick: () => open(ctx, { title: ex.lineKeys ? `Records: ${ex.lineKeysLabel}` : 'Transaction Explorer selection', supporting: result.all, compare: null, path: ['treatment', 'account', 'vendor', 'transaction'], scope: ex.lineKeys ? 'Selected records (any loaded period)' : undefined, measure: 'Lines in the explorer selection (all stages)', amountLabel: 'Net CAD of the selection (ledger sign)', formula: 'Σ CAD equivalent (ledger sign) of the lines matching the explorer filters, search and status.' }) }, icon('chart', 14), el('span', { text: 'Analyse selection' }));
   root.replaceChildren(el('section', { class: 'card panel wide' },
-    el('div', { class: 'panel-head' }, el('div', {}, el('h3', { class: 'panel-title' }, icon('search', 16), el('span', { text: 'Transaction Explorer' })),
+    el('div', { class: 'panel-head' }, el('div', {}, el('h3', { class: 'panel-title' }, icon('search', 16), el('span', { text: 'Transaction Explorer' }), scopeChip(ctx)),
       el('p', { class: 'panel-sub', text: `${fyLabel(v.fy)} · ${v.range.label} · IT account lines from the middleware (posted, unposted and purchase orders). Select a row for the full transaction: all GL lines, offsets, source references and treatment.` }))),
     el('div', { class: 'explorer-tools' }, search, stage, size, exportBtn, analyse,
       ex.lineKeys ? el('span', { class: 'record-filter' }, el('span', { text: `Showing records for: ${ex.lineKeysLabel}` }), el('button', { type: 'button', class: 'link-btn', text: 'Clear', onclick: () => { ex.lineKeys = null; ex.lineKeysLabel = ''; ctx.rerender(); } })) : null),
@@ -2179,7 +2160,7 @@ function vendorSummaryCard(ctx) {
   const top10 = p.all.slice(0, 10).reduce((t, i) => t + i.cad, 0);
   const openRows = (label, rows) => open(ctx, { title: label, supporting: rows, path: ['source', 'account', 'transaction'], formula: `${label}: posted IT lines whose transaction header names no vendor.` });
   return el('section', { class: 'card panel' },
-    el('div', { class: 'panel-head' }, el('div', { class: 'panel-titles' }, el('h3', { class: 'panel-title' }, icon('list', 16), el('span', { text: 'Vendor Concentration Summary' })),
+    el('div', { class: 'panel-head' }, el('div', { class: 'panel-titles' }, el('h3', { class: 'panel-title' }, icon('list', 16), el('span', { text: 'Vendor Concentration Summary' }), scopeChip(ctx)),
       el('p', { class: 'panel-sub', text: periodText(v) }))),
     el('dl', { class: 'facts' },
       el('dt', { text: 'Vendor-attributed spend' }), el('dd', { class: 'strong', text: cad(p.total) }),
@@ -2311,7 +2292,7 @@ export function renderTrends(root, ctx) {
     trend: ALREADY_TREND, map: NO_MAP,
     details: c => detailsSpec(c, { title: 'Seasonality', supporting: v.fyActualRows, path: ['quarter', 'month', 'category', 'transaction'], compare: fyCompare, scope: fyScope(v), formula: 'Month share = month CAD ÷ prior fiscal year full-year CAD (same denominator for both years, so level and pattern are comparable).' })
   });
-  const anomalyCard = el('section', { class: 'card panel' }, el('div', { class: 'panel-head' }, el('h3', { class: 'panel-title' }, icon('alert', 16), el('span', { text: 'Anomaly Markers' }))),
+  const anomalyCard = el('section', { class: 'card panel' }, el('div', { class: 'panel-head' }, el('h3', { class: 'panel-title' }, icon('alert', 16), el('span', { text: 'Anomaly Markers' }), scopeChip(ctx))),
     v.anomalies.length ? dataTable({ headers: ['Month', 'Spend', 'Trailing 3-month average', 'Difference'], numeric: [1, 2, 3], rows: v.anomalies.map(a => Object.assign([monthLong(a.month), C(a.cad), C(a.average), signedPct(a.change)], { month: a.month })), onRow: cells => { const alert = v.alerts.find(x => x.rule === 'anomaly' && x.month === cells.month); if (alert) ctx.openReport(alertSpec(ctx, alert)); else openMonth(ctx, cells.month, 'Anomaly Markers'); } })
       : el('p', { class: 'empty', text: `No complete month deviates more than ±${THRESHOLDS.anomalyRatio * 100}% from its trailing 3-month average.` }));
   // Executive summary, forecast status and utilization (moved here from the former overview).
@@ -2447,7 +2428,7 @@ export function renderAlerts(root, ctx) {
   const triggered = new Set(v.alerts.map(a => a.rule));
   root.replaceChildren(
     el('section', { class: 'card panel wide' },
-      el('div', { class: 'panel-head' }, el('h3', { class: 'panel-title' }, icon('alert', 16), el('span', { text: 'Alerts & Exceptions' })),
+      el('div', { class: 'panel-head' }, el('h3', { class: 'panel-title' }, icon('alert', 16), el('span', { text: 'Alerts & Exceptions' }), scopeChip(ctx)),
         el('div', { class: 'seg' }, filterBtn('all', 'All'), filterBtn('critical', 'Critical'), filterBtn('warning', 'Warning'), filterBtn('info', 'Info'))),
       el('ul', { class: 'alert-list' }, ...shown.map(a => el('li', {}, chip(a.severity),
         el('div', { class: 'alert-text' }, el('strong', { text: a.title }), el('span', { text: a.detail }), RECOMMENDATIONS[a.rule] ? el('span', { class: 'muted', text: 'Recommended action: ' + RECOMMENDATIONS[a.rule] }) : null),
@@ -2610,6 +2591,35 @@ function reconciliationPanel(ctx) {
 /** The approved budget source: authorisation, lines read and excluded, the field mapping, versions and what is needed. */
 /** Data state of the budget lines this view loaded (GET /api/budget → /api/v1/budget/lines). */
 const budgetLoadChip = b => stateChip(budgetLoadState(b), b?.state === 'error' && b.httpStatus ? `HTTP ${b.httpStatus}${b.missingScope ? `, missing ${b.missingScope}` : ''}` : b?.state === 'ok' && !b.complete ? 'read incompletely' : '');
+/**
+ * Budget scope consistency: the same resolved budget everywhere it is shown. The Budget KPI card, Σ natural account group
+ * budgets (Budget vs Actual chart, summary, Management Attention), the summary's parent row and, where the period is the
+ * fiscal year's window, the Budget Report total (annual basis) must be one figure for one scope. Figures at run time only.
+ */
+export function budgetConsistency(ctx) {
+  const v = ctx.view;
+  const rows = budgetRows(ctx);
+  const kpis = v.payments ? primaryKpis(ctx) : [];
+  const card = kpis.find(k => k.id === 'budget');
+  const report = v.annual?.sameWindow ? budgetReportOf(ctx) : null;
+  // The selected entity's budget (or all subsidiaries' when none is selected), everywhere it is shown.
+  const items = [
+    { key: 'kpi', label: `Budget KPI (${rows.scope.name})`, value: card?.value },
+    { key: 'groups', label: 'Σ natural account groups', value: rows.reconciliation.groupsSum ?? (rows.reconciliation.state === 'na' ? rows.root.budget : null) },
+    { key: 'parent', label: 'Summary parent', value: rows.root.budget },
+    ...(report ? [{ key: 'report', label: 'Budget Report total', value: report.total.budget }] : [])
+  ];
+  const stateOf = list => {
+    const nums = list.map(i => i.value).filter(x => typeof x === 'number');
+    return list.some(i => i.value?.loading) ? 'loading' : !nums.length ? 'na'
+      : nums.length === list.length && nums.every(x => Math.abs(x - nums[0]) <= 0.01 * Math.max(1, rows.groups.length)) ? 'consistent' : 'inconsistent';
+  };
+  // KPI 1, HQ / Consolidated, checked on its own scope: the card against the Σ of the all-subsidiaries budget report.
+  const hqCard = kpis.find(k => k.id === 'hqBudget');
+  const hqRep = hqCard ? hqReportOf(ctx) : null;
+  const hq = hqCard ? [{ key: 'hqKpi', label: `${HQ_LABEL} Budget KPI`, value: hqCard.value }, ...(hqRep ? [{ key: 'hqReport', label: `${HQ_LABEL} budget report total`, value: hqRep.total.budget }] : [])] : [];
+  return { state: stateOf(items), scope: rows.scope.kind, entity: rows.scope.entity, items, hq: hq.length ? { state: stateOf(hq), items: hq } : null };
+}
 function budgetSourcePanel(ctx) {
   const b = ctx.budgetSource();
   const result = ctx.view.budget;
@@ -2638,13 +2648,21 @@ function budgetSourcePanel(ctx) {
     stateChip(rec.ok && (groupSum === null || Math.abs(groupSum - result.total) < 0.005) && !result.outside?.length ? 'complete' : 'error'),
     ` Scope: ${num(rec.matched)} budget line(s) on ${num(ctx.view.mapping.accounts.length - result.noLine.size)} of ${num(ctx.view.mapping.accounts.length)} natural account(s); ${num(rec.lines)} counted for this period, each once. Σ natural accounts ${cad(rec.accountTotal)} = Σ matched lines ${cad(rec.lineTotal)} ${rec.ok ? '✓' : '✗'}${groupSum === null ? '' : ` · Σ groups ${cad(groupSum)} = scope total ${cad(result.total)} ${Math.abs(groupSum - result.total) < 0.005 ? '✓' : '✗'}`}.${result.outside?.length ? ` ${result.outside.length} account(s) under the scope parent hold budget lines but are not in the scope: ${result.outside.join(', ')}.` : ''}`) : null;
   return el('section', { class: 'card panel wide', id: 'panel-budget-source' },
-    el('div', { class: 'panel-head' }, el('div', { class: 'panel-titles' }, el('h3', { class: 'panel-title' }, icon('budget', 16), el('span', { text: 'Approved Budget Source' })),
+    el('div', { class: 'panel-head' }, el('div', { class: 'panel-titles' }, el('h3', { class: 'panel-title' }, icon('budget', 16), el('span', { text: 'Approved Budget Source' }), scopeChip(ctx)),
       el('p', { class: 'panel-sub', text: 'GET /api/v1/budget (the NetSuite budget records, with line count and total) and GET /api/v1/budget/lines?budgetId= through this server (read-only, scope budget:read), page by page until NetSuite’s stated line count is reached. A read counts only when it is complete: every page as asked, no repeated page or cursor, the distinct lines equal the stated count and the line amounts equal the record’s total; otherwise it is not used and not kept. Lines are matched by natural account internal id (or number), period dates, subsidiary, currency (or the CAD amount) and budget version. A line that cannot be read exactly is excluded and counted; an annual budget is never phased and no exchange rate is applied.' }))),
     el('p', { class: 'caption' }, st, ' ', caption),
     b?.state === 'error' && (b.httpStatus === 403 || b.httpStatus === 401) ? el('p', { class: 'warn-note', text: BUDGET_CONFIGURATION }) : null,
     versionSelect,
     records,
     scopeCheck,
+    (() => {
+      const c = budgetConsistency(ctx);
+      const val = x => (typeof x === 'number' ? cad(x) : x?.loading ? 'Loading…' : NA_LABEL);
+      return el('p', { class: 'caption', id: 'budget-consistency', 'data-state': c.state, 'data-scope': c.scope },
+        stateChip(c.state === 'consistent' ? 'complete' : c.state === 'inconsistent' ? 'error' : c.state === 'loading' ? 'loading' : 'unavailable'),
+        ` Budget scope consistency (${c.entity ?? ALL_ENTITIES}): ${c.items.map(i => `${i.label} ${val(i.value)}`).join(' · ')} ${c.state === 'consistent' ? '✓ one figure for one scope' : c.state === 'inconsistent' ? '✗ differ' : ''}.`,
+        c.hq ? ` ${HQ_LABEL} (not filtered by entity): ${c.hq.items.map(i => `${i.label} ${val(i.value)}`).join(' · ')} ${c.hq.state === 'consistent' ? '✓' : c.hq.state === 'inconsistent' ? '✗ differ' : ''}.` : '');
+    })(),
     ok && b.excluded?.length ? dataTable({ headers: ['Excluded because', 'Lines'], numeric: [1], rows: b.excluded.map(e => [e.reason, e.count]) }) : null,
     fields.length ? dataTable({ headers: ['Budget field', 'Read from source field (lines)'], rows: fields }) : null);
 }
@@ -2786,7 +2804,7 @@ export function renderReports(root, ctx) {
   const go = (route, label, text) => el('li', {}, el('a', { href: '#' + route, class: 'link-btn', text: label }), el('span', { class: 'muted', text: ' · ' + text }));
   root.replaceChildren(
     el('section', { class: 'card panel wide', id: 'panel-exports', 'aria-labelledby': 'exports-title' },
-      el('div', { class: 'panel-head' }, el('div', { class: 'panel-titles' }, el('h3', { class: 'panel-title', id: 'exports-title' }, icon('download', 16), el('span', { text: 'Exports' })),
+      el('div', { class: 'panel-head' }, el('div', { class: 'panel-titles' }, el('h3', { class: 'panel-title', id: 'exports-title' }, icon('download', 16), el('span', { text: 'Exports' }), scopeChip(ctx)),
         el('p', { class: 'panel-sub', text: `${periodText(v)} · current scope and filters · CSV opens in Excel; amounts are the middleware CAD equivalent (ledger sign)` }))),
       el('div', { class: 'report-tiles' },
         tile('ledger', 'Transaction ledger', `${num(v.inPeriod.length)} GL line(s) in the period, with vendor, natural account, currency and inclusion in actuals.`, 'list', 'Download CSV'),
@@ -2795,7 +2813,7 @@ export function renderReports(root, ctx) {
         tile('print', 'Printable view', 'Print the current module or save it as PDF (navigation and controls are left out).', 'print', 'Print or save as PDF')),
       el('p', { class: 'caption', text: 'Every chart panel also exports its own table (Export), opens fullscreen and has View details.' })),
     el('section', { class: 'card panel wide', id: 'panel-detail-reports', 'aria-labelledby': 'detail-reports-title' },
-      el('div', { class: 'panel-head' }, el('div', { class: 'panel-titles' }, el('h3', { class: 'panel-title', id: 'detail-reports-title' }, icon('file', 16), el('span', { text: 'Detailed reports' })),
+      el('div', { class: 'panel-head' }, el('div', { class: 'panel-titles' }, el('h3', { class: 'panel-title', id: 'detail-reports-title' }, icon('file', 16), el('span', { text: 'Detailed reports' }), scopeChip(ctx)),
         el('p', { class: 'panel-sub', text: 'Each report traces its figure to natural accounts, vendors and source transactions, with its formula, coverage and data state' }))),
       el('ul', { class: 'report-links' },
         ...kpis.map(k => el('li', {}, el('button', { type: 'button', class: 'link-btn', text: `${k.label} report`, onclick: () => ctx.openReport(primarySpec(ctx, k)) }), ' ', k.status ? chip(k.status.tone, k.status.label) : null)),

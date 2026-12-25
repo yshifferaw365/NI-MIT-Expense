@@ -133,6 +133,14 @@ const VIEW_META = { chart: ['chart', 'Chart'], table: ['table', 'Table'], trend:
  *         map(ctx)->Node | string(reason), details(ctx)->detailsSpec, footer(ctx)->Node, compact }
  * A view given as a string is shown disabled, with that string as the explanation.
  */
+/**
+ * The scope of a chart or table, beside its heading: the selected entity, or All subsidiaries. Every panel shows it, so
+ * a reader always knows whose figures they are. Null where the panel is not about the filtered records (spec.scope false).
+ */
+export function scopeChip(ctx) {
+  const entity = ctx?.state?.filters?.subsidiary || '';
+  return el('span', { class: 'scope-chip' + (entity ? ' is-entity' : ''), 'data-entity': entity || 'all', title: entity ? `Selected entity: ${entity}` : 'All subsidiaries (consolidated)', text: entity || 'All subsidiaries' });
+}
 export function panel(ctx, spec) {
   const modes = ctx.panelModes;
   const available = mode => typeof spec[mode] === 'function';
@@ -187,10 +195,11 @@ export function panel(ctx, spec) {
   section.addEventListener('fullscreenchange', () => requestAnimationFrame(draw));
   section.append(
     el('div', { class: 'panel-head' },
-      el('div', { class: 'panel-titles' }, el('h3', { id: 'title-' + spec.id, class: 'panel-title' }, spec.icon ? icon(spec.icon, 16) : null, el('span', { text: spec.title })),
+      el('div', { class: 'panel-titles' }, el('h3', { id: 'title-' + spec.id, class: 'panel-title' }, spec.icon ? icon(spec.icon, 16) : null, el('span', { text: spec.title }), spec.scope === false ? null : scopeChip(ctx)),
         spec.subtitle ? el('p', { class: 'panel-sub', text: spec.subtitle }) : null),
       toolbar),
-    note, body, ...(spec.footer ? [spec.footer(ctx)] : []));
+    // lead: an optional line between the heading and the body (e.g. a budget panel's scope switch and reconciliation).
+    note, ...(spec.lead ? [spec.lead(ctx)].filter(Boolean) : []), body, ...(spec.footer ? [spec.footer(ctx)] : []));
   section.redraw = draw;
   ctx.onLayout(() => draw());
   draw();
@@ -231,10 +240,12 @@ export function kpiCard(kpi, { spark, onDetails, detailsLabel = 'View details â†
   const formula = el('p', { class: 'kpi-formula-text', hidden: true, text: kpi.formula ?? '' });
   const how = el('button', { type: 'button', class: 'kpi-formula', 'aria-expanded': 'false', title: kpi.formula ?? '', text: 'How calculated' });
   how.addEventListener('click', () => { const open = formula.hidden; formula.hidden = !open; how.setAttribute('aria-expanded', String(open)); });
-  return el('article', { class: 'card kpi' + (isNA(kpi.value) && !loading ? ' is-na' : '') + (loading ? ' is-loading' : '') + (kpi.partial ? ' is-partial' : '') + (over ? ' is-over' : '') + (kpi.consolidated ? ' is-consolidated' : '') + (st ? ' state-' + st.state : ''), 'data-kpi': kpi.id ?? null, 'data-over': over ? 'true' : null,
-    // HQ / Consolidated: the figure is the consolidated balance (all subsidiaries), never the filtered entity's own.
+  return el('article', { class: 'card kpi' + (kpi.entity?.scope === 'independent' ? ' is-independent' : '') + (isNA(kpi.value) && !loading ? ' is-na' : '') + (loading ? ' is-loading' : '') + (kpi.partial ? ' is-partial' : '') + (over ? ' is-over' : '') + (kpi.consolidated ? ' is-consolidated' : '') + (st ? ' state-' + st.state : ''), 'data-kpi': kpi.id ?? null, 'data-over': over ? 'true' : null,
+    // HQ / Consolidated: the figure is the consolidated one (all subsidiaries), never the filtered entity's own.
     'data-scope': kpi.consolidated ? 'consolidated' : null, 'aria-busy': loading ? 'true' : null },
     el('div', { class: 'kpi-head' }, el('span', { class: 'kpi-icon' }, icon(kpi.icon, 18)), el('span', { class: 'kpi-label', text: kpi.label })),
+    // The card's scope (its subtitle): the selected entity, All subsidiaries, or a figure the entity filter does not change.
+    kpi.entity ? el('div', { class: 'kpi-entity', 'data-entity-scope': kpi.entity.scope, title: kpi.entity.title ?? kpi.entity.text, text: kpi.entity.text }) : null,
     // The reporting basis of the figure (e.g. full-year budget vs year-to-date actuals), so different bases are never read as one.
     kpi.basis ? el('div', { class: 'kpi-basis', title: kpi.basis.title ?? kpi.basis.text }, el('b', { text: kpi.basis.tag + ' Â· ' }), el('span', { text: kpi.basis.text })) : null,
     // Where the budget's ownership comes from: Finance-confirmed (an approved mapping) or NetSuite-derived (budget lines
