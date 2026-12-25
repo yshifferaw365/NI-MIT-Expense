@@ -371,7 +371,11 @@ export function paymentPosition(view, { headers = new Map(), documents = new Map
     others.length ? { key: 'other', label: 'Other posted documents (e.g. deposits and refunds)', cad: total(others), documents: others.length } : null
   ].filter(Boolean);
   const reconciled = round2(sum(reconciliation, r => r.cad));
-  const actual = typeof view.actual?.cad === 'number' ? view.actual.cad : null;
+  // A selection with no posted IT lines once every month has loaded (ledger state “zero”, as the Actuals card shows it)
+  // has actuals of 0, so Total Forecast and Budget Available reconcile within it. Never while lines are loading, and
+  // never where lines lack a CAD equivalent: those stay N/A.
+  const noLines = !(view.actualRows?.length) && ledgerStatus(view).state === 'zero';
+  const actual = typeof view.actual?.cad === 'number' ? view.actual.cad : noLines ? 0 : null;
   const statusTotals = Object.keys(PAYMENT_STATUS).map(key => {
     if (key === 'scheduled') return { key, ...PAYMENT_STATUS[key], value: SCHEDULED_NA, invoices: [] };
     const list = invoices.filter(i => i.status === key);
