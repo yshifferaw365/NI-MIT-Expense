@@ -170,6 +170,55 @@ test('transaction explorer filters line kinds, sorts and clamps pages', () => {
   assert.deepEqual([page.page, page.pages, page.rows.length], [2, 3, 1]);
 });
 
+test('credit lines with an unsigned CAD equivalent are signed by the ledger, balanced journals net to zero, and corrections are disclosed', () => {
+  // Synthetic lines only. Credit lines arrive with a positive cadAmount, as the middleware supplies them.
+  const journalLine = o => ({
+    transactionId: 'J-' + o.tranId, tranDate: '2026-11-12', postingPeriod: '2026-11', recordType: 'journalentry', status: 'Journal : Approved for Posting',
+    subsidiary: 'Subsidiary K', memo: 'synthetic', entity: null, accountType: 'Expense', accountName: 'Synthetic services', baseCurrency: 'KES', currency: 'KES',
+    isTaxLine: false, isSummaryLine: false, voided: false, glPosting: true, costCentre: null, expenseCategory: null, foreignAmount: o.amount, ...o
+  });
+  // A balanced reclass between two expense accounts, counted as expense postings ...
+  const reclass = [
+    journalLine({ tranId: 'JE1', lineKey: 'JE1-1', isMainline: false, accountNumber: '6100', amount: 20_000, cadAmount: 200 }),
+    journalLine({ tranId: 'JE1', lineKey: 'JE1-2', isMainline: false, accountNumber: '6200', amount: -20_000, cadAmount: 200 })
+  ];
+  // ... a journal flagged mainline on every line, as the live feed sends journals, so not an expense posting ...
+  const flagged = [
+    journalLine({ tranId: 'JE2', lineKey: 'JE2-1', isMainline: true, accountNumber: '6100', amount: 10_000, cadAmount: 100 }),
+    journalLine({ tranId: 'JE2', lineKey: 'JE2-2', isMainline: true, accountNumber: '6200', amount: -10_000, cadAmount: 100 })
+  ];
+  // ... and a vendor credit, whose expense line is a credit with a positive cadAmount.
+  const vendorCredit = bill('VC1', { date: '2026-11-18', vendor: 'Vendor Alpha', status: 'Bill Credit : Fully Applied', lines: [{ amount: -300, cadAmount: 300 }] })
+    .map(l => ({ ...l, recordType: 'vendorcredit' }));
+  const context = extra => ({ ...RANGE, today: TODAY, chunks: loadedChunks(), totalLines: rows.length + extra });
+  const base = view();
+  const v = buildExecutiveView([...rows, ...reclass, ...flagged, ...vendorCredit], {}, context(6));
+
+  // Taken as supplied, these lines would have added CAD 700 to spend.
+  assert.equal(v.totals.cad, base.totals.cad - 300, 'the reclass nets to zero and the vendor credit reduces spend');
+  assert.equal(v.totals.expenseLines, base.totals.expenseLines + 3);
+  assert.deepEqual(v.totals.credits, { lines: base.totals.credits.lines + 2, cad: base.totals.credits.cad - 500 });
+  assert.equal(v.subsidiaries.find(s => s.name === 'Subsidiary K').cad, 0);
+  assert.equal(v.vendors.find(x => x.name === 'Vendor Alpha').cad, 1600);
+  assert.deepEqual(v.cadSign, { lines: 3, expenseLines: 2, expenseCad: -500, asSuppliedCad: 500, recordTypes: ['journalentry', 'vendorcredit'] });
+
+  const note = v.attention.find(a => a.title.startsWith('CAD sign'));
+  assert.equal(note.level, 'note');
+  assert.equal(note.title, 'CAD sign taken from the ledger on 3 lines');
+  assert.match(note.detail, /\(journal entries, vendor credits\)/);
+  assert.match(note.detail, /2 are expense postings: -CAD 500 in spend signed by the ledger \(as supplied: CAD 500\)/);
+  assert.deepEqual(exploreLines(v.visible, { kind: 'cadSign' }).rows.map(r => r.lineKey).sort(), ['JE1-2', 'JE2-2', vendorCredit[1].lineKey].sort());
+  // Sorting by CAD equivalent uses the ledger-signed values: -300, -200, -100.
+  assert.deepEqual(exploreLines(v.visible, { kind: 'cadSign', sort: 'cad', dir: 'asc' }).rows.map(r => r.lineKey), [vendorCredit[1].lineKey, 'JE1-2', 'JE2-2']);
+
+  // Journals outside expense postings are disclosed without changing spend; vendor bills alone need no note.
+  const onlyFlagged = buildExecutiveView([...rows, ...flagged], {}, context(2));
+  assert.equal(onlyFlagged.totals.cad, base.totals.cad);
+  assert.match(onlyFlagged.attention.find(a => a.title.startsWith('CAD sign')).detail, /None is an expense posting, so spend totals are unaffected/);
+  assert.equal(base.cadSign.lines, 0);
+  assert.ok(!base.attention.some(a => a.title.startsWith('CAD sign')));
+});
+
 test('CAD formatting is explicit about currency', () => {
   assert.equal(formatCad(63_400, { compact: true }), 'CAD 63.4K');
   assert.equal(formatCad(1234.56), 'CAD 1,235');

@@ -130,21 +130,21 @@ section[id],div[id]{scroll-margin-top:16px}
   </div>
 
   <section class="panel dim" id="currencies" aria-labelledby="curTitle">
-    <div class="panel-head"><div><h2 id="curTitle" class="section-title">Currency-separated reporting</h2><p class="section-sub">Each base currency reported on its own; CAD equivalent and share as supplied by the middleware.</p></div></div>
+    <div class="panel-head"><div><h2 id="curTitle" class="section-title">Currency-separated reporting</h2><p class="section-sub">Each base currency reported on its own; CAD equivalent from the middleware, signed by the ledger amount.</p></div></div>
     <div class="table-scroll" id="currencyTable"><p class="chart-empty" style="padding:0 12px">Load live data to report.</p></div>
   </section>
 
   <section class="panel dim" id="transactions" aria-labelledby="txTitle" style="margin-top:15px">
     <div class="panel-head"><div><h2 id="txTitle" class="section-title">Transaction explorer</h2><p class="section-sub">Read-only lines from the loaded middleware responses. Select a column heading to sort.</p></div><span id="recordCount" class="section-sub">No records loaded</span></div>
     <div class="explorer-controls">
-      <label>Line type<select id="lineKind"><option value="all">All lines</option><option value="expense" selected>Expense postings</option><option value="payable">Payable (bill totals)</option><option value="other">Other lines</option></select></label>
+      <label>Line type<select id="lineKind"><option value="all">All lines</option><option value="expense" selected>Expense postings</option><option value="payable">Payable (bill totals)</option><option value="other">Other lines</option><option value="cadSign">CAD sign corrected</option></select></label>
       <label>Rows per page<select id="pageSize"><option>25</option><option selected>50</option><option>100</option></select></label>
     </div>
     <div class="table-scroll tall"><table><thead><tr id="txHead"></tr></thead><tbody id="rows"></tbody></table></div>
     <div class="pager"><span id="pageInfo"></span><button class="btn ghost small" id="prevPage" type="button">‹ Previous</button><button class="btn ghost small" id="nextPage" type="button">Next ›</button></div>
   </section>
 
-  <p class="foot">Method: expense postings are posted, non-voided expense lines of vendor bills (payable headers, tax and summary lines excluded). Pending-approval and rejected bills do not post and are reported separately. Months are flagged partial when the period starts or ends mid-month or loading is incomplete. IM/IT-specific totals need cost-centre or expense-category data, which the middleware does not yet provide.</p>
+  <p class="foot">Method: expense postings are posted, non-voided expense lines of vendor bills (payable headers, tax and summary lines excluded). Pending-approval and rejected bills do not post and are reported separately. CAD equivalents come from the middleware and take their sign from the ledger amount (CAD-base lines use the ledger amount itself); lines where the middleware CAD figure has the opposite sign, such as journal-entry and vendor-credit credits, are marked † in the transaction explorer. Months are flagged partial when the period starts or ends mid-month or loading is incomplete. IM/IT-specific totals need cost-centre or expense-category data, which the middleware does not yet provide.</p>
 </main>
 </div>
 <div id="tooltip" role="tooltip" hidden></div>

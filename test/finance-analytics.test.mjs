@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { attachVendors, cadEquivalent, isExpensePosting, filterLines, deriveSnapshot, formatAmount } from '../public/analytics.mjs';
+import { attachVendors, cadEquivalent, cadSignCorrected, isExpensePosting, filterLines, deriveSnapshot, formatAmount } from '../public/analytics.mjs';
 
 const row = (overrides = {}) => ({
   lineKey: 'L1', tranDate: '2026-06-02', tranId: 'B1', accountNumber: '6100',
@@ -104,4 +104,31 @@ test('trend is daily for short spans and monthly for long spans', () => {
   const long = deriveSnapshot([row({ tranDate: '2026-01-15' }), row({ lineKey: 'L2', tranDate: '2026-11-03' })]);
   assert.equal(long.trendGranularity, 'month');
   assert.deepEqual(long.periods.map(p => p.period), ['2026-01', '2026-11']);
+});
+
+test('CAD equivalent takes its sign from the ledger amount, because cadAmount is unsigned on journal credit lines', () => {
+  // Synthetic balanced reclass journal in a non-CAD subsidiary: its credit line arrives with a positive cadAmount.
+  const journal = { recordType: 'journalentry', transactionId: 'J1', tranId: 'JE-1', subsidiary: 'Subsidiary K', baseCurrency: 'KES', currency: 'KES', entity: null };
+  const debit = row({ ...journal, lineKey: 'JD', amount: 20_000, foreignAmount: 20_000, cadAmount: 200 });
+  const credit = row({ ...journal, lineKey: 'JC', accountNumber: '6200', accountName: 'Travel', amount: -20_000, foreignAmount: -20_000, cadAmount: 200 });
+  assert.equal(cadEquivalent(credit), -200);
+  assert.equal(cadEquivalent(debit), 200);
+  assert.equal(cadSignCorrected(credit), true);
+  assert.equal(cadSignCorrected(debit), false);
+  // CAD-base lines use the ledger amount itself, whatever cadAmount says.
+  assert.equal(cadEquivalent(row({ amount: -75, cadAmount: 75 })), -75);
+  assert.equal(cadSignCorrected(row({ amount: -75, cadAmount: 75 })), true);
+  // Without a CAD equivalent, or without a ledger amount to sign it, a line is never converted.
+  assert.equal(cadEquivalent(row({ baseCurrency: 'KES', amount: 500, cadAmount: null })), null);
+  assert.equal(cadEquivalent(row({ baseCurrency: 'KES', amount: null, cadAmount: 5 })), null);
+  assert.equal(cadEquivalent(row({ baseCurrency: 'KES', amount: -5, cadAmount: 0 })), 0); // strict: not -0
+  assert.equal(cadSignCorrected(row({ baseCurrency: 'KES', amount: -5, cadAmount: 0 })), false);
+
+  // The balanced journal nets to zero in CAD (taken as supplied it would add CAD 400).
+  const stats = deriveSnapshot([row(), debit, credit]);
+  assert.equal(stats.cadTotal, 150);
+  assert.deepEqual(stats.cadCoverage, { withCad: 3, expenses: 3 });
+  assert.equal(stats.subsidiaryTotals.find(s => s.name === 'Subsidiary K').amount, 0);
+  assert.deepEqual(stats.accounts.map(a => [a.number, a.amount]), [['6100', 350], ['6200', -200]]);
+  assert.deepEqual(stats.totals, [{ currency: 'CAD', amount: 150 }, { currency: 'KES', amount: 0 }]);
 });
