@@ -7,7 +7,7 @@
 <title>NI-MIT | IT Budget & Transaction Dashboard</title>
 <style>
 :root{
-  --charcoal:#253746;--charcoal-2:#1c2b38;--carmine:#9D2130;--carmine-dark:#7d1a26;--carmine-tint:#fbeef0;--bluegrey:#425563;
+  --charcoal:#253746;--charcoal-2:#1c2b38;--budget:#17374b;--carmine:#9D2130;--carmine-dark:#7d1a26;--carmine-tint:#fbeef0;--bluegrey:#425563;
   --bg:#f4f6f8;--surface:#fff;--border:#dde3e8;--border-2:#e9edf1;--ink:#1d2a35;--muted:#5d6b78;--tint:#f8f9fb;
   --critical:#b42318;--warning:#b54708;--info:#1d5fa8;--ok:#067647;--na:#5d6b78;
   --radius:8px;--shadow:0 1px 2px rgba(16,24,40,.05);
@@ -211,7 +211,8 @@ main{padding:6px 20px 32px;outline:none}
 .panel.wide{grid-column:1/-1}
 .panel-head{display:flex;justify-content:space-between;align-items:flex-start;gap:10px;flex-wrap:wrap}
 .panel-titles{min-width:0;flex:1 1 420px} /* the controls move under the title rather than squeeze it */
-.panel-title{margin:0;font-size:14px;display:flex;align-items:center;gap:7px;color:var(--charcoal)}
+.panel-title{margin:0;font-size:14px;display:flex;flex-wrap:wrap;align-items:center;gap:7px;color:var(--charcoal)}
+.panel-title .scope-chip{margin-left:2px}
 .panel-title .icon{color:var(--carmine)}
 .panel-sub{margin:3px 0 0;font-size:12px;color:var(--muted)}
 .panel-tools{display:flex;gap:4px;align-items:center;flex-wrap:wrap}
@@ -245,6 +246,12 @@ main{padding:6px 20px 32px;outline:none}
 @media(max-width:1440px){.kpi-grid.six,.kpi-grid.six:not(.five){grid-template-columns:repeat(3,minmax(0,1fr))}}
 @media(max-width:760px){.kpi-grid.six,.kpi-grid.six:not(.five){grid-template-columns:repeat(2,minmax(0,1fr))}}
 @media(max-width:400px){.kpi-grid.six,.kpi-grid.six:not(.five){grid-template-columns:1fr}}
+/* Executive Overview: seven cards (KPI 1 HQ / Consolidated + six for the selected entity), equal height, 7 → 4+3 → 3 → 2 → 1 */
+.kpi-grid.seven{grid-auto-rows:1fr;grid-template-columns:repeat(4,minmax(0,1fr))}
+@media(min-width:1500px){.kpi-grid.seven{grid-template-columns:repeat(7,minmax(0,1fr))}}
+@media(max-width:1100px){.kpi-grid.seven{grid-template-columns:repeat(3,minmax(0,1fr))}}
+@media(max-width:760px){.kpi-grid.seven{grid-template-columns:repeat(2,minmax(0,1fr))}}
+@media(max-width:400px){.kpi-grid.seven{grid-template-columns:1fr}}
 .report-table{width:100%;border-collapse:collapse}
 .report-table .group-row td{background:var(--tint);border-top:1px solid var(--border)}
 .report-table .child-row td{font-size:12.5px}
@@ -256,6 +263,7 @@ main{padding:6px 20px 32px;outline:none}
 .discovery-controls select{max-width:280px}
 /* Six pastel KPI cards: tinted background, accent top border and icon per measure; equal height in a row. */
 .kpi{--kpi-bg:#fff;--kpi-accent:var(--carmine);display:flex;flex-direction:column;gap:5px;padding:14px 14px 10px;background:var(--kpi-bg);border:1px solid color-mix(in srgb,var(--kpi-accent) 20%,#fff);border-top:4px solid var(--kpi-accent);border-radius:12px;box-shadow:0 1px 3px rgba(16,24,40,.06)}
+.kpi[data-kpi="hqBudget"]{--kpi-bg:#eef2f5;--kpi-accent:var(--budget)}
 .kpi[data-kpi="budget"],.kpi[data-kpi="br-budget"]{--kpi-bg:#eef4fc;--kpi-accent:#2f6db5}
 .kpi[data-kpi="actual"],.kpi[data-kpi="br-actual"]{--kpi-bg:#fbeef0;--kpi-accent:#9D2130}
 .kpi[data-kpi="commitments"],.kpi[data-kpi="br-commitments"]{--kpi-bg:#fff5e3;--kpi-accent:#b7791f}
@@ -263,6 +271,13 @@ main{padding:6px 20px 32px;outline:none}
 .kpi[data-kpi="available"],.kpi[data-kpi="br-available"]{--kpi-bg:#ebf7ef;--kpi-accent:#1e7b47}
 .kpi[data-kpi="availablePct"],.kpi[data-kpi="br-availablePct"]{--kpi-bg:#e9f3fa;--kpi-accent:#1f6f99}
 .kpi-head{display:flex;align-items:center;gap:9px}
+/* The card's scope (its subtitle): the selected entity, All subsidiaries, or — KPI 1 — not filtered by entity */
+.kpi-entity{font-size:11.5px;font-weight:650;color:var(--charcoal);line-height:1.3;overflow-wrap:anywhere}
+.kpi-entity[data-entity-scope="entity"]{color:var(--carmine-dark)}
+.kpi-entity[data-entity-scope="independent"]{color:var(--budget)}
+/* Scope chip on panel and report headings: the selected entity (Carmine) or All subsidiaries (Charcoal) */
+.scope-chip{display:inline-block;margin-left:8px;padding:1px 8px;border-radius:999px;font-size:11px;font-weight:650;line-height:1.6;vertical-align:middle;color:var(--charcoal);background:#eef2f5;border:1px solid #cfd8df;white-space:nowrap;max-width:24ch;overflow:hidden;text-overflow:ellipsis}
+.scope-chip.is-entity{color:#fff;background:var(--carmine);border-color:var(--carmine)}
 .kpi-icon{color:var(--kpi-accent,var(--carmine));background:#fff;border-radius:999px;width:34px;height:34px;flex:none;display:grid;place-items:center;box-shadow:0 1px 2px rgba(16,24,40,.1)}
 .kpi-label{font-size:11.5px;font-weight:700;color:#3d4b57;text-transform:uppercase;letter-spacing:.05em;line-height:1.25}
 .kpi-basis{font-size:11.5px;font-weight:600;color:var(--bluegrey);line-height:1.3;margin-top:-1px}
@@ -285,9 +300,6 @@ main{padding:6px 20px 32px;outline:none}
 /* HQ / Consolidated figure on an entity filter: a dashed accent and the label say it is the consolidated balance, not the entity's. */
 .kpi.is-consolidated{border-top-style:dashed}
 .kpi.is-consolidated .kpi-secondary{font-weight:600;color:#3d4b57}
-.cons-cell .cons-tag,.cons-tag{display:inline-block;margin-left:4px;padding:0 5px;border-radius:999px;font-size:10px;font-weight:700;letter-spacing:.02em;color:var(--info);background:#eff6ff;border:1px solid #c5dcf7;vertical-align:1px;white-space:nowrap}
-td.cons-cell:not(:first-child){box-shadow:inset 0 0 0 999px rgba(37,125,224,.07)}
-.strip-item.cons-cell{background-color:rgba(37,125,224,.06)}
 .cons-note{margin:0 0 8px;padding:8px 10px;border-left:3px solid var(--info);background:#f5f9ff;font-size:12.5px;color:var(--ink);line-height:1.5}
 .kpi-status-text{display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}
 .kpi-foot{margin-top:auto;display:flex;justify-content:space-between;align-items:center;gap:2px 8px;flex-wrap:wrap;border-top:1px solid color-mix(in srgb,var(--kpi-accent,#ccc) 18%,#fff);padding-top:7px}
@@ -516,16 +528,6 @@ body.report-open{overflow:hidden}
 .panel-foot .budget-status{flex:1 1 480px;margin:0}
 .cell-link{font:inherit;font-weight:600;font-variant-numeric:tabular-nums;padding:0;text-align:inherit}
 /* A source reference is displayed separately: it is never allocated to the selected subsidiary. */
-.hq-budget-notice{display:flex;align-items:center;justify-content:space-between;gap:18px;padding:16px 18px;border-left:4px solid var(--carmine);background:#fff;min-width:0}
-.hq-budget-copy{flex:1 1 440px;min-width:0}
-.hq-budget-copy strong{display:block;font-size:15px;color:var(--charcoal)}
-.hq-budget-copy p{color:var(--muted);font-size:13px;line-height:1.55;margin:6px 0}
-.hq-budget-copy .muted{font-size:12px}
-.hq-budget-side{display:flex;flex-direction:column;align-items:flex-start;gap:6px;flex:0 1 340px;min-width:0}
-.hq-budget-amount{font-size:clamp(18px,2vw,25px);font-variant-numeric:tabular-nums;color:var(--charcoal)}
-.hq-budget-side .muted{font-size:11.5px}
-@media(max-width:900px){.hq-budget-notice{flex-direction:column;align-items:stretch}.hq-budget-side{flex:1 1 auto}}
-@media(max-width:520px){.hq-budget-notice{padding:12px}.hq-budget-side .btn{white-space:normal;text-align:center}}
 .br-head{display:flex;flex-direction:column;gap:10px}
 .br-title{display:flex;flex-wrap:wrap;align-items:center;gap:8px 12px}
 .br-title h2{margin:0;font-size:18px}
@@ -613,13 +615,19 @@ body.report-open{overflow:hidden}
 .gb-bars{display:grid;gap:3px;min-width:0}
 .gb-track{display:flex;align-items:center;gap:6px;min-height:13px}
 .gb-bar{display:block;height:11px;border-radius:0 4px 4px 0;min-width:2px}
-.gb-bar.budget{background:var(--charcoal)}
+.gb-bar.budget{background:var(--budget)}
 .gb-bar.actual{background:var(--carmine)}
 .gb-bar.neg{background:repeating-linear-gradient(135deg,var(--carmine) 0 3px,#fff 3px 5px);border:1px solid var(--carmine)}
+.gb-bar.budget.neg{background:repeating-linear-gradient(135deg,var(--budget) 0 3px,#fff 3px 5px);border-color:var(--budget)}
 .gb-value{font-variant-numeric:tabular-nums;font-weight:600;white-space:nowrap;font-size:11.5px}
 .gb-na{font-size:10.5px;color:var(--muted);border:1px dashed #9aa6b2;border-radius:3px;padding:0 6px;background:repeating-linear-gradient(135deg,#f1f3f5 0 3px,#fff 3px 6px);white-space:nowrap}
 .gb-meta{display:grid;grid-template-columns:auto 1fr;gap:0 6px;margin:0;font-size:11px;color:var(--muted)}
 .gb-meta dd{margin:0;text-align:right;font-variant-numeric:tabular-nums;color:var(--ink)}
+.gb-meta dd.negative{color:var(--critical);font-weight:650}
+/* Budget scope: the HQ / Consolidated comparison switch and the scope and reconciliation captions of budget panels */
+.scope-bar{display:flex;flex-wrap:wrap;align-items:center;gap:6px 10px;margin:0 0 8px}
+.scope-recon{font-size:11.5px;color:var(--muted)}
+.scope-recon.bad{color:var(--critical);font-weight:650}
 .gb-foot{display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap}
 @media(max-width:640px){.gb-row{grid-template-columns:1fr}.gb-meta{grid-template-columns:auto auto auto auto;justify-content:start;gap:0 8px}}
 

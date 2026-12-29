@@ -4,7 +4,7 @@
 // workbook loaded for this session only. Unavailable evidence is stated, never filled in.
 import { CATEGORY_COLORS, IT_MAPPING } from './mapping.mjs';
 import {
-  BUDGET_NA, FORECAST_NA, NA_LABEL, STATES, budgetLoadState, budgetSourceState, cadSignCorrected, formatDate, fyLabel, isItActual, isNA, itAccount, itCad, monthShort, underItParent, vendorOf
+  BUDGET_NA, FORECAST_NA, NA_LABEL, STATES, applyFilters, budgetLoadState, budgetSourceState, cadSignCorrected, formatDate, fyLabel, isItActual, isNA, itAccount, itCad, monthShort, underItParent, vendorOf
 } from './model.mjs';
 import {
   DIMENSIONS, RECOMMENDATIONS, UNIDENTIFIED, breakdown, changeDecomposition, dimensionKey, isJournal, monthlyTotals, monthsSpanned,
@@ -385,11 +385,13 @@ function recordsSection(rows, title = 'Contributing source records') {
 function contractSection() {
   const vendor = R.crumbs.find(c => c.dim === 'vendor');
   if (!vendor) return null;
-  const pos = R.ctx.state.poRows.filter(r => vendorOf(r, R.ctx.state.vendors).name === vendor.key);
+  // The same filters as Hard Commitments (model.mjs commitments): the selected entity's purchase orders only.
+  const st = R.ctx.state;
+  const pos = applyFilters(st.poRows, st.filters, st.vendors, R.ctx.view?.mapping ?? IT_MAPPING).filter(r => vendorOf(r, st.vendors).name === vendor.key);
   const rows = pos.map(r => Object.assign([r.tranId ?? '—', r.tranDate, String(r.status ?? '').replace('Purchase Order : ', ''), `${r.accountNumber} · ${itAccount(r)?.category ?? ''}`, r.isClosed ? 'Closed' : 'Open', { text: money(r.amount, r.baseCurrency), value: r.amount }, amountCell(itCad(r))], { row: r }));
   if (rows.length) R.exportTables.push({ name: 'Purchase orders', headers: ['PO', 'Date', 'Status', 'IT account', 'Line', 'Amount (base)', 'CAD equivalent'], rows });
   return section('Contract and commitment evidence',
-    el('p', { class: 'caption', text: 'The middleware holds no contract records. Purchase orders with this vendor on IT accounts are the available commitment evidence.' }),
+    el('p', { class: 'caption', text: `The middleware holds no contract records. Purchase orders with this vendor on IT accounts${st.filters?.subsidiary ? ` of “${st.filters.subsidiary}”` : ''} are the available commitment evidence.` }),
     rows.length ? dataTable({ headers: ['PO', 'Date', 'Status', 'IT account', 'Line', 'Amount (base)', 'CAD equivalent'], numeric: [5, 6], rows, onRow: cells => openTransactionIn(cells.row) })
       : el('p', { class: 'muted', text: 'No IT purchase orders with this vendor since the data start: contract and commitment are not available in the middleware.' }));
 }
@@ -807,10 +809,14 @@ function glAccountCrumb(src, account) {
 function drawBudget(body) {
   R.exportTables = [];
   const ctx = R.ctx, v = ctx.view;
-  const rep = ctx.budgetReport(R.spec.basis);
   const a = v.annual;
   const annual = R.spec.basis !== 'period';
-  const src = annual ? a?.view : v;
+  // KPI 1, the HQ / Consolidated Budget (views.mjs budgetDrillSpec, app.mjs hqBudgetOf): the full-year report of All
+  // subsidiaries (same fiscal year, currency, natural accounts and other filters), labelled as such, whatever the entity
+  // filter. Every other budget figure opens the selected entity's own report (or all subsidiaries' when none is selected).
+  const hq = annual && R.spec.budgetScope === 'hq';
+  const rep = ctx.budgetReport(R.spec.basis, hq ? 'hq' : null);
+  const src = hq ? v.hq?.view : annual ? a?.view : v;
   if (!rep || !src) { body.append(el('p', { class: 'empty', text: 'The budget appears once the selected year has loaded.' })); R.exports = { name: R.spec.title, scope: [['Status', 'Not loaded']], tables: [] }; return; }
   const ledger = src.payments?.ledger;
   // The level: a crumb names a group or a natural account (a natural account alone finds its group).
@@ -826,7 +832,7 @@ function drawBudget(body) {
     : `${fyLabel(v.fy)} · ${v.range.label} · budget, actuals and commitments for ${actualsSpan}`;
   const st = budgetRowState(x, ledger);
   const cm = commitShown(x);
-  const result = annual ? a?.result : v.budget;
+  const result = hq ? v.hq.view.budget : annual ? a?.result : v.budget;
   const source = result?.entity?.label ?? null;
   // How each budget line attributes to an entity by its NetSuite dimensions (budget.mjs budgetAttribution).
   const attribution = result?.entity?.attribution ?? null;
@@ -848,9 +854,13 @@ function drawBudget(body) {
   const outside = outsideFyText(src.payments?.commitments, { long: true });
   const over = valueOf(x.available) !== null && valueOf(x.available) < 0;
   body.append(el('header', { class: 'report-head' },
-    el('p', { class: 'eyebrow', text: `Budget Report · ${annual ? 'annual basis' : 'reporting period'} · NetSuite budget lines` }),
+    el('p', { class: 'eyebrow', text: `Budget Report · ${annual ? 'annual basis' : 'reporting period'}${hq ? ` · ${R.spec.scopeLabel ?? 'HQ / Consolidated'} (all subsidiaries; not filtered by entity)` : ` · ${v.filters?.subsidiary || 'All subsidiaries'}`} · NetSuite budget lines` }),
     el('h2', { id: 'report-title', text: levelName }),
-    el('p', { class: 'report-scope', text: basisText + (activeFilters().length ? ' · ' + activeFilters().join(' · ') : '') }),
+    el('p', { class: 'report-scope', text: basisText + (hq ? ` · all subsidiaries${activeFilters().filter(f => !f.startsWith('Subsidiary:')).length ? ' · ' + activeFilters().filter(f => !f.startsWith('Subsidiary:')).join(' · ') : ''}` : activeFilters().length ? ' · ' + activeFilters().join(' · ') : '') }),
+    el('p', { class: 'cons-note', id: 'budget-drill-scope', role: 'note', 'data-scope': hq ? 'hq' : v.filters?.subsidiary ? 'entity' : 'all', 'data-entity': hq ? 'all' : v.filters?.subsidiary || 'all',
+      text: hq ? `${R.spec.scopeLabel ?? 'HQ / Consolidated'}: the approved budget of all subsidiaries, each line counted once, against the actuals and open purchase orders of all subsidiaries. The entity filter does not apply to this figure; it never enters an entity’s figures.`
+        : v.filters?.subsidiary ? `Selected entity “${v.filters.subsidiary}”: its own budget lines, actuals and open purchase orders only. A budget it does not own is N/A with the reason, never the HQ / Consolidated figure.`
+          : 'All subsidiaries (consolidated): every entity’s budget lines, actuals and open purchase orders, each budget line counted once.' }),
     el('p', {}, chip(STATES[st].tone, STATES[st].label), el('span', { class: 'muted', text: ` ${isNA(x.budget) ? x.budget.reason : st === 'complete' ? 'Budget, actuals and commitments read completely; the figures below reconcile with their source.' : st === 'partial' ? (x.commitmentStatus?.text ?? ledger?.text ?? '') : ''}` })),
     result?.entity?.source === 'finance' || ['attributed', 'applied'].includes(result?.entity?.state)
       ? el('p', { class: 'caption', id: 'budget-drill-ownership' }, chip(finance ? 'info' : 'na', finance ? 'Finance-confirmed' : result.entity.state === 'finance-blocked' ? 'Finance-confirmed mapping not applied' : 'NetSuite-derived'),
@@ -928,7 +938,7 @@ function drawBudget(body) {
     annual ? 'The budget is the full-year amount NetSuite holds per natural account; it is never phased, pro-rated or converted. Actuals are the posted GL lines of the fiscal year to date.' : 'The period has its own budget lines in NetSuite.',
     'A figure that cannot be stated is N/A with its reason, never zero.'
   ])));
-  R.exports = { name: `Budget Report - ${levelName}`, scope: [['Basis', basisText], ['Level', levelName], ['Budget source', source ?? (isNA(x.budget) ? x.budget.reason : '—')], ['Budget', valueOf(x.budget) ?? budText(x.budget)], ['Actuals', x.actual ?? ''], ['Hard Commitments', cm.value ?? cm.text],
+  R.exports = { name: `Budget Report - ${levelName}`, scope: [['Basis', basisText], ['Budget scope', hq ? `${R.spec.scopeLabel ?? 'HQ / Consolidated'}: all subsidiaries (not filtered by entity)` : v.filters?.subsidiary ? `Entity: ${v.filters.subsidiary}` : 'All subsidiaries (consolidated)'], ['Level', levelName], ['Budget source', source ?? (isNA(x.budget) ? x.budget.reason : '—')], ['Budget', valueOf(x.budget) ?? budText(x.budget)], ['Actuals', x.actual ?? ''], ['Hard Commitments', cm.value ?? cm.text],
     ['Total Forecast', valueOf(x.totalForecast) ?? budText(x.totalForecast)], ['Budget Available', valueOf(x.available) ?? budText(x.available)], ['Budget Available %', valueOf(x.availablePct) ?? pctText(x.availablePct)], ['Status', STATES[st].label], ['Generated', new Date().toISOString()]], tables: R.exportTables };
 }
 
